@@ -974,3 +974,111 @@ class Settings(Checks):
                     """,
                     message,
                 )
+
+
+class UpdatedAttributes(Checks):
+    """Attributes that methods assign and write into (docs/27)."""
+
+    CACHE = """
+        class Cache(nn.Module):
+            def __init__(self, m: int, d: int):
+                super().__init__()
+                self.kept = torch.zeros(m, d)
+
+            def forward(
+                self, x: Float[Tensor, "t d"], start: int
+            ) -> Float[Tensor, "{start}+t d"]:
+                end = start + x.size(0)
+                self.kept[start:end] = x
+                return self.kept[:end]
+        """
+
+    def test_a_window(self):
+        window = ["start >= 0", "start + t <= m"]
+        self.accepts(
+            self.CACHE
+            + """
+        # start + t isn't in this signature, or computed here
+        class Uses(nn.Module):
+            def __init__(self, m: int, d: int):
+                super().__init__()
+                self.cache = Cache(m, d)
+
+            def forward(self, x: Float[Tensor, "t d"], start: int) -> Float[Tensor, "d"]:
+                return self.cache(x, start).sum(dim=0)
+        """,
+            {
+                "Cache.__init__": ["m >= 0", "d >= 0"],
+                "Cache.forward": window,
+                "Uses.__init__": ["m >= 0", "d >= 0"],
+                "Uses.forward": window,
+            },
+        )
+
+    def test_callers_prove_the_window(self):
+        uses = (
+            self.CACHE
+            + """
+        class Uses(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cache = Cache(10, 4)
+
+            def forward(self, x: Float[Tensor, "3 4"]) -> Float[Tensor, "10 4"]:
+                return self.cache(x, 7)
+        """
+        )
+        self.accepts(
+            uses, {"Cache.__init__": ["m >= 0", "d >= 0"],
+                   "Cache.forward": ["start >= 0", "start + t <= m"]},
+        )  # fmt: skip
+        self.rejects(
+            uses.replace("self.cache(x, 7)", "self.cache(x, 8)"),
+            "Precondition not provable: start + t = 11 <= m = 10",
+        )
+        self.rejects(
+            uses.replace("self.cache(x, 7)", "self.cache(x, -1)"), "Precondition not provable"
+        )
+
+    def test_assignment_keeps_the_shape(self):
+        for body, message in [
+            ("self.kept = self.kept * 2", None),
+            ("self.kept = x", "expected *A = [m, d] next"),
+            ("self.kept = self.kept.sum(dim=0)", "expected *A = [m, d] next"),
+            ("self.kept = None", "can't be None"),
+            ("self.none = x", "is None in `__init__`"),
+            ("self.size = 4", "expected an array"),
+            ("self.flag = False", "is a flag"),
+            ("self.lin = self.lin", "is a module"),
+            ("self.new = x", "must be assigned in `__init__` too"),
+            ("self.kept[:2] = x", "doesn't broadcast"),
+            ("self.lin.weight = x", "can only be assigned by the module it belongs to"),
+        ]:
+            src = f"""
+                class C(nn.Module):
+                    def __init__(self, m: int, d: int, flag: bool):
+                        super().__init__()
+                        self.kept = torch.zeros(m, d)
+                        self.none = None
+                        self.size = m
+                        self.flag = flag
+                        self.lin = nn.Linear(d, d)
+
+                    def forward(self, x: Float[Tensor, "t d"]) -> None:
+                        {body}
+                """
+            with self.subTest(body):
+                if message is None:
+                    self.accepts(src, {"C.__init__": ["m >= 0", "d >= 0"]})
+                else:
+                    self.rejects(src, message)
+
+    def test_a_function_cannot_assign_a_modules_attribute(self):
+        self.rejects(
+            self.CACHE
+            + """
+        def reset(cache: Cache) -> None:
+            cache.kept = torch.zeros(3, 4)
+        """,
+            "`cache.kept` can only be assigned by the module it belongs to",
+        )

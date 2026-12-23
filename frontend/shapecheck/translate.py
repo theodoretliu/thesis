@@ -2245,10 +2245,10 @@ class Translator:
         """self.f = value, in __init__. A module attribute is built by
         calling its constructor, and later uses of self.f resolve through
         this assignment (see field_instance)."""
-        if not self.in_init:
-            raise FrontendError("attributes can only be assigned in `__init__`", target)
         inst = self.instance(target.value)
         assert inst is not None
+        if not self.in_init:
+            return self.update_attribute(inst, target, value)
         if target.attr in inst.cls.attrs:
             # checked against the declaration, which is what reads of it give
             t = self.attribute_call(inst, target.attr, self.term(value))
@@ -2273,6 +2273,38 @@ class Translator:
             return ir.Let(name, t)
         # later statements read self.f from the class's fields, not this name
         return ir.Let(name, self.built(value, module=False))
+
+    def update_attribute(self, inst: Instance, target: ast.Attribute, value: ast.expr) -> Json:
+        """self.f = value, in a method. Every method reads the shape __init__
+        gave self.f, so the new value must have it too."""
+        name = ast.unparse(target)
+        if not inst.own or not isinstance(target.value, ast.Name):
+            raise FrontendError(
+                f"`{name}` can only be assigned by the module it belongs to", target
+            )
+        if target.attr not in inst.cls.attrs and target.attr not in inst.cls.fields:
+            raise FrontendError(
+                f"`{name}` must be assigned in `__init__` too, for the other methods to know "
+                "its shape",
+                target,
+            )
+        read = ast.copy_location(ast.Attribute(target.value, target.attr, ast.Load()), target)
+        if self.static_none(read):
+            raise FrontendError(
+                f"`{name}` is None in `__init__`, and an attribute can't change to an array yet",
+                target,
+            )
+        if self.flag_value(read) is not None:
+            raise FrontendError(f"`{name}` is a flag, which only `__init__` can assign", target)
+        if self.static_none(value):
+            raise FrontendError(
+                f"`{name}` can't be None, since `__init__` assigns an array", target
+            )
+        # an error if it's a module or a config, like any other read
+        old = self.term(read)
+        callee = self.stubs.functions["operator.setattr"]
+        t = self.stub_call(callee, [("old", old), value], {}, target)
+        return ir.Let(f"({name})", t)
 
     def built(self, value: ast.expr, module: bool) -> Json:
         """The value of an attribute __init__ assigns: a module's constructor
@@ -2474,8 +2506,12 @@ class Translator:
         """x[a:b] = value, which assigns into x in place: the value must
         broadcast to the slice, and x keeps its shape. x[mask] = value sets
         x where a boolean array is true, which must have x's leading dims."""
-        if not (isinstance(target.value, ast.Name) and target.value.id in self.locals):
-            raise FrontendError("only slices of local variables can be assigned", target)
+        x = target.value
+        local = isinstance(x, ast.Name) and x.id in self.locals
+        if not local and not (isinstance(x, ast.Attribute) and self.field_of(x) is not None):
+            raise FrontendError(
+                "only slices of local variables and of `self`'s attributes can be assigned", target
+            )
         if self.is_mask(target.slice):
             callee = self.stubs.functions.get("operator.setmask")
             if callee is None:

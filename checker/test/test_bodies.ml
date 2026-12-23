@@ -482,11 +482,11 @@ let () =
            [ Return (call "flatten" [ var "x" ]) ]));
   expect "prod(B) = 1 when B is empty, without unfolding" (fun () ->
       let b = fresh_list ~label:"B" () in
-      Z3.Solver.push solver;
-      Z3.Solver.add solver
+      Numpy_checking.Z3utils.push ();
+      Numpy_checking.Z3utils.add
         [ Z3.Boolean.mk_eq ctx (rank_of_list b) (mk_int_numeral 0) ];
       let r = prove_int_eq (prod_of_list b) (mk_int_numeral 1) in
-      Z3.Solver.pop solver 1;
+      Numpy_checking.Z3utils.pop 1;
       r)
 
 (* ---- 1s broadcast against list variables ---- *)

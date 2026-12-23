@@ -554,7 +554,7 @@ class C(nn.Module):
 
     def test_errors(self):
         for body, msg in [
-            ("self.v = x\n        return x", "attributes can only be assigned in `__init__`"),
+            ("self.v = x\n        return x", "`self.v` must be assigned in `__init__` too"),
             ("return self.nope(x)", "`C` has no method `nope`"),
             ("return self.missing", "no attribute `missing` assigned in __init__"),
             ("return self", "`self` can only be used for its attributes and methods"),

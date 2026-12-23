@@ -61,6 +61,7 @@ methods check.
 | Llama 1 | Shapes as values, `{expr}` dims, inferred divisibility, `expand` | done | [24-shapes-as-values.md](24-shapes-as-values.md) |
 | Llama 2 | `if` statements decided at run time, early returns, `raise` | done | [25-run-time-ifs.md](25-run-time-ifs.md) |
 | Llama 3 | Settings that may be `None`, constructor locals, `int(...)` of a float | done | [26-optional-settings.md](26-optional-settings.md) |
+| Llama 4 | The key/value cache: attributes that methods assign, inferred `start + n <= max_len` | done | [27-the-cache.md](27-the-cache.md) |
 
 ## Scorecard after steps 0–9
 

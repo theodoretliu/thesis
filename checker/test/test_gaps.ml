@@ -315,7 +315,7 @@ let () =
   expect "broadcast of d with 1 or d (disjunctive) uses ite" (fun () ->
       (* e is known to be 1 or d, but not which *)
       let d = mk_string () and e = mk_string () in
-      Z3.Solver.add solver
+      Numpy_checking.Z3utils.add
         [
           Z3.Boolean.mk_or ctx
             [

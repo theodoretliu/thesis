@@ -1224,40 +1224,50 @@ type inference = {
 
 let inference : inference option ref = ref None
 
+(* the body's inference, where its computed ints are named. unlike inference,
+   it stays on where nothing may be inferred (see without_inference) *)
+let naming : inference option ref = ref None
+
+(* the fewest candidate facts that prove e, if any do. none if it's provable *)
+let facts_for (e : Z3.Expr.expr) : (Z3.Expr.expr * constr) list option =
+  if Z3utils.prove e then Some []
+  else
+    Option.bind !inference (fun inf ->
+        let open_facts =
+          List.filter
+            (fun (_, c) -> not (List.mem c inf.inferred))
+            inf.candidates
+        in
+        let suffice facts =
+          facts <> []
+          && Z3utils.prove
+               (Z3.Boolean.mk_implies Z3utils.ctx
+                  (Z3.Boolean.mk_and Z3utils.ctx (List.map fst facts))
+                  e)
+        in
+        if not (suffice open_facts) then None
+        else
+          (* drop every fact the others suffice without, stronger ones first,
+             so n >= 0 is kept over n >= 1 *)
+          Some
+            (List.fold_left
+               (fun needed f ->
+                 let rest = List.filter (fun g -> g != f) needed in
+                 if suffice rest then rest else needed)
+               open_facts open_facts))
+
 (* prove e, or assume the fewest candidate facts that prove it *)
 let prove_or_infer (e : Z3.Expr.expr) : bool =
-  Z3utils.prove e
-  ||
-  match !inference with
-  | None -> false
-  | Some inf ->
-      let open_facts =
-        List.filter (fun (_, c) -> not (List.mem c inf.inferred)) inf.candidates
-      in
-      let suffice facts =
-        facts <> []
-        && Z3utils.prove
-             (Z3.Boolean.mk_implies Z3utils.ctx
-                (Z3.Boolean.mk_and Z3utils.ctx (List.map fst facts))
-                e)
-      in
-      suffice open_facts
-      &&
-      (* drop every fact the others suffice without, stronger ones first, so
-         n >= 0 is kept over n >= 1 *)
-      let needed =
-        List.fold_left
-          (fun needed f ->
-            let rest = List.filter (fun g -> g != f) needed in
-            if suffice rest then rest else needed)
-          open_facts open_facts
-      in
+  match (facts_for e, !inference) with
+  | None, _ -> false
+  | Some facts, Some inf ->
       List.iter
         (fun (fact, c) ->
-          Z3.Solver.add Z3utils.solver [ fact ];
+          Z3utils.add [ fact ];
           inf.inferred <- c :: inf.inferred)
-        needed;
+        facts;
       true
+  | Some _, None -> true
 
 (* the name equal to e, or the arithmetic on names, and its value over theirs,
    which outlives the statement being checked *)
@@ -1310,7 +1320,7 @@ let divisibility (b : Z3.Expr.expr) (a : Z3.Expr.expr) :
 
 (* a relation that a statement may turn out to need (see with_relations) *)
 let offer (r : (Z3.Expr.expr * constr) option) : unit =
-  match (!inference, r) with
+  match (!naming, r) with
   | Some inf, Some ((_, c) as r)
     when not (List.exists (fun (_, c') -> c' = c) inf.relations) ->
       inf.relations <- inf.relations @ [ r ]
@@ -1330,7 +1340,7 @@ let rec rounds : entry -> bool = function
    (h - 1) // 2 is meant to round *)
 let name_value (value : string -> Z3.Expr.expr option) (e : entry)
     (v : Z3.Expr.expr option) : unit =
-  match !inference with
+  match !naming with
   | None -> ()
   | Some inf -> (
       let ctx = Z3utils.ctx in
@@ -1343,6 +1353,7 @@ let name_value (value : string -> Z3.Expr.expr option) (e : entry)
             both (fun a b -> Sub (a, b)) (Z3.Arithmetic.mk_sub ctx) a b
         | Mul (a, b) ->
             both (fun a b -> Mul (a, b)) (Z3.Arithmetic.mk_mul ctx) a b
+        | Div (a, Int 1) -> go a
         | Div (a, b) -> (
             let q =
               both
@@ -1352,6 +1363,7 @@ let name_value (value : string -> Z3.Expr.expr option) (e : entry)
                 a b
             in
             match q with
+            | Some (Div (_, Int 1), _) -> go a
             | Some (Div (a, b), _) when a <> b && not (rounds a) ->
                 let value e = snd (List.find (fun (x, _) -> x = e) inf.names) in
                 let value (e : entry) =
@@ -1384,12 +1396,12 @@ let infer_relation ((fact, c) : Z3.Expr.expr * constr) : bool =
   match !inference with
   | None -> false
   | Some inf ->
-      Z3.Solver.push Z3utils.solver;
-      Z3.Solver.add Z3utils.solver [ fact ];
+      Z3utils.push ();
+      Z3utils.add [ fact ];
       let sat = Z3.Solver.check Z3utils.solver [] <> Z3.Solver.UNSATISFIABLE in
-      Z3.Solver.pop Z3utils.solver 1;
+      Z3utils.pop 1;
       if sat then (
-        Z3.Solver.add Z3utils.solver [ fact ];
+        Z3utils.add [ fact ];
         if not (List.mem c inf.inferred) then inf.inferred <- c :: inf.inferred;
         (* so a loop can assert it again after its body (see walk) *)
         if not (List.exists (fun (_, c') -> c' = c) inf.relations) then
@@ -1428,12 +1440,11 @@ let attempt (f : unit -> 'a) : 'a =
   let unfoldings = !Z3utils.unfoldings and pending = !pending_sizes in
   let inferred = Option.map (fun inf -> inf.inferred) !inference in
   let level = Z3.Solver.get_num_scopes Z3utils.solver in
-  Z3.Solver.push Z3utils.solver;
+  Z3utils.push ();
   try f ()
   with e ->
     (* f may have left scopes of its own, from attempts that succeeded *)
-    Z3.Solver.pop Z3utils.solver
-      (Z3.Solver.get_num_scopes Z3utils.solver - level);
+    Z3utils.pop (Z3.Solver.get_num_scopes Z3utils.solver - level);
     Z3utils.unfoldings := unfoldings;
     pending_sizes := pending;
     (match (!inference, inferred) with
@@ -1631,7 +1642,7 @@ let infer_size (x : string) (total : Z3.Expr.expr) (product : Z3.Expr.expr) :
                 ^ " may not be divisible by " ^ string_of_expr rest)));
           Z3.Boolean.mk_eq Z3utils.ctx times_rest total
     in
-    Z3.Solver.add Z3utils.solver [ definition ];
+    Z3utils.add [ definition ];
     Hashtbl.replace Z3utils.dim_labels x
       (match q with
       | Some q -> string_of_expr q
@@ -1656,8 +1667,7 @@ let rec check_ret_type_with_mapping (rettyp : typ)
       match expr_of_dim e mapping with
       | Ok e ->
           let name = Z3utils.mk_string () in
-          Z3.Solver.add Z3utils.solver
-            [ Z3.Boolean.mk_eq Z3utils.ctx (Z3utils.mk_int name) e ];
+          Z3utils.add [ Z3.Boolean.mk_eq Z3utils.ctx (Z3utils.mk_int name) e ];
           (* labeled by its value, e.g. d for x.size(-1) *)
           Hashtbl.replace Z3utils.dim_labels name (string_of_expr e);
           SymInt name
@@ -1728,7 +1738,7 @@ let rec check_ret_type_with_mapping (rettyp : typ)
                 in
                 let d = Z3utils.fresh_dim ~label:("#" ^ string_of_expr v) () in
                 let ed = Z3utils.mk_int d in
-                Z3.Solver.add Z3utils.solver
+                Z3utils.add
                   [
                     Z3.Boolean.mk_or Z3utils.ctx
                       [
@@ -1801,7 +1811,7 @@ let assume_invariant (sg : signature) (mapping : mapping_type) : unit =
   List.iter
     (fun c ->
       match constr_expr c mapping with
-      | Ok e -> Z3.Solver.add Z3utils.solver [ e ]
+      | Ok e -> Z3utils.add [ e ]
       | Error _ -> ())
     sg.invariant
 
@@ -1901,7 +1911,7 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
                     | x :: _, _ when Z3utils.is_list_var x -> ()
                     | x :: l1, y :: l2 ->
                         if StringSet.mem y !pending_sizes then (
-                          Z3.Solver.add Z3utils.solver
+                          Z3utils.add
                             [
                               Z3.Boolean.mk_eq Z3utils.ctx (Z3utils.mk_int y)
                                 (Z3utils.mk_int x);
@@ -1933,7 +1943,20 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
             match
               (expr_of_dim ~positive a mapping, expr_of_dim ~positive b mapping)
             with
-            | Ok a, Ok b -> infer a b
+            | Ok ea, Ok eb -> (
+                infer ea eb
+                ||
+                (* arithmetic on the arguments is named here if the body
+                   doesn't compute it itself, e.g. start + n *)
+                match (a, b) with
+                | (Id _ | Int _), (Id _ | Int _) -> false
+                | _ ->
+                    let value x =
+                      Result.to_option (expr_of_dim (Id x) mapping)
+                    in
+                    name_value value a (Some ea);
+                    name_value value b (Some eb);
+                    infer ea eb)
             | _ -> false
           in
           match c with
@@ -1990,7 +2013,7 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
         List.iter
           (fun c ->
             match constr_expr c mapping with
-            | Ok e -> Z3.Solver.add Z3utils.solver [ e ]
+            | Ok e -> Z3utils.add [ e ]
             (* like an invariant, a fact with a quotient the caller can't
                state is dropped, which only assumes less *)
             | Error (Bad_divisor _) -> ()
@@ -2227,7 +2250,7 @@ let keep_inferred (saved : constr list) : unit =
                 (fun (_, c') -> c' = c)
                 (inf.candidates @ inf.relations)
             with
-            | Some (fact, _) -> Z3.Solver.add Z3utils.solver [ fact ]
+            | Some (fact, _) -> Z3utils.add [ fact ]
             | None -> ())
         inf.inferred
 
@@ -2254,11 +2277,11 @@ let given ~(expand : 'a -> 'a) (c : Z3.Expr.expr) (f : unit -> 'a) : 'a option =
   let level = Z3.Solver.get_num_scopes solver in
   let unfoldings = !Z3utils.unfoldings and inferred = inferred_so_far () in
   let leave () =
-    Z3.Solver.pop solver (Z3.Solver.get_num_scopes solver - level);
+    Z3utils.pop (Z3.Solver.get_num_scopes solver - level);
     Z3utils.unfoldings := unfoldings
   in
-  Z3.Solver.push solver;
-  Z3.Solver.add solver [ c ];
+  Z3utils.push ();
+  Z3utils.add [ c ];
   if not (satisfiable ()) then (
     leave ();
     None)
@@ -2271,8 +2294,7 @@ let given ~(expand : 'a -> 'a) (c : Z3.Expr.expr) (f : unit -> 'a) : 'a option =
     | v ->
         let _, added = Utils.take_n (Z3.Solver.get_assertions solver) before in
         leave ();
-        Z3.Solver.add solver
-          (List.map (Z3.Boolean.mk_implies Z3utils.ctx c) added);
+        Z3utils.add (List.map (Z3.Boolean.mk_implies Z3utils.ctx c) added);
         keep_inferred inferred;
         Some v
 
@@ -2327,7 +2349,7 @@ and merge_values (c : Z3.Expr.expr) (a : arg) (b : arg) : arg =
       | Some x, Some y when Z3utils.prove_int_eq x y -> a
       | Some x, Some y ->
           let v = Z3utils.mk_string () in
-          Z3.Solver.add Z3utils.solver
+          Z3utils.add
             [ Z3.Boolean.mk_eq Z3utils.ctx (Z3utils.mk_int v) (pick x y) ];
           Hashtbl.replace Z3utils.dim_labels v (string_of_expr (pick x y));
           SymInt v
@@ -2396,8 +2418,7 @@ let dims_of_shape (vs : arg list) : string list =
 (* a fresh int equal to e; unlike a dimension it may be negative *)
 let define_int ?(label = "") (e : Z3.Expr.expr) : string =
   let name = Z3utils.mk_string () in
-  Z3.Solver.add Z3utils.solver
-    [ Z3.Boolean.mk_eq Z3utils.ctx (Z3utils.mk_int name) e ];
+  Z3utils.add [ Z3.Boolean.mk_eq Z3utils.ctx (Z3utils.mk_int name) e ];
   if label <> "" then Hashtbl.replace Z3utils.dim_labels name label;
   name
 
@@ -2580,12 +2601,20 @@ let slice_dim (dim : string)
               (TypeError
                  ("a slice's step must be positive, got " ^ string_of_arg v)))
   in
-  (* a stop within the dim makes the length plain arithmetic. when that
-     isn't known, the body may need it, as a requires *)
-  (match Option.bind stop (int_expr "stop") with
-  | Some x
-    when Z3utils.prove (mk_ge ctx x zero) && not (Z3utils.prove (mk_le ctx x n))
-    ->
+  (* bounds that don't count from the end, and a stop within the dim, make the
+     length plain arithmetic. when that isn't known, the body may need it, as
+     requires *)
+  let offer_nonneg x =
+    match facts_for (mk_ge ctx x zero) with
+    | Some facts ->
+        List.iter (fun f -> offer (Some f)) facts;
+        true
+    | None -> false
+  in
+  let bound_expr what b = Option.bind b (int_expr what) in
+  Option.iter (fun x -> ignore (offer_nonneg x)) (bound_expr "start" start);
+  (match bound_expr "stop" stop with
+  | Some x when offer_nonneg x && not (Z3utils.prove (mk_le ctx x n)) ->
       offer (relation ~strict:false x n)
   | _ -> ());
   match (bound "start" zero start, bound "stop" n stop, step) with
@@ -2606,7 +2635,7 @@ let slice_dim (dim : string)
       d
   | _ ->
       let d = Z3utils.fresh_dim ~label () in
-      Z3.Solver.add Z3utils.solver [ mk_le ctx (Z3utils.mk_int d) n ];
+      Z3utils.add [ mk_le ctx (Z3utils.mk_int d) n ];
       d
 
 (* an index into dim, which must be in [-dim, dim), as torch raises an
@@ -2732,7 +2761,7 @@ let rigid_entry
       let target = Z3utils.expand (StringMap.find a spread_mapping) in
       let l = Z3utils.fresh_list ~label:("#" ^ a) () in
       Hashtbl.replace Z3utils.broadcast_targets l target;
-      Z3.Solver.add Z3utils.solver
+      Z3utils.add
         [
           Z3.Arithmetic.mk_le Z3utils.ctx (Z3utils.rank_of_list l)
             (length_expr target);
@@ -2750,7 +2779,7 @@ let rigid_entry
       in
       let d = Z3utils.fresh_dim ~label:(string_of_entry e) () in
       let ed = Z3utils.mk_int d in
-      Z3.Solver.add Z3utils.solver
+      Z3utils.add
         [
           Z3.Boolean.mk_or Z3utils.ctx
             [
@@ -3153,10 +3182,10 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                      locals names)
             (* past a branch that returns, the other one ran *)
             | Some (Some l), _ ->
-                Z3.Solver.add Z3utils.solver [ c ];
+                Z3utils.add [ c ];
                 continue (after l)
             | _, Some (Some l) ->
-                Z3.Solver.add Z3utils.solver [ not_c ];
+                Z3utils.add [ not_c ];
                 continue (after l)
             | _ ->
                 if rest <> [] then
@@ -3204,12 +3233,12 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             in
             (if statable then
                match constr_expr ~positive c mapping' with
-               | Ok e -> Z3.Solver.add Z3utils.solver [ e ]
+               | Ok e -> Z3utils.add [ e ]
                | Error _ -> ());
             walk ~loop locals kinds mapping rest
         | Assert c ->
             let c = here (fun () -> condition locals c) in
-            Z3.Solver.add Z3utils.solver [ c ];
+            Z3utils.add [ c ];
             walk ~loop locals kinds mapping rest
         | Loop (carried, body) ->
             (* checking the body once, from the locals before it, covers
@@ -3267,7 +3296,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                None if there's no such iteration *)
             let iteration i values f =
               Z3utils.scoped (fun () ->
-                  Z3.Solver.add Z3utils.solver
+                  Z3utils.add
                     [
                       Z3.Arithmetic.mk_le ctx zero i;
                       Z3.Arithmetic.mk_lt ctx i count;
@@ -3422,7 +3451,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
       in_fn "" (fun () ->
           assume_invariant fd.sg mapping;
           let assume ?positive c =
-            Z3.Solver.add Z3utils.solver [ constr_value ?positive mapping c ]
+            Z3utils.add [ constr_value ?positive mapping c ]
           in
           List.iter (fun c -> assume c) fd.sg.requires;
           (* callers prove an inferred a % b == 0's divisor positive *)
@@ -3466,6 +3495,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
       in
       if infer then (
         inference := Some inf;
+        naming := Some inf;
         (* arithmetic in the signature's shapes *)
         let rec arrays_of = function
           | Nparray l | TypeShape l -> [ l ]
@@ -3482,6 +3512,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
       Fun.protect
         ~finally:(fun () ->
           inference := None;
+          naming := None;
           pending_sizes := StringSet.empty)
         (fun () ->
           let after =

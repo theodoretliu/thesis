@@ -21,17 +21,81 @@ let mk_string =
 let mk_int = Z3.Arithmetic.Integer.mk_const_s ctx
 let mk_int_numeral = Z3.Arithmetic.Integer.mk_numeral_i ctx
 
+(* the solver's assertions, by a number that identifies them: adding one gives
+   a new state, and popping goes back to an earlier one. everything that
+   changes the assertions must go through these *)
+let state = ref 0
+let last_state = ref 0
+let scopes : int list ref = ref []
+
+let add (es : Z3.Expr.expr list) : unit =
+  incr last_state;
+  state := !last_state;
+  Z3.Solver.add solver es
+
+let push () : unit =
+  scopes := !state :: !scopes;
+  Z3.Solver.push solver
+
+let rec pop (n : int) : unit =
+  match !scopes with
+  | s :: rest when n > 0 ->
+      scopes := rest;
+      state := s;
+      Z3.Solver.pop solver 1;
+      pop (n - 1)
+  | _ -> ()
+
+(* remember f's answers about a term in each state. checking a body asks the
+   same things many times, for error messages and when it tries an overload or
+   a statement again. the term is kept so that its id stays its own *)
+let remember (f : Z3.Expr.expr -> 'a) : Z3.Expr.expr -> 'a =
+  let answers : (int * int, Z3.Expr.expr * 'a) Hashtbl.t =
+    Hashtbl.create 1024
+  in
+  fun e ->
+    let key = (!state, Z3.AST.get_id (Z3.Expr.ast_of_expr e)) in
+    match Hashtbl.find_opt answers key with
+    | Some (_, answer) -> answer
+    | None ->
+        let answer = f e in
+        Hashtbl.replace answers key (e, answer);
+        answer
+
+(* an assignment that satisfies the assertions, if the solver finds one *)
+let model : unit -> Z3.Model.model option =
+  let latest = ref None in
+  fun () ->
+    match !latest with
+    | Some (s, m) when s = !state -> m
+    | _ ->
+        let m =
+          match Z3.Solver.check solver [] with
+          | Z3.Solver.SATISFIABLE -> Z3.Solver.get_model solver
+          | _ -> None
+        in
+        latest := Some (!state, m);
+        m
+
+let prove : Z3.Expr.expr -> bool =
+  remember (fun f ->
+      (* a counterexample at hand is quicker than asking for one *)
+      let refuted =
+        match Option.bind (model ()) (fun m -> Z3.Model.eval m f true) with
+        | Some v -> Z3.Boolean.is_false v
+        | None -> false
+      in
+      (not refuted)
+      && Z3.Solver.check solver [ Z3.Boolean.mk_not ctx f ]
+         = Z3.Solver.UNSATISFIABLE)
+
 let mk_int_var i =
   let var_name = mk_string () in
   let int_num = mk_int_numeral i in
   let var_expr = mk_int var_name in
   let equality = Z3.Boolean.mk_eq ctx int_num var_expr in
-  Z3.Solver.add solver [ equality ];
+  add [ equality ];
   var_name
-
-let prove f =
-  let res = Z3.Solver.check solver [ Z3.Boolean.mk_not ctx f ] in
-  res = Z3.Solver.UNSATISFIABLE
 
 let prove_int_eq i1 i2 = prove (Z3.Boolean.mk_eq ctx i1 i2)
 let add_int (xs : string list) = Z3.Arithmetic.mk_add ctx (List.map mk_int xs)
@@ -39,8 +103,7 @@ let mul_int (xs : string list) = Z3.Arithmetic.mk_mul ctx (List.map mk_int xs)
 
 (* dimensions are natural numbers *)
 let assume_dim (name : string) =
-  Z3.Solver.add solver
-    [ Z3.Arithmetic.mk_ge ctx (mk_int name) (mk_int_numeral 0) ]
+  add [ Z3.Arithmetic.mk_ge ctx (mk_int name) (mk_int_numeral 0) ]
 
 (* user-facing names of dimensions, e.g. d for a parameter's dim *)
 let dim_labels : (string, string) Hashtbl.t = Hashtbl.create 16
@@ -60,23 +123,18 @@ let add_to_solver (e : Z3.Expr.expr) =
     else ""
   in
   let new_var_name = fresh_dim ~label () in
-  Z3.Solver.add solver [ Z3.Boolean.mk_eq ctx (mk_int new_var_name) e ];
+  add [ Z3.Boolean.mk_eq ctx (mk_int new_var_name) e ];
   new_var_name
 
 (* the unique integer value the solver's assertions force e to take, if any *)
-let determined_int (e : Z3.Expr.expr) : int option =
-  match Z3.Solver.check solver [] with
-  | Z3.Solver.SATISFIABLE -> (
-      match Z3.Solver.get_model solver with
-      | None -> None
-      | Some model -> (
-          match Z3.Model.eval model e true with
-          | Some value
-            when Z3.Arithmetic.is_int_numeral value
-                 && prove (Z3.Boolean.mk_eq ctx e value) ->
-              int_of_string_opt (Z3.Arithmetic.Integer.numeral_to_string value)
-          | _ -> None))
-  | _ -> None
+let determined_int : Z3.Expr.expr -> int option =
+  remember (fun e ->
+      match Option.bind (model ()) (fun m -> Z3.Model.eval m e true) with
+      | Some value
+        when Z3.Arithmetic.is_int_numeral value
+             && prove (Z3.Boolean.mk_eq ctx e value) ->
+          int_of_string_opt (Z3.Arithmetic.Integer.numeral_to_string value)
+      | _ -> None)
 
 (* list variables: a symbolic, unknown-length run of dimensions inside an
    argument's shape, like *B in the body of def f(x: [*B, d]). they share the
@@ -97,7 +155,7 @@ let fresh_list ?(label = "") () =
   let name = "list" ^ mk_string () in
   Hashtbl.add list_vars name (if label = "" then name else label);
   let zero = mk_int_numeral 0 in
-  Z3.Solver.add solver
+  add
     [
       Z3.Arithmetic.mk_ge ctx (prod_of_list name) zero;
       Z3.Arithmetic.mk_ge ctx (rank_of_list name) zero;
@@ -132,7 +190,7 @@ let unfold ~(right : bool) (name : string) : unit =
   let dim = fresh_dim ~label:(label ^ if right then "[-1]" else "[0]") () in
   Hashtbl.replace unfold_depth rest
     (1 + Option.value ~default:0 (Hashtbl.find_opt unfold_depth name));
-  Z3.Solver.add solver
+  add
     [
       Z3.Boolean.mk_eq ctx (rank_of_list name)
         (Z3.Arithmetic.mk_add ctx [ rank_of_list rest; mk_int_numeral 1 ]);
@@ -163,9 +221,9 @@ let rec expand (l : string list) : string list =
    requires while checking its body. f may leave scopes of its own pushed *)
 let scoped (f : unit -> 'a) : 'a =
   let saved = !unfoldings and level = Z3.Solver.get_num_scopes solver in
-  Z3.Solver.push solver;
+  push ();
   Fun.protect
     ~finally:(fun () ->
-      Z3.Solver.pop solver (Z3.Solver.get_num_scopes solver - level);
+      pop (Z3.Solver.get_num_scopes solver - level);
       unfoldings := saved)
     f

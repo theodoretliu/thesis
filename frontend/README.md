@@ -213,12 +213,14 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
 - `module(x)` calls `forward`. `self.f(x)` calls an attribute's `forward` or `self`'s method `f`, and
   `self.a.m(x)` calls an attribute's method `m`.
 - A module attribute is built by a constructor call, `self.f = Module(...)`. Its instance dims must be
-  computed from the int parameters of `__init__` (or other such attributes), not from its locals.
+  computed from the int parameters of `__init__` (or other such attributes) and its locals.
 - Any other attribute is its expression, evaluated again from the instance dims: `self.d_k = d_model //
   h` makes `self.d_k` the int `d_model // h`.
 - An attribute must be assigned once, at the top level of `__init__`, or inside `if`s on flags, which
-  are decided in each case (see [Flags](#flags)). It can't be assigned anywhere else, and A
-  method sees through `__init__`'s locals and the parameters it reassigns, unless a loop changes them.
+  are decided in each case (see [Flags](#flags)). Other
+  methods can assign it an array of the same shape, or write into a slice of it (see
+  [docs/27-the-cache.md](../docs/27-the-cache.md)). A method sees through `__init__`'s locals and the
+  parameters it reassigns, unless a loop changes them.
 - `__init__` returns `None`, and `super().__init__()` is skipped.
 - A method may assume its class invariant: the requires of `__init__`, including those inferred for it,
   and its asserts about its int parameters (`assert d_model % h == 0`). Every instance was built

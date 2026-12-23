@@ -23,6 +23,7 @@ PASSING = {
     "apply_rotary_emb",
     "repeat_kv",
     "Attention.__init__",
+    "Attention.forward",
     "FeedForward.__init__",
     "FeedForward.forward",
     "TransformerBlock.__init__",
