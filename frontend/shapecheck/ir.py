@@ -65,6 +65,11 @@ def Array(entries: list[Json]) -> Json:
     return ["Array", entries]
 
 
+def ShapeType(entries: list[Json]) -> Json:
+    """A tuple of ints used as a shape, like x.shape."""
+    return ["ShapeType", entries]
+
+
 def IntType() -> Json:
     return ["Int"]
 
@@ -123,7 +128,18 @@ def Call(f: str, args: list[Json]) -> Json:
 
 
 def Shape(ints: list[Json]) -> Json:
+    """Ints used as a shape. A Splat's ints are spliced in, and an only item
+    may be a shape itself."""
     return ["Shape", ints]
+
+
+def Splat(t: Json) -> Json:
+    return ["Splat", t]
+
+
+def Each(i: str | None, x: str, shape: Json, t: Json) -> Json:
+    """[t for i, x in enumerate(shape)], or [t for x in shape]."""
+    return ["Each", i, x, shape, t]
 
 
 def Scalar() -> Json:
@@ -178,6 +194,16 @@ def Unknown(terms: list[Json]) -> Json:
     return ["Unknown", terms]
 
 
+def NewAxis() -> Json:
+    """None as an index: a new dim of size 1."""
+    return ["NewAxis"]
+
+
+def Rest() -> Json:
+    """... as an index: the dims the other items don't take."""
+    return ["Rest"]
+
+
 def Let(x: str, t: Json) -> Json:
     return ["Let", x, t]
 
@@ -198,6 +224,11 @@ def Assume(c: Json) -> Json:
     """An assert: the rest of the body may assume the constraint c, whose
     names are int locals."""
     return ["Assume", c]
+
+
+def Assert(cond: Json) -> Json:
+    """Assume, for a condition over terms, like x.shape == (n, d)."""
+    return ["Assert", cond]
 
 
 def Loop(carried: list[list[str]], body: list[Json]) -> Json:

@@ -83,12 +83,12 @@ let expand_to =
 
 (* zeros_n(size: [*S]) -> [*S], where the frontend passes an int tuple as a
    shape *)
-let zeros_n = sg ([ ("size", arr [ Spread "S" ]) ], arr [ Spread "S" ])
+let zeros_n = sg ([ ("size", TypeShape [ Spread "S" ]) ], arr [ Spread "S" ])
 
 let reshape =
   sg
     ~requires:[ Eq (Prod "A", Prod "B") ]
-    ( [ ("X", arr [ Spread "A" ]); ("shape", arr [ Spread "B" ]) ],
+    ( [ ("X", arr [ Spread "A" ]); ("shape", TypeShape [ Spread "B" ]) ],
       arr [ Spread "B" ] )
 
 (* x.size(i) *)

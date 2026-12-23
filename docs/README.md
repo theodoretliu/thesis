@@ -30,6 +30,10 @@ spec, and all 24 of its functions and methods check.
 [17-nanogpt-goal.md](17-nanogpt-goal.md). `frontend/tests/test_gpt_goal.py` is the spec, and all 11 of its
 methods check.
 
+**The third goal** is to check Llama 3, Meta's reference `model.py` and its decoding loop, as
+[`examples/goal/llama.py`](../examples/goal/llama.py). The gaps and milestones are in
+[23-llama-goal.md](23-llama-goal.md), and `frontend/tests/test_llama_goal.py` is the spec.
+
 | Step | Gap | Status | Note |
 |---|---|---|---|
 | 0 | Solidify: bugs on `main` | done | [01-solidify.md](01-solidify.md) |
@@ -53,6 +57,8 @@ methods check.
 | nanoGPT 3 | Causal attention: `x.size()`, `split`, attributes per case, `self.training`, inferred `t <= block_size` | done | [20-causal-attention.md](20-causal-attention.md) |
 | nanoGPT 4 | The model: `nn.ModuleDict`, int and list indexing, `Optional` and `#t` in return types, `device` and `dtype` | done | [21-the-model.md](21-the-model.md) |
 | nanoGPT 5 | Generation: loops over a `range` that grow a dim, run-time conditionals, `cat`, `topk`, masks | done | [22-generation.md](22-generation.md) |
+| Llama | Check Llama 3's `model.py` and decoding loop | in progress | [23-llama-goal.md](23-llama-goal.md) |
+| Llama 1 | Shapes as values, `{expr}` dims, inferred divisibility, `expand` | done | [24-shapes-as-values.md](24-shapes-as-values.md) |
 
 ## Scorecard after steps 0–9
 

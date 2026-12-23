@@ -6,7 +6,7 @@ from torch import Tensor
 # expect-error: unsupported.py:14: in branch: `if` isn't supported yet
 # expect-error: unsupported.py:24: in untyped_call: `helper` has no annotations
 # expect-error: unsupported.py:28: in unknown: no stub for `torch.frobnicate`
-# expect-error: unsupported.py:32: in index: `x.shape[i]` isn't supported yet
+# expect-error: unsupported.py:32: in evens: only a comprehension with one `for` and no `if`
 # expect-error: unsupported.py:36: in mismatched, `return x * y`: operator.mul: No overload matches
 
 
@@ -28,8 +28,8 @@ def unknown(x: Float[Tensor, "n"]) -> Float[Tensor, "n"]:
     return torch.frobnicate(x)
 
 
-def index(x: Float[Tensor, "n d"]) -> Float[Tensor, "n"]:
-    return torch.zeros(x.shape[0])
+def evens(x: Float[Tensor, "n d"]) -> Float[Tensor, "n"]:
+    return torch.zeros([d for d in x.shape if d % 2 == 0])
 
 
 def mismatched(x: Float[Tensor, "n"], y: Float[Tensor, "m"]) -> Float[Tensor, "n"]:

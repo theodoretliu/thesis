@@ -142,7 +142,7 @@ class Signatures(unittest.TestCase):
             def f(x: Shaped[Tensor, "*A"], dim: int, *shape: Shape["*B"]) -> Dim["rank(A)+dim"]: ...
             """
         )
-        self.assertEqual(sig["params"][2], ["shape", ["Array", [["Spread", "B"]]]])
+        self.assertEqual(sig["params"][2], ["shape", ["ShapeType", [["Spread", "B"]]]])
         self.assertEqual(sig["ret"], ["IntExpr", ["Add", ["Rank", "A"], ["Id", "dim"]]])
         [size] = stub_sig('def size(x: Shaped[Tensor, "*A"], dim: int) -> Dim["A[dim]"]: ...')
         self.assertEqual(size["ret"], ["IntExpr", ["Index", "A", "dim"]])
@@ -348,10 +348,9 @@ class Bodies(unittest.TestCase):
             ("x.sum()", "an expression statement isn't supported"),
             ("return", "must return a value"),
             ("return y", "`y` isn't a local variable"),
-            ("return (*x, x)", "starred items in tuples"),
-            ("return x[None]", r"only slices, ints and lists of ints"),
-            ("return x.shape", "`x.shape` is only supported where a shape is expected"),
-            ("return x.shape[0]", r"`x.shape\[i\]` isn't supported"),
+            ("return x[(0, 1), ]", r"only slices, ints, lists of ints, None and ..."),
+            ("return [d for d in x.shape if d > 1]", "one `for` and no `if`"),
+            ("return [i for i, d in enumerate(x.shape, 1)]", "`enumerate` with a start"),
             ("return x.frob()", "no stub for the method `.frob`"),
             ("return x.sum", "`.sum` is a method; call it"),
             ("return torch.frob(x)", "no stub for `torch.frob`"),
@@ -359,7 +358,7 @@ class Bodies(unittest.TestCase):
             ("return x.softmax(axis=0)", "unexpected keyword argument `axis`"),
             ("return x.sum(0, 1, 2, 3)", "too many positional arguments"),
             ("return torch.softmax(x)", "missing argument `dim`"),
-            ("return torch.reshape(x, x)", "`shape` takes a tuple of ints"),
+            ("return torch.reshape(x, 3)", "`shape` takes a tuple of ints"),
             ("return x % 2", "unsupported expression"),
         ]:
             with self.subTest(src):
@@ -562,7 +561,7 @@ class C(nn.Module):
             ("return torch.relu(self.w)", "`self.w` is a module; only calls to it are supported"),
             ("return self.forward", "`self.forward` is a method; call it"),
             ("return self.twice(x)", "`self.twice` must be assigned once"),
-            ("return self.local(x)", "`e` isn't an int parameter of `__init__`"),
+            ("return self.local(x)", "`e` is reassigned in `__init__`"),
             ("return self.k(x)", "`self.k` isn't a module"),
             ("m = nn.Linear(d, d)\n        return x", "a module can only be created in `__init__`"),
         ]:
@@ -1043,7 +1042,7 @@ class Optionals(unittest.TestCase):
             def f(
                 x: Float[Tensor, "n"], a: Optional[int] = None, b: Optional[int] = None
             ) -> Float[Tensor, "n"]:
-                return x[None]
+                return x[(0, 1),]
             """
         )
         self.assertEqual(len(errors), 1)
@@ -1161,7 +1160,9 @@ class Flags(unittest.TestCase):
         self.assertEqual(len(with_bias[2]), 5)
         self.assertEqual(len(without[2]), 4)
         # x.shape where a shape is expected
-        self.assertEqual(with_bias[2][1][1], "torch.Tensor.shape")
+        [splat] = with_bias[2][1][1]
+        self.assertEqual(splat[0], "Splat")
+        self.assertEqual(splat[1][1], "torch.Tensor.shape")
         # self.bias is None is decided in each case
         self.assertEqual(stmts(fs["Norm.shifted[bias=False]"]), [["Return", ["Var", "x"]]])
         self.assertEqual(returned(fs["Norm.shifted[bias=True]"])[1], "operator.add")
@@ -1447,17 +1448,9 @@ class Shapes(unittest.TestCase):
             for t in iterate(prog["functions"][0]["body"])
             if isinstance(t, list) and t[:1] == ["Call"]
         ]
-        self.assertIn(
-            ["Call", "torch.zeros", [["Call", "torch.Tensor.shape", [["Var", "x"]]]]], calls
-        )
-        self.assertIn(
-            [
-                "Call",
-                "torch.Tensor.reshape",
-                [["Var", "x"], ["Call", "torch.Tensor.shape", [["Var", "x"]]]],
-            ],
-            calls,
-        )
+        shape = ["Shape", [["Call", "torch.Tensor.shape", [["Var", "x"]]]]]
+        self.assertIn(["Call", "torch.zeros", [shape]], calls)
+        self.assertIn(["Call", "torch.Tensor.reshape", [["Var", "x"], shape]], calls)
 
 
 def iterate(t):
@@ -1493,22 +1486,21 @@ class Asserts(unittest.TestCase):
                 return x
             """
         )
-        # != can't be stated, so that conjunct is dropped
+        # != isn't a constraint, but it's a condition the checker can assume
         self.assertEqual(
             [s[1] for s in stmts[:-1]],
             [
                 ["Lt", ["Int", 0], ["Id", "a"]],
                 ["Le", ["Id", "a"], ["Add", ["Id", "b"], ["Int", 1]]],
                 ["Lt", ["Sub", ["Int", 0], ["Id", "b"]], ["Id", "a"]],
+                ["Not", ["Eq", ["Var", "a"], ["Var", "b"]]],
             ],
         )
 
     def test_dropped(self):
         for test in [
             "x is not None",
-            "a > 0.5",
             "isinstance(x, Tensor)",
-            "x.shape[0] == a",
             "a % 2 == 1",
         ]:
             with self.subTest(test):
@@ -1779,8 +1771,7 @@ class Slices(unittest.TestCase):
 
     def test_errors(self):
         for src, msg in [
-            ("return x[None]", "only slices, ints and lists of ints"),
-            ("return x[..., :1]", "only slices, ints and lists of ints"),
+            ("return x[(0, 1), :1]", "only slices, ints, lists of ints, None and ..."),
             ("y = x\n    y.T[:1] = x\n    return x", "only slices of local variables"),
         ]:
             with self.subTest(src):

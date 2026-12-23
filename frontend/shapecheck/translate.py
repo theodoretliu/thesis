@@ -55,7 +55,7 @@ from typing import Union
 
 from . import ir
 from .ir import Json
-from .shapes import Scope
+from .shapes import Scope, ShapeError
 from .signatures import (
     NONE,
     OPAQUE,
@@ -102,6 +102,11 @@ class ModuleClass:
     sources: dict[str, tuple[str, str]] = field(default_factory=dict)
     # user classes: __init__'s bool parameters, which may be tested as flags
     flags: list[str] = field(default_factory=list)
+    # user classes: __init__'s float parameters, which don't affect shapes
+    floats: list[str] = field(default_factory=list)
+    # user classes: the names __init__ assigns, so a parameter in it isn't the
+    # instance dim any more
+    rebound: set[str] = field(default_factory=set)
     # an nn.ModuleDict attribute's entries, as a class of their own (see
     # dict_class)
     module_dict: bool = False
@@ -340,7 +345,7 @@ def declared_attributes(
     return attrs
 
 
-def last(node: ast.expr) -> str | None:
+def last(node: ast.expr | None) -> str | None:
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
@@ -379,6 +384,12 @@ MAX_FLAGS = 4
 
 # nn.Module's training, a flag of every module
 TRAINING = "self.training"
+
+# IR calls that a dim expression can state
+ENTRY_OPS = {
+    "operator.add": "Add", "operator.sub": "Sub", "operator.mul": "Mul",
+    "operator.floordiv": "Div", "builtins.min": "Min", "builtins.max": "Max",
+}  # fmt: skip
 
 MODULE_LIST = "torch.nn.ModuleList"
 MODULE_LIST_FORM = "`nn.ModuleList([Module(...) for _ in range(n)])`"
@@ -634,7 +645,11 @@ class Translator:
         def build(nones: frozenset[str]) -> tuple[Overload, Scope]:
             if f.cls is not None and f.node.name == "__init__":
                 return build_signature(
-                    f.node, stub=False, init=True, config_class=self.config_class
+                    f.node,
+                    stub=False,
+                    init=True,
+                    config_class=self.config_class,
+                    resolve=lambda e: self.dim_value(f, e),
                 )
             instance = None if f.cls is None else f.cls.ints
             ov, scope = build_signature(
@@ -644,6 +659,7 @@ class Translator:
                 module_class=self.module_class,
                 config_class=self.config_class,
                 nones=nones,
+                resolve=lambda e: self.dim_value(f, e),
             )
             if f.cls is not None and f.cls.ints:
                 ov.sig["instances"] = f.cls.instances() + ov.sig.get("instances", [])
@@ -669,6 +685,43 @@ class Translator:
                 Variant(nones, f"{name}[{','.join(labels)}]" if nones else name, ov, scope, labels)
             )
         return out
+
+    def dim_value(self, f: Function, e: ast.expr) -> Json:
+        """The value of {e} in one of f's shapes, as a dim entry: an int
+        expression over f's parameters and self."""
+
+        def value() -> Json:
+            self.cls, self.in_instance = f.cls, False
+            self.self_name = f.node.args.args[0].arg if f.cls is not None else None
+            self.case = {}
+            args = all_args(f.node)
+            self.locals = {a.arg: a.arg for a in args if last(a.annotation) in ("int", "bool")}
+            configs = {a.arg: self.config_class(a.annotation) for a in args if a.annotation}
+            self.config_locals = {n: Config.of(c, flags=True) for n, c in configs.items() if c}
+            return self.entry(self.term(e), e)
+
+        try:
+            return self.as_instance(f.cls or ModuleClass("", []), value, own=True)
+        except NeedFlag as need:
+            raise ShapeError(
+                f"`{{{ast.unparse(e)}}}` depends on the flag `{need.key}`, and a signature can't"
+            ) from None
+        except FrontendError as err:
+            raise ShapeError(f"in `{{{ast.unparse(e)}}}`: {err.message}") from None
+
+    def entry(self, t: Json, e: ast.expr) -> Json:
+        """An int term as a dim entry."""
+        if t[0] == "Var":
+            return ir.Id(t[1])
+        if t[0] == "Lit":
+            return ir.Int(t[1])
+        if t[0] == "Call":
+            op = ENTRY_OPS.get(t[1].split(" ")[0])
+            if op is not None:
+                return ir.binop(op, *(self.entry(a, e) for a in t[2]))
+            if t[1].split(" ")[0] == "operator.neg":
+                return ir.binop("Sub", ir.Int(0), self.entry(t[2][0], e))
+        raise FrontendError(f"`{ast.unparse(e)}` isn't an int expression a dim can state", e)
 
     def module_class(self, ann: ast.expr) -> ModuleClass | None:
         """The module class an annotation names, e.g. nn.Dropout."""
@@ -837,9 +890,14 @@ class Translator:
             return
         ints = instance_ints(init)
         a = init.args
+        cls.rebound = {
+            n.id for n in ast.walk(init) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+        }
         for arg in (a.posonlyargs + a.args)[1:] + a.kwonlyargs:
             if isinstance(arg.annotation, ast.Name) and arg.annotation.id == "bool":
                 cls.flags.append(arg.arg)
+            if isinstance(arg.annotation, ast.Name) and arg.annotation.id == "float":
+                cls.floats.append(arg.arg)
             if arg.arg in ints:
                 cls.ints.append(arg.arg)
                 continue
@@ -913,6 +971,8 @@ class Translator:
             configs=cls.configs,
             sources=cls.sources,
             flags=cls.flags,
+            floats=cls.floats,
+            rebound=cls.rebound,
             module_dict=True,
         )
         self.dict_classes[id(value)] = d
@@ -1721,14 +1781,16 @@ class Translator:
     def assertion(self, s: ast.Assert) -> list[Json]:
         """An assert, which the rest of the body may assume: comparisons of
         ints with + - * //, and `a % b == 0`, written b * (a // b) == a. A call
-        or attribute in one, like x.size(1), is evaluated first. Other
-        conjuncts are dropped, which is sound.
+        or attribute in one, like x.size(1), is evaluated first. Another
+        test, like x.shape == (n, d), is stated if the checker knows what it
+        says. A conjunct that can't be translated is dropped, which is sound.
 
         In __init__, a fact about the instance dims holds for every instance,
         so it's also an ensures of the constructor, part of the class
         invariant."""
         lets: list[tuple[str, Json]] = []
         cs: list[Json] = []
+        others: list[Json] = []
         conjuncts = (
             s.test.values
             if isinstance(s.test, ast.BoolOp) and isinstance(s.test.op, ast.And)
@@ -1740,9 +1802,16 @@ class Translator:
                 cs += self.comparison(test, lets)
             except (Unstated, FrontendError, BindError):
                 del lets[mark:]
+                try:
+                    c = self.condition(test)
+                except (FrontendError, BindError):
+                    continue
+                if not isinstance(c, bool):
+                    others.append(c)
         text = self.text(s)
         out = [ir.At(s.lineno, text, ir.Let(x, t)) for x, t in lets]
         out += [ir.At(s.lineno, text, ir.Assume(c)) for c in cs]
+        out += [ir.At(s.lineno, text, ir.Assert(c)) for c in others]
         if self.in_init:
             assert self.cls is not None
             self.sig["ensures"] += [c for c in cs if about_ints(c, self.cls.ints)]
@@ -1752,6 +1821,9 @@ class Translator:
         if not isinstance(test, ast.Compare):
             raise Unstated
         a, b = test.left, test.comparators[0]
+        for x in [test.left, *test.comparators]:
+            if isinstance(x, (ast.Tuple, ast.List)) or last(x) == "shape":
+                raise Unstated  # a shape, not an int
         if len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq):
             # a % b == 0: b divides a
             mod = a if is_zero(b) else b if is_zero(a) else None
@@ -1989,6 +2061,8 @@ class Translator:
 
     def term_of(self, e: ast.expr) -> Json:
         if isinstance(e, ast.Name):
+            if self.in_instance and e.id in self.cls.rebound:
+                raise FrontendError(f"`{e.id}` is reassigned in `__init__`", e)
             if e.id in self.locals:
                 return ir.Var(self.locals[e.id])
             if e.id in self.nones:
@@ -2004,8 +2078,10 @@ class Translator:
                 raise FrontendError(
                     f"`{e.id}` can only be used for its attributes and methods here", e
                 )
+            if self.in_instance and e.id in self.cls.floats:
+                return ir.Scalar()
             if self.in_instance:
-                raise FrontendError(f"`{e.id}` isn't an int parameter of `__init__`", e)
+                raise FrontendError(f"`{e.id}` isn't an int or float parameter of `__init__`", e)
             if e.id in self.after_loop:
                 raise FrontendError(
                     f"`{e.id}` is assigned in a loop's body, which may not run, so it isn't "
@@ -2049,21 +2125,62 @@ class Translator:
             if isinstance(test, bool):
                 return self.term(e.body if test else e.orelse)
             return ir.If(test, self.term(e.body), self.term(e.orelse))
-        if isinstance(e, ast.Tuple):
+        if isinstance(e, (ast.Tuple, ast.List)):
             if any(isinstance(x, ast.Starred) for x in e.elts):
-                raise FrontendError("starred items in tuples aren't supported", e)
+                return self.shape_items(e.elts)  # (*x.shape[:-1], n) is a shape
             return ir.Tuple([self.term(x) for x in e.elts])
         if isinstance(e, ast.Subscript):
-            if isinstance(e.value, ast.Attribute) and e.value.attr == "shape":
-                raise FrontendError("`x.shape[i]` isn't supported yet", e)
             return self.subscript(e)
+        if isinstance(e, (ast.ListComp, ast.GeneratorExp)):
+            return self.comprehension(e)
         raise FrontendError(f"unsupported expression `{ast.unparse(e)}`", e)
+
+    def shape_items(self, items: list[ast.expr]) -> Json:
+        """Ints used as a shape, e.g. (n, d) or (*x.shape[:-1], d)."""
+        return ir.Shape(
+            [
+                ir.Splat(self.term(x.value)) if isinstance(x, ast.Starred) else self.term(x)
+                for x in items
+            ]
+        )
+
+    def comprehension(self, e: ast.ListComp | ast.GeneratorExp) -> Json:
+        """[f(i, d) for i, d in enumerate(x.shape)], or [f(d) for d in
+        x.shape], whose items the checker evaluates one at a time."""
+        gen = e.generators[0]
+        if len(e.generators) != 1 or gen.ifs or gen.is_async:
+            raise FrontendError(
+                f"only a comprehension with one `for` and no `if` is supported: `{self.text(e)}`", e
+            )
+        targets, source = [gen.target], gen.iter
+        if isinstance(source, ast.Call) and self.is_builtin(source.func, "enumerate"):
+            if not (isinstance(gen.target, ast.Tuple) and len(gen.target.elts) == 2):
+                raise FrontendError("`enumerate` gives pairs, e.g. `for i, d in enumerate(s)`", gen)
+            if len(source.args) != 1 or source.keywords:
+                raise FrontendError("`enumerate` with a start isn't supported", source)
+            targets, source = gen.target.elts, source.args[0]
+        if not all(isinstance(t, ast.Name) for t in targets):
+            raise FrontendError("a comprehension's variables must be names", gen.target)
+        over = self.term(source)
+        saved = (dict(self.locals), set(self.nones), set(self.masks))
+        names = [f"{t.id} (item)" for t in targets]
+        for t, name in zip(targets, names):
+            self.nones.discard(t.id)
+            self.masks.discard(t.id)
+            self.locals[t.id] = name
+        try:
+            item = self.term(e.elt)
+        finally:
+            self.locals, self.nones, self.masks = saved
+        return ir.Each(names[0] if len(names) == 2 else None, names[-1], over, item)
 
     def subscript(self, e: ast.Subscript) -> Json:
         """x[a:b:c, i, [j], ...]: each item indexes one of x's leading dims. A
         slice has Python's rules for negative and out-of-range bounds (see
         slice_dim in the checker), an int drops the dim, and a list of ints
-        keeps it with as many entries. An int or a list must be in range."""
+        keeps it with as many entries. An int or a list must be in range. None
+        is a new dim, and ... is the dims that no item takes. x may also be a
+        shape, as in x.shape[:-1]."""
         items = e.slice.elts if isinstance(e.slice, ast.Tuple) else [e.slice]
         out = []
         for item in items:
@@ -2072,14 +2189,14 @@ class Translator:
                 out.append([None if p is None or is_none(p) else self.term(p) for p in parts])
             elif isinstance(item, ast.List):
                 out.append(ir.ListItem([self.term(x) for x in item.elts]))
-            elif (
-                isinstance(item, (ast.Starred, ast.Tuple))
-                or is_none(item)
-                or (isinstance(item, ast.Constant) and item.value is Ellipsis)
-            ):
+            elif is_none(item):
+                out.append(ir.NewAxis())
+            elif isinstance(item, ast.Constant) and item.value is Ellipsis:
+                out.append(ir.Rest())
+            elif isinstance(item, (ast.Starred, ast.Tuple)):
                 raise FrontendError(
-                    "only slices, ints and lists of ints are supported in indexing yet: "
-                    f"`{self.text(e)}`",
+                    "only slices, ints, lists of ints, None and ... are supported in indexing "
+                    f"yet: `{self.text(e)}`",
                     e,
                 )
             else:
@@ -2135,10 +2252,8 @@ class Translator:
 
     def call(self, e: ast.Call) -> Json:
         f = e.func
-        if any(isinstance(a, ast.Starred) for a in e.args) or any(
-            k.arg is None for k in e.keywords
-        ):
-            raise FrontendError("*args and **kwargs in calls aren't supported", e)
+        if any(k.arg is None for k in e.keywords):
+            raise FrontendError("**kwargs in calls aren't supported", e)
         keywords = keywords_of(e)
         args: list[Arg] = list(e.args)
         cls = self.class_named(f)
@@ -2238,13 +2353,6 @@ class Translator:
             )
         if self.qualname(e) is not None:
             raise FrontendError(f"module attributes like `{ast.unparse(e)}` aren't supported", e)
-        if e.attr == "shape":
-            # the checker has no tuples of ints, only shapes
-            raise FrontendError(
-                "`x.shape` is only supported where a shape is expected, e.g. "
-                "`torch.zeros(x.shape)`",
-                e,
-            )
         if e.attr not in self.stubs.properties and e.attr in self.stubs.methods:
             raise FrontendError(f"`.{e.attr}` is a method; call it", e)
         callee = self.member(self.stubs.properties, e, "attribute")
@@ -2363,14 +2471,16 @@ class Translator:
                 break
             if p.kind == "varargs":
                 rest, i = args[i:], len(args)
-                if len(rest) == 1 and isinstance(rest[0], ast.Tuple):
+                if len(rest) == 1 and isinstance(rest[0], (ast.Tuple, ast.List)):
                     rest = list(rest[0].elts)  # reshape((n, d)) as well as reshape(n, d)
-                if len(rest) == 1 and self.is_shape(rest[0]):
-                    bound[k] = lambda a=rest[0]: self.shape_term(a)  # zeros(x.shape)
-                    continue
-                bound[k] = lambda rest=rest: ir.Shape([self.arg_term(a, None) for a in rest])
+                if any(isinstance(a, (ast.Tuple, ast.List)) for a in rest):
+                    raise BindError("a tuple isn't expected here")
+                # an only item may be a shape: zeros(x.shape)
+                bound[k] = lambda rest=rest: self.shape_items(rest)
                 continue
             if i < len(args):
+                if isinstance(args[i], ast.Starred):
+                    raise BindError("* is only supported for a shape's sizes")
                 bound[k] = self.arg_thunk(args[i], p)
                 i += 1
         if i < len(args):
@@ -2393,13 +2503,8 @@ class Translator:
         return [bound[k] for k in range(len(params))]
 
     def arg_thunk(self, a: Arg, p: Param) -> Callable[[], Json]:
-        # a tuple for a shape parameter is a binding error, found eagerly
-        if (
-            not isinstance(a, tuple)
-            and p.shape
-            and not isinstance(a, ast.Tuple)
-            and not self.is_shape(a)
-        ):
+        # an int for a shape is a binding error, found eagerly
+        if p.shape and isinstance(a, ast.Constant):
             raise BindError(f"`{p.name}` takes a tuple of ints")
         if p.items is not None:
             # overloads differ in how many arrays they take
@@ -2411,24 +2516,6 @@ class Translator:
         if isinstance(a, ast.Tuple) and not p.shape:
             raise BindError("a tuple isn't expected here")
         return lambda: self.arg_term(a, p)
-
-    def is_shape(self, a: Arg) -> bool:
-        """Whether an argument is x.shape, a tensor's shape."""
-        return (
-            isinstance(a, ast.Attribute)
-            and a.attr == "shape"
-            and self.instance(a.value) is None
-            and self.config_value(a.value) is None
-            and self.qualname(a.value) is None
-        )
-
-    def shape_term(self, a: ast.Attribute) -> Json:
-        """x.shape where a shape is expected: the stub property, whose value
-        is a shape (Shape["*A"])."""
-        callee = self.stubs.functions.get("torch.Tensor.shape")
-        if callee is None:
-            raise FrontendError("no stub for `.shape` (torch.Tensor.shape)", a)
-        return self.stub_call(callee, [("receiver", self.term(a.value))], {}, a)
 
     def none_value(self, a: Arg) -> bool:
         """Whether an argument is None (see static_none)."""
@@ -2442,8 +2529,11 @@ class Translator:
         if isinstance(a, tuple):
             return a[1]
         if p is not None and p.value is not None:
+            named = isinstance(a, ast.Constant) and isinstance(a.value, str)
             if is_none(a) or self.value_kind(a) == p.value:
                 return OPAQUE
+            if named and p.value.endswith(".device"):
+                return OPAQUE  # "cuda"
             raise BindError(f"`{p.name}` takes a `{p.value}`")
         if p is not None and self.none_value(a):
             if p.optional:
@@ -2463,11 +2553,11 @@ class Translator:
                 raise BindError(f"`{p.name}` takes a `{p.module.name}` module")
             return inst.ints
         if p is not None and p.shape:
-            if self.is_shape(a):
-                return self.shape_term(a)
-            if not isinstance(a, ast.Tuple):
-                raise BindError(f"`{p.name}` takes a tuple of ints")
-            return ir.Shape([self.term(x) for x in a.elts])
+            if isinstance(a, (ast.Tuple, ast.List)):
+                return self.shape_items(a.elts)
+            return ir.Shape([ir.Splat(self.term(a))])
+        if self.value_kind(a) is not None:
+            raise BindError(self.value_error(a, self.value_kind(a)))
         if isinstance(a, ast.Tuple):
             raise BindError("a tuple isn't expected here")
         return self.term(a)

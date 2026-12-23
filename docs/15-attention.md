@@ -150,7 +150,9 @@ sizes multiply to 0. The layers' `forward`s infer the same in turn.
   heads, and `fold` with an assert. It also runs under jaxtyping's runtime checker, which rejects a mask
   of higher rank than `*b` and a `#q` that's neither `q` nor 1. `examples/fail/mask_heads.py` forgets
   `unsqueeze(1)` for the heads, `examples/fail/optional_none.py` uses a mask that may be `None`, and
-  `examples/fail/heads_indivisible.py` drops `assert d_model % h == 0`.
+  `examples/fail/heads_indivisible.py` drops `assert d_model % h == 0`. (Since
+  [24-shapes-as-values.md](24-shapes-as-values.md) that's inferred as a precondition, and a caller with 3
+  heads of 10 dims is rejected.)
 - `frontend/tests/test_goal.py`: `PASSING` has 17 functions.
 
 ## Limitations

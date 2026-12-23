@@ -42,6 +42,8 @@ uvx ruff format . && uvx ruff check .
 every `# expect-error:` substring in its output.
 
 `examples/goal/transformer.py` is the first goal (docs/12-transformer-goal.md),
-and `examples/goal/gpt.py` (nanoGPT) is the current one (docs/17-nanogpt-goal.md).
-`frontend/tests/test_goal.py` and `test_gpt_goal.py` ratchet which of their
-functions check: when one starts checking, add it to `PASSING`.
+`examples/goal/gpt.py` (nanoGPT) the second (docs/17-nanogpt-goal.md), and
+`examples/goal/llama.py` (Llama 3) is the current one (docs/23-llama-goal.md).
+`frontend/tests/test_goal.py`, `test_gpt_goal.py` and `test_llama_goal.py`
+ratchet which of their functions check: when one starts checking, add it to
+`PASSING`.

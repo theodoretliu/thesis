@@ -279,3 +279,230 @@ class Sampling(Checks):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShapeValues(Checks):
+    """x.shape as a tuple of ints, and {e} in a shape (docs/24)."""
+
+    def test_unpack_index_and_slice(self):
+        self.accepts(
+            """
+            def f(x: Float[Tensor, "a b c"]) -> Float[Tensor, "c a b"]:
+                a, _, c = x.shape
+                return torch.zeros(c, *x.shape[:-1]) + torch.zeros(x.shape[-1], a, x.shape[1])
+            """
+        )
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "a b c"]) -> Float[Tensor, "a b"]:
+                return torch.zeros(x.shape[1:])
+            """,
+            "expected a, got b",
+        )
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "a b c"]) -> Float[Tensor, "a"]:
+                a, b = x.shape
+                return torch.zeros(a)
+            """,
+            "can't unpack shape [a, b, c] into 2 names",
+        )
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "a b"]) -> Float[Tensor, "a"]:
+                return torch.zeros(x.shape[2])
+            """,
+            "index 2 is out of range",
+        )
+
+    def test_unknown_number_of_dims(self):
+        self.accepts(
+            """
+            def f(x: Float[Tensor, "*b n d"]) -> Float[Tensor, "*b d n"]:
+                return torch.zeros(*x.shape[:-2], x.shape[-1], x.shape[-2])
+            """
+        )
+        # *b may have no dims, or several
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "*b n d"]) -> Float[Tensor, "n"]:
+                return torch.zeros(x.shape[0])
+            """,
+            "index 0 is out of range or unknown",
+        )
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "*b n d"]) -> Float[Tensor, "n d"]:
+                return torch.zeros(x.shape[1:])
+            """,
+            "the position isn't known",
+        )
+
+    def test_comprehensions(self):
+        self.accepts(
+            """
+            def f(x: Float[Tensor, "a b c"]) -> Float[Tensor, "1 b 1"]:
+                return torch.zeros([d if i == 1 else 1 for i, d in enumerate(x.shape)])
+
+            def doubled(x: Float[Tensor, "a b"]) -> Float[Tensor, "2*a 2*b"]:
+                return torch.zeros(*[2 * d for d in x.shape])
+            """
+        )
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "a b c"]) -> Float[Tensor, "1 b 1"]:
+                return torch.zeros([d if i == 0 else 1 for i, d in enumerate(x.shape)])
+            """,
+            "expected 1, got a",
+        )
+
+    def test_asserted_shapes(self):
+        self.accepts(
+            """
+            def f(x: Float[Tensor, "a b"], y: Float[Tensor, "c d"]) -> Float[Tensor, "a b"]:
+                assert x.shape == y.shape
+                return x + y
+
+            def g(x: Float[Tensor, "a b"], y: Float[Tensor, "c"]) -> Float[Tensor, "a b"]:
+                assert y.shape == (x.shape[1],)
+                return x + y
+            """
+        )
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "a b"], y: Float[Tensor, "c d"]) -> Float[Tensor, "a b"]:
+                assert x.shape != y.shape
+                return x + y
+            """,
+            "Cannot compute Broadcasted",
+        )
+
+    def test_expressions_in_shapes(self):
+        self.accepts(
+            """
+            class Heads(nn.Module):
+                def __init__(self, d: int, h: int):
+                    super().__init__()
+                    assert d % h == 0
+                    self.h = h
+                    self.width = d // h
+
+                def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n h {self.width}"]:
+                    return x.view(x.size(0), self.h, -1)
+
+            def grid(n: int, m: int = 2) -> Float[Tensor, "{n+1} {n*m}"]:
+                return torch.zeros(n + 1, m * n)
+            """,
+            {
+                "Heads.__init__": ["h >= 1"],
+                "Heads.forward": ["n >= 1"],
+                "grid": ["n >= 0", "m >= 0"],
+            },
+        )
+        self.rejects(
+            """
+            def grid(n: int) -> Float[Tensor, "{n+1}"]:
+                return torch.zeros(n)
+            """,
+            "expected n + 1, got n",
+        )
+        self.rejects(
+            """
+            def grid(n: int) -> Float[Tensor, "{math.sqrt(n)}"]:
+                return torch.zeros(n)
+            """,
+            "isn't an int expression a dim can state",
+        )
+
+    def test_reassigned_constructor_parameter(self):
+        # self.proj maps d to 2 * d dims, not to d
+        self.rejects(
+            """
+            class Doubled(nn.Module):
+                def __init__(self, d: int, e: int):
+                    super().__init__()
+                    e = 2 * e
+                    self.proj = nn.Linear(d, e)
+
+                def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n e"]:
+                    return self.proj(x)
+            """,
+            "`e` is reassigned in `__init__`",
+        )
+
+    def test_new_axes_and_ellipsis(self):
+        self.accepts(
+            """
+            def f(x: Float[Tensor, "a b c"]) -> Float[Tensor, "a 1 b"]:
+                return x[:, None, ..., 0]
+
+            def last(x: Float[Tensor, "*s n"]) -> Float[Tensor, "*s"]:
+                return x[..., -1]
+            """,
+            {"f": ["c >= 1"], "last": ["n >= 1"]},
+        )
+        self.rejects(
+            """
+            def last(x: Float[Tensor, "*s n"]) -> Float[Tensor, "*s"]:
+                return x[..., -1, :]
+            """,
+        )
+
+    def test_expand(self):
+        self.accepts(
+            """
+            def f(x: Float[Tensor, "a 1 c"], k: int) -> Float[Tensor, "2 a {k} c"]:
+                return x.expand(2, -1, k, -1)
+            """,
+            {"f": ["k >= 0"]},
+        )
+        # a new dim can't be -1, and only a 1 expands
+        for sizes in ["-1, 3, 3", "4, 3"]:
+            with self.subTest(sizes):
+                self.rejects(
+                    f"""
+                    def f(x: Float[Tensor, "3 3"]) -> Float[Tensor, "3 3"]:
+                        return x.expand({sizes})
+                    """
+                )
+
+    def test_divisibility_is_inferred(self):
+        src = """
+            def pairs(x: Float[Tensor, "n d"]) -> Float[Tensor, "n d//2 2"]:
+                return x.reshape(x.size(0), -1, 2)
+
+            def split(x: Float[Tensor, "n d"], h: int) -> Float[Tensor, "n {h} {d//h}"]:
+                return x.view(x.shape[0], h, x.shape[1] // h)
+            """
+        self.accepts(
+            src.replace("{d//h}", "d//h").replace("{h}", "h"),
+            {"pairs": ["d % 2 == 0", "n >= 1"], "split": ["d % h == 0", "h >= 1"]},
+        )
+        # callers prove it, or need it in turn
+        self.accepts(
+            src[: src.index("def split")]
+            + """
+            def even(x: Float[Tensor, "n 6"]) -> Float[Tensor, "n 3 2"]:
+                return pairs(x)
+
+            def doubled(x: Float[Tensor, "n d"]) -> Float[Tensor, "n d 2"]:
+                return pairs(torch.zeros(x.size(0), 2 * x.size(1)))
+
+            def passed(x: Float[Tensor, "n e"]) -> Float[Tensor, "n e//2 2"]:
+                return pairs(x)
+            """,
+            {
+                "pairs": ["d % 2 == 0", "n >= 1"],
+                "even": ["n >= 1"],
+                "doubled": ["n >= 1"],
+                "passed": ["e % 2 == 0", "n >= 1"],
+            },
+        )
+        self.rejects(
+            src[: src.index("def split")]
+            + """
+            def odd(x: Float[Tensor, "n 5"]) -> Float[Tensor, "n 2 2"]:
+                return pairs(x)
+            """,
+            "d % 2 == 0 (d = 5)",
+        )

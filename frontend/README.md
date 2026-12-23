@@ -77,6 +77,7 @@ Shape strings follow jaxtyping:
 | `*#batch` | a run of dims that broadcasts to `batch`: no more dims, each 1 or `batch`'s. The first occurrence binds `batch` exactly |
 | `#n` | `n` or 1. In a parameter, like `n`, it binds `n` where it first appears. In a return type, a parameter must bind `n` |
 | `dim-1`, `2*dim`, `(n+1)//2` | arithmetic with `+ - * //` on names and ints |
+| `{n+1}`, `{self.head_dim//2}` | the value of a Python expression over the arguments: ints, configs' fields and `self`'s attributes |
 
 A name that only the return type mentions is existential. Shape names and Python parameter names are
 separate, as in jaxtyping, except for ints: a dim named after an int parameter is its value, so
@@ -121,7 +122,8 @@ Bodies must be straight-line code, apart from `if`s that are decided statically 
   checked once for each value. See [Flags](#flags).
 - `assert`: the rest of the body assumes it. Comparisons of ints with `+ - * //` are stated, and so is
   `a % b == 0`, as `b * (a // b) == a`. A call in one, like `x.size(1)`, is evaluated first. Anything else
-  in an assert is dropped, which is sound. A divisor may be inferred positive, like a size.
+  in an assert that the checker can test, like `x.shape == (n, d)` or `n != m`, is assumed too, and what it
+  can't is dropped, which is sound. A divisor may be inferred positive, like a size.
 - `for layer in self.layers:` over an `nn.ModuleList`. The body is checked once, and the locals it
   reassigns must keep their shapes. See [Modules](#modules).
 - `x[a:b] = v` assigns into a slice. `v` must broadcast to the slice, and `x` keeps its shape.
@@ -133,12 +135,15 @@ Bodies must be straight-line code, apart from `if`s that are decided statically 
 - Expressions: local variables, int/bool/float literals, `float` of a constant (`float("-inf")`), calls, `+ - * / // ** @ & | ^`, unary `-` and
   `~`, comparisons, methods (`x.sum(-1)`, `x.size(-1)`), properties (`x.mT`), tuples, and tuples of ints
   as shapes (`x.reshape((n, d))`). One entry of a shape may be `-1` where the stub determines it, as in
-  `x.reshape(-1, d)`. `x.shape` is a shape too, but only where one is expected: `torch.zeros(x.shape)`.
+  `x.reshape(-1, d)`.
+- `x.shape` is a tuple of ints: `x.shape[0]`, `x.shape[:-1]`, `n, d = x.shape`, `(*x.shape[:-1], -1, 2)`,
+  `x.view(*shape)`, `len(x.shape)`, and `[d if i == 1 else 1 for i, d in enumerate(x.shape)]`.
 - Indexing `x[a:b:c, i, [j], ...]` of the leading dims. A slice has Python's rules: negative bounds count
   from the end, and bounds past the end are clamped. So `x[:, :n]` has `min(n, m)` columns, which is `n`
   after `assert n <= m`. The step must be positive. An int `i` drops the dim, and a list of ints keeps it
   with as many entries, so `x[:, [-1], :]` is the last position with its dim. Both must be in range. Only
-  one list is supported, and not with ints, since torch's advanced indexing would move the dims.
+  one list is supported, and not with ints, since torch's advanced indexing would move the dims. `None` is a
+  new dim of size 1, and `...` the dims that no item takes.
 
 - `a if test else b`, where the test isn't known until the code runs. Each branch is checked given what the
   test says about ints, and the result is whichever ran: `x if x.size(1) <= k else x[:, -k:]` has
@@ -150,8 +155,7 @@ Bodies must be straight-line code, apart from `if`s that are decided statically 
 - `min` and `max` of two ints, and `@torch.no_grad()` and `@torch.inference_mode()` on a method.
 
 Anything else gets an explicit error, and the rest of the file is still checked. That covers other control
-flow, augmented assignment (`x += y`), indexing with `None` or `...`, reading through a mask, `x.shape` as a value,
-lambdas, and module-level values.
+flow, augmented assignment (`x += y`), reading through a mask, lambdas, and module-level values.
 
 ## Optional parameters
 
@@ -354,7 +358,8 @@ same syntax as user code, plus what library signatures need and jaxtyping can't 
   asserts determines it, like reshape's `assert prod(A) == prod(B)`: the other sizes must have a positive
   product that divides the total. Any other negative entry is an error, and a possibly negative one
   needs an inferred precondition.
-- Asserts in the body are preconditions (`assert prod(A) == prod(B)`), or postconditions if they mention
+- Asserts in the body are preconditions (`assert prod(A) == prod(B)`, or `assert broadcasts(A, B)` for
+  `expand`), or postconditions if they mention
   an existential (`assert m <= n` for `unique`).
 - `Optional[T]` parameters, as in user code: `layer_norm`'s `weight` and `bias`. A call with `None` goes to
   the stub's case without it, e.g. `torch.nn.functional.layer_norm[bias=None]`.
@@ -385,7 +390,7 @@ The shipped stubs cover common torch functions, `Tensor` methods, `torch.nn.func
 `nn.Linear`, `nn.Embedding`, `nn.LayerNorm`, `nn.Dropout`, `nn.ReLU` and `nn.GELU`, `nn.Parameter`,
 `math.sqrt`/`math.log`, `F.scaled_dot_product_attention`, and Python's operators. `x.size()` and
 `x.split(s, dim)` have an overload per rank (1 to 6) and per number of pieces (1 to 4). `Tensor.shape` is a property whose value is a shape
-(`-> Shape["*A"]`), and the frontend only allows it where a shape is expected. `operator.setitem(target, value)` is slice assignment: the frontend passes the slice
+(`-> Shape["*A"]`). `operator.setitem(target, value)` is slice assignment: the frontend passes the slice
 itself as `target`. `torch.dtype` and `torch.device` are kinds of values, with the dtypes as constants, and
 the creation functions take `dtype` and `device`. `nn.ModuleList` and `nn.ModuleDict` have no stubs; the
 frontend handles them. A call with no stub is an error, never an unknown shape.
@@ -401,17 +406,19 @@ entry  ["Id", n] ["Int", i] ["Add"|"Sub"|"Mul"|"Div"|"Min"|"Max", e, e] ["Spread
        ["Swap", A, idx, idx] ["SetAt", A, [idx], e] ["InsertAt", A, idx, e] ["Prod", A] ["Rank", A]
        ["Index", A, idx]
                                                                  idx is a name or an int
-typ    ["Array", [entry]] ["Int"] ["IntExpr", entry] ["Literal", i] ["Tuple", [typ]]
+typ    ["Array", [entry]] ["ShapeType", [entry]] ["Int"] ["IntExpr", entry] ["Literal", i] ["Tuple", [typ]]
        ["Optional", typ]                                         return types only
-constr ["Eq"|"Le"|"Lt", entry, entry]
+constr ["Eq"|"Le"|"Lt", entry, entry] ["BroadcastsTo", A, B]
 sig    {"params": [[name, typ]], "ret": typ, "requires": [constr], "exists": [name], "ensures": [constr],
         "invariant": [constr], "instances": [{"init": f, "ints": [[init_param, param]]}]}
 term   ["Var", x] ["Lit", i] ["Call", f, [term]] ["Shape", [term]] ["Scalar"] ["Tuple", [term]]
        ["Slice", term, [item]] ["If", cond, term, term]
+       ["Splat", term] ["Each", i | null, x, term, term]         *t in a Shape, and [e for i, x in enumerate(t)]
 cond   ["Lt"|"Le"|"Eq", term, term] ["Not", cond] ["And"|"Or", [cond]] ["Unknown", [term]]
-item   [start, stop, step] ["Index", term] ["List", [term]]   start, stop, step are terms or null
+item   [start, stop, step] ["Index", term] ["List", [term]] ["NewAxis"] ["Rest"]
+                                                                 start, stop, step are terms or null
 stmt   ["Let", x, term] ["LetAnnot", x, typ, term] ["Unpack", [x], term] ["Return", term]
-       ["Assume", constr] ["Loop", [[x_before, x_after]], [stmt]] ["At", line, text, stmt]
+       ["Assume", constr] ["Assert", cond] ["Loop", [[x_before, x_after]], [stmt]] ["At", line, text, stmt]
        ["For", x, start, stop, [[x_before, x_after]], [stmt]]
 
 program {"env": [{"name": f, "overloads": [sig]}],
@@ -423,7 +430,8 @@ program {"env": [{"name": f, "overloads": [sig]}],
 assumed by the body and by callers. Each instance says that some of the parameters are an instance's dims:
 the CLI adds the constructor `init`'s requires and ensures, renamed to those parameters, to the invariant.
 A method has one instance, for `self`, and each module parameter adds one. `Assume` is an assert: the
-rest of the body assumes the constraint, whose names are the body's int locals. `Loop` is a body that
+rest of the body assumes the constraint, whose names are the body's int locals. `Assert` is one whose test
+isn't a constraint on ints. `Loop` is a body that
 runs any number of times: each pair names a local before and after the body, which must keep its shape.
 Afterwards the locals are as before the loop. `For` is a loop over `range(start, stop)`, whose pairs may also
 grow by the same amount in each iteration. `If` is a conditional whose test is only known at run time:

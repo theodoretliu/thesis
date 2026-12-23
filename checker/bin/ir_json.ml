@@ -58,6 +58,7 @@ let rec entry (j : Yojson.Safe.t) : entry =
 let rec typ (j : Yojson.Safe.t) : typ =
   match j with
   | `List [ `String "Array"; l ] -> Nparray (list entry l)
+  | `List [ `String "ShapeType"; l ] -> TypeShape (list entry l)
   | `List [ `String "Int" ] -> TypeInt
   | `List [ `String "IntExpr"; e ] -> IntExpr (entry e)
   | `List [ `String "Literal"; i ] -> TypeLiteralInt (int i)
@@ -70,6 +71,7 @@ let constr (j : Yojson.Safe.t) : constr =
   | `List [ `String "Eq"; a; b ] -> Eq (entry a, entry b)
   | `List [ `String "Le"; a; b ] -> Le (entry a, entry b)
   | `List [ `String "Lt"; a; b ] -> Lt (entry a, entry b)
+  | `List [ `String "BroadcastsTo"; a; b ] -> BroadcastsTo (string a, string b)
   | j -> bad "a constraint" j
 
 let param (j : Yojson.Safe.t) : string * typ =
@@ -109,6 +111,10 @@ let rec term (j : Yojson.Safe.t) : term =
   | `List [ `String "Lit"; i ] -> Lit (int i)
   | `List [ `String "Call"; f; args ] -> Call (string f, list term args)
   | `List [ `String "Shape"; ts ] -> Shape (list term ts)
+  | `List [ `String "Splat"; t ] -> Splat (term t)
+  | `List [ `String "Each"; i; x; s; t ] ->
+      let i = match i with `Null -> None | i -> Some (string i) in
+      Each (i, string x, term s, term t)
   | `List [ `String "Scalar" ] -> Scalar
   | `List [ `String "Tuple"; ts ] -> Tup (list term ts)
   | `List [ `String "Slice"; t; items ] ->
@@ -116,6 +122,8 @@ let rec term (j : Yojson.Safe.t) : term =
       let item = function
         | `List [ `String "Index"; i ] -> Point (term i)
         | `List [ `String "List"; is ] -> Points (list term is)
+        | `List [ `String "NewAxis" ] -> NewAxis
+        | `List [ `String "Rest" ] -> Rest
         | `List [ a; b; c ] -> Range (part a, part b, part c)
         | j ->
             bad
@@ -149,6 +157,7 @@ let rec stmt (j : Yojson.Safe.t) : stmt =
   | `List [ `String "Return"; t ] -> Return (term t)
   | `List [ `String "Unpack"; xs; t ] -> Unpack (list string xs, term t)
   | `List [ `String "Assume"; c ] -> Assume (constr c)
+  | `List [ `String "Assert"; c ] -> Assert (cond c)
   | `List [ `String "Loop"; carried; body ] ->
       Loop (list carried_local carried, list stmt body)
   | `List [ `String "For"; x; start; stop; carried; body ] ->

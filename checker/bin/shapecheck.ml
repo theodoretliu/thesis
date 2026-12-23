@@ -10,11 +10,18 @@ open Numpy_checking.Typing
 
 type result = { name : string; error : string option; inferred : constr list }
 
-(* a bound inferred for a parameter, e.g. n >= 0 *)
+(* a fact inferred for the parameters, e.g. n >= 0 *)
 let string_of_inferred = function
-  | Le (Int k, Id x) -> x ^ " >= " ^ string_of_int k
-  | Le (Id x, Id y) -> x ^ " <= " ^ y
-  | Lt (Id x, Id y) -> x ^ " < " ^ y
+  | Le ((Int _ as k), x) -> string_of_entry x ^ " >= " ^ string_of_entry k
+  | Lt ((Int _ as k), x) -> string_of_entry x ^ " > " ^ string_of_entry k
+  | Le (x, y) -> string_of_entry x ^ " <= " ^ string_of_entry y
+  | Lt (x, y) -> string_of_entry x ^ " < " ^ string_of_entry y
+  | Eq (Mul (b, Div (a, b')), a') when a = a' && b = b' ->
+      let atom = function
+        | (Id _ | Int _) as e -> string_of_entry e
+        | e -> "(" ^ string_of_entry e ^ ")"
+      in
+      atom a ^ " % " ^ atom b ^ " == 0"
   | c -> show_constr c
 
 (* bodies may infer preconditions, which callers' bodies then have to prove,
@@ -44,6 +51,7 @@ let rename_constr (ints : (string * string) list) (c : constr) : constr option =
   | Eq (a, b) -> both (fun a b -> Eq (a, b)) entry a b
   | Le (a, b) -> both (fun a b -> Le (a, b)) entry a b
   | Lt (a, b) -> both (fun a b -> Lt (a, b)) entry a b
+  | BroadcastsTo _ -> None
 
 let check_all ({ env; items } : Ir_json.program) : result list =
   let error_of f =

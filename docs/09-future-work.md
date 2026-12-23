@@ -128,12 +128,12 @@ same work around one target, the Transformer, and adds what it needs (modules, i
 
 ## Next goal: nanoGPT
 
-Started: the target is [`examples/goal/gpt.py`](../examples/goal/gpt.py), nanoGPT's `model.py` with
-jaxtyping annotations. Its gaps, decisions and milestones are in [17-nanogpt-goal.md](17-nanogpt-goal.md).
+Done: all of [`examples/goal/gpt.py`](../examples/goal/gpt.py), nanoGPT's `model.py` with jaxtyping
+annotations, checks ([17-nanogpt-goal.md](17-nanogpt-goal.md)).
 
-**Stretch goal: Llama** (Meta's reference `model.py`, or LitGPT's). It adds grouped-query attention
-(`repeat_kv`), rotary embeddings with complex tensors (`view_as_complex`), and a KV cache sliced from a
-symbolic `start_pos`.
+**Then Llama,** started: Meta's reference `model.py`, [`examples/goal/llama.py`](../examples/goal/llama.py). It
+adds grouped-query attention (`repeat_kv`), rotary embeddings with complex tensors (`view_as_complex`), and a
+KV cache sliced from a symbolic `start_pos` ([23-llama-goal.md](23-llama-goal.md)).
 
 **Not next:** ViT-style code built on `einops.rearrange` needs its pattern strings stubbed, and a diffusion
 U-Net's skip connections push and pop tensors of different shapes in loops.

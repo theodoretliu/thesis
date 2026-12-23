@@ -125,5 +125,4 @@ that aren't shapes, like `device` ([21-the-model.md](21-the-model.md)).
 Milestone 5 decides how a loop's invariant names the iteration count (N13). After each milestone, add the
 names that now check to `PASSING` in `test_gpt_goal.py`.
 
-**Stretch goal: Llama** (Meta's reference `model.py`, or LitGPT's), unchanged from
-[09-future-work.md](09-future-work.md#next-goal-nanogpt).
+**Next: Llama** (Meta's reference `model.py`), in [23-llama-goal.md](23-llama-goal.md).

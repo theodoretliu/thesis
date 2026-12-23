@@ -187,7 +187,7 @@ def typ_of_ast(ann: ast.expr, scope: Scope, binding: bool, what: str) -> tuple[J
         if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
             raise FrontendError(f'expected {name}["..."] on {what}', ann)
         if name == "Shape":
-            return ir.Array(parse_shape(arg.value, scope, binding)), True
+            return ir.ShapeType(parse_shape(arg.value, scope, binding)), True
         try:
             node = ast.parse(arg.value, mode="eval").body
         except SyntaxError:
@@ -255,6 +255,8 @@ def entry_names(e: Json) -> Iterable[str]:
     if isinstance(e, list) and e:
         if e[0] == "Id":
             yield e[1]
+        elif e[0] == "BroadcastsTo":
+            return
         else:
             for x in e[1:]:
                 yield from entry_names(x)
@@ -264,6 +266,13 @@ def constraints(test: ast.expr, scope: Scope) -> list[Json]:
     """The constraints an assert states, e.g. assert prod(A) == prod(B)."""
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
         return [c for v in test.values for c in constraints(v, scope)]
+    if (
+        isinstance(test, ast.Call)
+        and last_name(test.func) == "broadcasts"
+        and len(test.args) == 2
+        and all(isinstance(a, ast.Name) for a in test.args)
+    ):
+        return [["BroadcastsTo", test.args[0].id, test.args[1].id]]
     if not isinstance(test, ast.Compare):
         raise FrontendError(f"unsupported assert `{ast.unparse(test)}`", test)
     out = []
@@ -328,6 +337,7 @@ def build_signature(
     config_class: Callable[[ast.expr], Any] | None = None,
     nones: frozenset[str] = frozenset(),
     value_kind: Callable[[ast.expr], str | None] | None = None,
+    resolve: Callable[[ast.expr], Json] | None = None,
 ) -> tuple[Overload, Scope]:
     """The signature of fn, and the scope its body's annotations share. A
     method has an instance: its class's instance dims, which come first as
@@ -340,6 +350,7 @@ def build_signature(
     parameters that are None in this signature. value_kind gives the kind of
     value an annotation names that isn't a shape (e.g. torch.device): such a
     parameter isn't in the IR, and it may be None without being Optional.
+    resolve gives the value of a {expression} in a shape, as a dim entry.
     Params lists every parameter, for binding calls."""
     a = fn.args
     if a.kwarg is not None:
@@ -349,7 +360,7 @@ def build_signature(
         raise FrontendError("a method needs a `self` parameter", fn)
     instance = instance or []
     int_params: set[str] = set(instance)
-    scope = Scope(stub)
+    scope = Scope(stub, resolve=resolve)
     taken = (set() if stub else names_in(shape_strings(fn))) | set(instance)
 
     def ir_name(name: str, typ: Json) -> str:
@@ -527,7 +538,7 @@ ATTRIBUTE_VALUE = "(value)"
 
 def arrays(typ: Json) -> Iterable[Json]:
     """The array types in a type, including a tuple's elements."""
-    if typ[0] == "Array":
+    if typ[0] in ("Array", "ShapeType"):
         yield typ
     elif typ[0] == "Tuple":
         for t in typ[1]:

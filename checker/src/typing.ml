@@ -34,6 +34,7 @@ type entry =
 
 type typ =
   | Nparray of entry list
+  | TypeShape of entry list (* a tuple of ints used as a shape, like x.shape *)
   | TypeInt
   | IntExpr of entry (* an int whose value is the given dimension expression *)
   | TypeLiteralInt of int (* python Literal[i]; bools are 0 and 1 *)
@@ -46,7 +47,12 @@ type typ =
 type funtyp = (string * typ) list * typ
 
 (* relations between arithmetic dimensions *)
-type constr = Eq of entry * entry | Le of entry * entry | Lt of entry * entry
+type constr =
+  | Eq of entry * entry
+  | Le of entry * entry
+  | Lt of entry * entry
+  | BroadcastsTo of string * string
+    (* spread A broadcasts to spread B: x.expand( *B) for x: [*A] *)
 [@@deriving show]
 
 (* a function type with refinements:
@@ -73,6 +79,7 @@ type signature = {
 
 type arg =
   | Dimensions of string list
+  | Sizes of string list (* a shape itself, x.shape, rather than an array *)
   | LiteralInt of int
   | Int (* an int with no known value or identity *)
   | SymInt of string (* an int whose value is the named z3 variable *)
@@ -184,6 +191,8 @@ let string_of_dims l =
   "[" ^ String.concat ", " (List.map string_of_dim (Z3utils.expand l)) ^ "]"
 
 let rec string_of_typ = function
+  | TypeShape l ->
+      "shape (" ^ String.concat ", " (List.map string_of_entry l) ^ ")"
   | Nparray l ->
       "array[" ^ String.concat ", " (List.map string_of_entry l) ^ "]"
   | TypeInt -> "int"
@@ -195,6 +204,7 @@ let rec string_of_typ = function
   | TypeOptional t -> "Optional[" ^ string_of_typ t ^ "]"
 
 let rec string_of_arg = function
+  | Sizes l -> "shape " ^ string_of_dims l
   | Dimensions l -> "array of shape " ^ string_of_dims l
   | LiteralInt i -> "Literal[" ^ string_of_int i ^ "]"
   | Int -> "int"
@@ -399,7 +409,7 @@ let check_args_signature (funargtyps : (string * typ) list) :
           (* e may only mention what earlier parameters bound *)
           check_arith_signature (vars, spread_vars, param_var_mapping) e;
           (vars, spread_vars, new_param_var_mapping)
-      | Nparray l ->
+      | Nparray l | TypeShape l ->
           let new_vars, new_spread_vars, new_param_var_mapping =
             List.fold_left
               (fun acc e -> check_entry_signature acc e true)
@@ -418,6 +428,10 @@ let check_constr_signature ctx (c : constr) : unit =
   | Eq (e1, e2) | Le (e1, e2) | Lt (e1, e2) ->
       check_arith_signature ctx e1;
       check_arith_signature ctx e2
+  | BroadcastsTo (a, b) ->
+      let _, spreads, _ = ctx in
+      if not (StringSet.mem a spreads && StringSet.mem b spreads) then
+        raise (KindError "BroadcastsTo needs already-bound spread vars")
 
 let check_signature (sg : signature) : unit =
   let ((vars, spread_vars, param_vars) as ctx) =
@@ -448,7 +462,7 @@ let check_signature (sg : signature) : unit =
     | TypeOptional (TypeOptional _) ->
         raise (KindError "Optional of an Optional isn't supported")
     | TypeOptional t -> check_ret t
-    | Nparray l ->
+    | Nparray l | TypeShape l ->
         ignore
           (List.fold_left
              (fun acc e ->
@@ -871,6 +885,7 @@ and check_and_update_mapping (curr_typ : typ) (l2 : arg)
     fail restfunargstyps (fun () ->
         match curr_typ with
         | Nparray _ -> "expected an array"
+        | TypeShape _ -> "expected a shape"
         | _ -> "expected an int")
   in
   match (curr_typ, l2) with
@@ -901,6 +916,10 @@ and check_and_update_mapping (curr_typ : typ) (l2 : arg)
               ^ ", got " ^ string_of_expr value)
       | Error err -> fail restfunargstyps (fun () -> show_dim_error err)
       end
+  (* a shape is matched like an array's *)
+  | TypeShape l1, Sizes l2 ->
+      check_and_update_mapping (Nparray l1) (Dimensions l2) mapping
+        restfunargstyps restargtyps
   (* the type is nparray and list of dimensions was provided *)
   | Nparray l1, Dimensions l2 ->
       let attempt l2 =
@@ -1192,8 +1211,11 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
 type inference = {
   candidates : (Z3.Expr.expr * constr) list; (* stronger facts first *)
   mutable inferred : constr list; (* newest first *)
-  names : (string * Z3.Expr.expr) list;
-      (* the signature's int parameters and dims, which relations are about *)
+  mutable names : (entry * Z3.Expr.expr) list;
+      (* what relations are about: the signature's int parameters and dims,
+         and then the arithmetic on them that the signature states or the body
+         computes, e.g. start + n or dim // heads *)
+  known : (string, entry) Hashtbl.t; (* the names of the body's computed ints *)
   mutable relations : (Z3.Expr.expr * constr) list;
       (* relations slices may need, e.g. t <= block_size (see slice_dim) *)
 }
@@ -1235,24 +1257,124 @@ let prove_or_infer (e : Z3.Expr.expr) : bool =
         needed;
       true
 
-(* a relation between two of the signature's names equal to a and b, e.g.
-   Le (Id t, Id block_size) for a slice's stop and its dim: the fact over the
-   names' values, which outlive the statement being checked, and the constr *)
+(* the name equal to e, or the arithmetic on names, and its value over theirs,
+   which outlives the statement being checked *)
+let named (inf : inference) (e : Z3.Expr.expr) : (entry * Z3.Expr.expr) option =
+  let known =
+    Option.bind
+      (Hashtbl.find_opt inf.known (Z3.Expr.to_string e))
+      (fun x -> List.find_opt (fun (y, _) -> x = y) inf.names)
+  in
+  match known with
+  | Some _ -> known
+  | None -> (
+      match Z3utils.determined_int e with
+      | Some k -> Some (Int k, mk_int_numeral k)
+      | None -> List.find_opt (fun (_, v) -> Z3utils.prove_int_eq v e) inf.names
+      )
+
+(* a relation between two such quantities equal to a and b, e.g. Le (Id t, Id
+   block_size) for a slice's stop and its dim: the fact, and the constr *)
 let relation ~(strict : bool) (a : Z3.Expr.expr) (b : Z3.Expr.expr) :
     (Z3.Expr.expr * constr) option =
-  match !inference with
-  | None -> None
-  | Some inf -> (
-      let named e =
-        List.find_opt (fun (_, v) -> Z3utils.prove_int_eq v e) inf.names
-      in
-      match (named a, named b) with
+  Option.bind !inference (fun inf ->
+      match (named inf a, named inf b) with
+      (* a bound that isn't a sign fact has to be stated, e.g. k >= 2 *)
+      | Some (Int _, _), _ | _, Some (Int _, _) -> None
       | Some (x, xe), Some (y, ye) when x <> y ->
           let ctx = Z3utils.ctx in
           Some
-            (if strict then (Z3.Arithmetic.mk_lt ctx xe ye, Lt (Id x, Id y))
-             else (Z3.Arithmetic.mk_le ctx xe ye, Le (Id x, Id y)))
+            (if strict then (Z3.Arithmetic.mk_lt ctx xe ye, Lt (x, y))
+             else (Z3.Arithmetic.mk_le ctx xe ye, Le (x, y)))
       | _ -> None)
+
+(* a % b = 0, as the constr that says it: b * (a // b) = a *)
+let divides_constr (b : entry) (a : entry) : constr = Eq (Mul (b, Div (a, b)), a)
+
+let divides_expr (b : Z3.Expr.expr) (a : Z3.Expr.expr) : Z3.Expr.expr =
+  let ctx = Z3utils.ctx in
+  Z3.Boolean.mk_eq ctx
+    (Z3.Arithmetic.mk_mul ctx [ b; Z3.Arithmetic.mk_div ctx a b ])
+    a
+
+let divisibility (b : Z3.Expr.expr) (a : Z3.Expr.expr) :
+    (Z3.Expr.expr * constr) option =
+  Option.bind !inference (fun inf ->
+      match (named inf b, named inf a) with
+      | Some (Int _, _), Some (Int _, _) -> None
+      | Some (x, xe), Some (y, ye) when x <> y ->
+          Some (divides_expr xe ye, divides_constr x y)
+      | _ -> None)
+
+(* a relation that a statement may turn out to need (see with_relations) *)
+let offer (r : (Z3.Expr.expr * constr) option) : unit =
+  match (!inference, r) with
+  | Some inf, Some ((_, c) as r)
+    when not (List.exists (fun (_, c') -> c' = c) inf.relations) ->
+      inf.relations <- inf.relations @ [ r ]
+  | _ -> ()
+
+let max_names = 60
+
+(* whether a dividend is a sum, as in (n + k - 1) // k *)
+let rec rounds : entry -> bool = function
+  | Add _ | Sub _ -> true
+  | Mul (a, b) | Div (a, b) -> rounds a || rounds b
+  | _ -> false
+
+(* name a computed int: e is arithmetic whose names have the values that of
+   gives, and v its value, if it's a constant. a quotient like dim // heads is
+   usually meant to be exact, so that's offered as a relation, but one like
+   (h - 1) // 2 is meant to round *)
+let name_value (value : string -> Z3.Expr.expr option) (e : entry)
+    (v : Z3.Expr.expr option) : unit =
+  match !inference with
+  | None -> ()
+  | Some inf -> (
+      let ctx = Z3utils.ctx in
+      let rec go = function
+        | Id x -> Option.bind (value x) (named inf)
+        | Int k -> Some (Int k, mk_int_numeral k)
+        | Add (a, b) ->
+            both (fun a b -> Add (a, b)) (Z3.Arithmetic.mk_add ctx) a b
+        | Sub (a, b) ->
+            both (fun a b -> Sub (a, b)) (Z3.Arithmetic.mk_sub ctx) a b
+        | Mul (a, b) ->
+            both (fun a b -> Mul (a, b)) (Z3.Arithmetic.mk_mul ctx) a b
+        | Div (a, b) -> (
+            let q =
+              both
+                (fun a b -> Div (a, b))
+                (function
+                  | [ a; b ] -> Z3.Arithmetic.mk_div ctx a b | _ -> assert false)
+                a b
+            in
+            match q with
+            | Some (Div (a, b), _) when a <> b && not (rounds a) ->
+                let value e = snd (List.find (fun (x, _) -> x = e) inf.names) in
+                let value (e : entry) =
+                  match e with Int k -> mk_int_numeral k | e -> value e
+                in
+                offer
+                  (Some (divides_expr (value b) (value a), divides_constr b a));
+                q
+            | _ -> q)
+        | _ -> None
+      and both entry expr a b =
+        match (go a, go b) with
+        | Some (Int _, _), Some (Int _, _) -> None
+        | Some (a, ea), Some (b, eb) ->
+            let named = (entry a b, expr [ ea; eb ]) in
+            if List.mem_assoc (fst named) inf.names then Some named
+            else if List.length inf.names < max_names then (
+              inf.names <- inf.names @ [ named ];
+              Some named)
+            else None
+        | _ -> None
+      in
+      match (go e, v) with
+      | Some (x, _), Some v -> Hashtbl.replace inf.known (Z3.Expr.to_string v) x
+      | _ -> ())
 
 (* assume a relation as an inferred requires, unless it contradicts what's
    known, which would make everything provable *)
@@ -1285,6 +1407,10 @@ let prove_or_infer_le ~(strict : bool) (a : Z3.Expr.expr) (b : Z3.Expr.expr) :
   | Some r -> infer_relation r
   | None -> false
 
+let prove_or_infer_divides (b : Z3.Expr.expr) (a : Z3.Expr.expr) : bool =
+  Z3utils.prove (divides_expr b a)
+  || match divisibility b a with Some r -> infer_relation r | None -> false
+
 let without_inference (f : unit -> 'a) : 'a =
   let saved = !inference in
   inference := None;
@@ -1313,9 +1439,9 @@ let attempt (f : unit -> 'a) : 'a =
     | _ -> ());
     raise e
 
-(* check a statement with f. if it fails, it may need a relation that a
-   slice registered (see slice_dim): it's checked again assuming each one,
-   then all of them, which become inferred requires *)
+(* check a statement with f. if it fails, it may need a relation that was
+   offered (see slice_dim and name_value): it's checked again assuming each
+   one, then as few of them as it needs, which become inferred requires *)
 let with_relations (f : unit -> 'a) : 'a =
   match !inference with
   | None -> f ()
@@ -1324,7 +1450,8 @@ let with_relations (f : unit -> 'a) : 'a =
       with TypeError _ as err ->
         let fresh =
           List.filter
-            (fun (_, c) -> not (List.mem c inf.inferred))
+            (fun (fact, c) ->
+              (not (List.mem c inf.inferred)) && not (Z3utils.prove fact))
             inf.relations
         in
         let assuming rs =
@@ -1332,8 +1459,26 @@ let with_relations (f : unit -> 'a) : 'a =
               if not (List.for_all infer_relation rs) then raise err;
               f ())
         in
+        let suffice rs =
+          match
+            attempt (fun () ->
+                ignore (assuming rs);
+                (* undone: this only asks *)
+                raise Exit)
+          with
+          | _ -> false
+          | exception Exit -> true
+          | exception TypeError _ -> false
+        in
         let rec go = function
-          | [] -> if List.length fresh > 1 then assuming fresh else raise err
+          | [] when List.length fresh > 1 && suffice fresh ->
+              assuming
+                (List.fold_left
+                   (fun needed r ->
+                     let rest = List.filter (fun r' -> r' != r) needed in
+                     if suffice rest then rest else needed)
+                   fresh fresh)
+          | [] -> raise err
           | r :: rest -> ( try assuming [ r ] with TypeError _ -> go rest)
         in
         go fresh)
@@ -1352,17 +1497,10 @@ let product (es : Z3.Expr.expr list) : Z3.Expr.expr =
   | [ e ] -> e
   | es -> Z3.Arithmetic.mk_mul Z3utils.ctx es
 
-(* total / rest by cancelling factors, e.g. b * n * 12 / (b * 3 * 4) = n.
-   nonlinear divisibility is often too hard for the solver, and these are the
-   common cases. first each factor of rest that provably equals one of
-   total's cancels it. then what's left of rest, unmatched, must be:
-   - numbers dividing the product of total's numbers
-   - or factors that multiply to some of total's, e.g. h * d_k = d_model for
-     view(b, -1, h, d_k) of [b, n, d_model]
-   - or each a number, or a positive divisor of one of total's factors t,
-     which becomes t // u: k of n after assert n % k == 0 *)
-let quotient (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
-    =
+(* the factors left of total and of rest once each factor of rest that
+   provably equals one of total's cancels it *)
+let cancel_factors (total : Z3.Expr.expr) (rest : Z3.Expr.expr) :
+    Z3.Expr.expr list * Z3.Expr.expr list =
   let rec cancel ts unmatched = function
     | [] -> (ts, unmatched)
     | f :: fs -> (
@@ -1370,7 +1508,20 @@ let quotient (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
         | Some g -> cancel (List.filter (fun t -> t != g) ts) unmatched fs
         | None -> cancel ts (f :: unmatched) fs)
   in
-  let ts, unmatched = cancel (factors total) [] (factors rest) in
+  cancel (factors total) [] (factors rest)
+
+(* total / rest by cancelling factors, e.g. b * n * 12 / (b * 3 * 4) = n.
+   nonlinear divisibility is often too hard for the solver, and these are the
+   common cases. first each factor of rest that provably equals one of
+   total's cancels it. then what's left of rest, unmatched, must be:
+   - numbers dividing the product of total's numbers
+   - or factors that multiply to some of total's, e.g. h * d_k = d_model for
+     view(b, -1, h, d_k) of [b, n, d_model]
+   - or each a positive divisor of one of total's factors t, which becomes
+     t // u: k of n after assert n % k == 0, or else a number, as above *)
+let quotient (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
+    =
+  let ts, unmatched = cancel_factors total rest in
   let values es = List.map Z3utils.determined_int es in
   let numeric ts unmatched =
     match values unmatched with
@@ -1422,13 +1573,12 @@ let quotient (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
     in
     let step acc u =
       Option.bind acc (fun (ts, numbers) ->
-          if Z3utils.determined_int u <> None then Some (ts, u :: numbers)
-          else
-            match List.find_opt (divides u) ts with
-            | Some t ->
-                let t' = Z3.Arithmetic.mk_div Z3utils.ctx t u in
-                Some (List.map (fun x -> if x == t then t' else x) ts, numbers)
-            | None -> None)
+          match List.find_opt (divides u) ts with
+          | Some t ->
+              let t' = Z3.Arithmetic.mk_div Z3utils.ctx t u in
+              Some (List.map (fun x -> if x == t then t' else x) ts, numbers)
+          | None when Z3utils.determined_int u <> None -> Some (ts, u :: numbers)
+          | None -> None)
     in
     Option.bind
       (List.fold_left step (Some (ts, [])) unmatched)
@@ -1467,11 +1617,16 @@ let infer_size (x : string) (total : Z3.Expr.expr) (product : Z3.Expr.expr) :
                  (Z3.Boolean.mk_eq Z3utils.ctx
                     (Z3.Arithmetic.Integer.mk_mod Z3utils.ctx total rest)
                     (mk_int_numeral 0)))
-          then
+          then (
+            (* x: [n, d] as (n, h, -1) needs exactly d % h = 0. when more is
+               left of the total, there's no one fact to infer *)
+            (match cancel_factors total rest with
+            | [ t ], [ u ] -> offer (divisibility u t)
+            | _ -> ());
             raise
               (TypeError
                  ("can't infer the size -1: " ^ string_of_expr total
-                ^ " may not be divisible by " ^ string_of_expr rest));
+                ^ " may not be divisible by " ^ string_of_expr rest)));
           Z3.Boolean.mk_eq Z3utils.ctx times_rest total
     in
     Z3.Solver.add Z3utils.solver [ definition ];
@@ -1491,6 +1646,10 @@ let rec check_ret_type_with_mapping (rettyp : typ)
   | TypeTuple ts ->
       Tuple (List.map (fun t -> check_ret_type_with_mapping t mapping) ts)
   | TypeOptional t -> Maybe (check_ret_type_with_mapping t mapping)
+  | TypeShape l -> (
+      match check_ret_type_with_mapping (Nparray l) mapping with
+      | Dimensions l -> Sizes l
+      | v -> v)
   | IntExpr e -> (
       match expr_of_dim e mapping with
       | Ok e ->
@@ -1594,6 +1753,13 @@ let constr_expr ?positive (c : constr) (mapping : mapping_type) :
   | Eq (e1, e2) -> rel Z3.Boolean.mk_eq e1 e2
   | Le (e1, e2) -> rel Z3.Arithmetic.mk_le e1 e2
   | Lt (e1, e2) -> rel Z3.Arithmetic.mk_lt e1 e2
+  | BroadcastsTo (a, b) ->
+      let _, spreads, _ = mapping in
+      Ok
+        ((if broadcasts_to (StringMap.find a spreads) (StringMap.find b spreads)
+          then Z3.Boolean.mk_true
+          else Z3.Boolean.mk_false)
+           Z3utils.ctx)
 
 let string_of_constr (c : constr) (mapping : mapping_type) : string =
   let side e =
@@ -1601,16 +1767,30 @@ let string_of_constr (c : constr) (mapping : mapping_type) : string =
     | Ok v -> with_value (string_of_entry e) v
     | Error _ -> string_of_entry e
   in
-  let op, e1, e2 =
-    match c with
-    | Eq (a, b) -> ("=", a, b)
-    (* a lower bound reads as n >= 0 *)
-    | Le ((Int _ as a), b) -> (">=", b, a)
-    | Lt ((Int _ as a), b) -> (">", b, a)
-    | Le (a, b) -> ("<=", a, b)
-    | Lt (a, b) -> ("<", a, b)
-  in
-  side e1 ^ " " ^ op ^ " " ^ side e2
+  let infix op e1 e2 = side e1 ^ " " ^ op ^ " " ^ side e2 in
+  match c with
+  | Eq (Mul (b, Div (a, b')), a') when a = a' && b = b' ->
+      let atom = function
+        | (Id _ | Int _) as e -> string_of_entry e
+        | e -> "(" ^ string_of_entry e ^ ")"
+      in
+      let values =
+        List.filter_map
+          (fun e -> if side e = string_of_entry e then None else Some (side e))
+          [ a; b ]
+      in
+      atom a ^ " % " ^ atom b ^ " == 0"
+      ^ if values = [] then "" else " (" ^ String.concat ", " values ^ ")"
+  | Eq (a, b) -> infix "=" a b
+  (* a lower bound reads as n >= 0 *)
+  | Le ((Int _ as a), b) -> infix ">=" b a
+  | Lt ((Int _ as a), b) -> infix ">" b a
+  | Le (a, b) -> infix "<=" a b
+  | Lt (a, b) -> infix "<" a b
+  | BroadcastsTo (a, b) ->
+      let _, spreads, _ = mapping in
+      let dims x = string_of_dims (StringMap.find x spreads) in
+      dims a ^ " broadcasts to " ^ dims b
 
 (* assume a signature's invariant about its int arguments. a fact the solver
    can't state here, like a quotient whose divisor isn't known to be positive,
@@ -1641,7 +1821,7 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
 
     List.iter
       (function
-        | Dimensions l ->
+        | Dimensions l | Sizes l ->
             List.iter
               (fun d ->
                 if not (Z3utils.is_list_var d) then Z3utils.assume_dim d)
@@ -1678,7 +1858,7 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
         let pending =
           List.concat_map
             (function
-              | Dimensions l ->
+              | Dimensions l | Sizes l ->
                   List.filter (fun d -> StringSet.mem d !pending_sizes) l
               | _ -> [])
             argtyps
@@ -1690,6 +1870,15 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
               | Eq (e1, e2) -> (
                   match (expr_of_dim e1 mapping, expr_of_dim e2 mapping) with
                   | Ok l, Ok r ->
+                      let unknown =
+                        List.filter
+                          (fun x ->
+                            StringSet.mem x !pending_sizes
+                            && (mentions x l || mentions x r))
+                          pending
+                      in
+                      if List.length unknown > 1 then
+                        raise (TypeError "only one size in a shape can be -1");
                       List.iter
                         (fun x ->
                           if StringSet.mem x !pending_sizes then
@@ -1699,6 +1888,28 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
                             | _ -> ())
                         pending
                   | _ -> ())
+              | BroadcastsTo (a, b) ->
+                  (* in x.expand(-1, n), a -1 keeps x's dim *)
+                  let _, spreads, _ = mapping in
+                  let from_right x =
+                    List.rev (Z3utils.expand (StringMap.find x spreads))
+                  in
+                  let rec keep l1 l2 =
+                    match (l1, l2) with
+                    | x :: _, _ when Z3utils.is_list_var x -> ()
+                    | x :: l1, y :: l2 ->
+                        if StringSet.mem y !pending_sizes then (
+                          Z3.Solver.add Z3utils.solver
+                            [
+                              Z3.Boolean.mk_eq Z3utils.ctx (Z3utils.mk_int y)
+                                (Z3utils.mk_int x);
+                            ];
+                          Hashtbl.replace Z3utils.dim_labels y (string_of_dim x);
+                          pending_sizes := StringSet.remove y !pending_sizes);
+                        keep l1 l2
+                    | _ -> ()
+                  in
+                  keep (from_right a) (from_right b)
               | _ -> ())
             sg.requires;
           if List.exists (fun x -> StringSet.mem x !pending_sizes) pending then
@@ -1710,17 +1921,24 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
           | Le (Int (0 | 1), Id _) | Lt (Int 0, Id _) -> true
           | _ -> false
         in
-        (* and so may an inferred relation between two names, e.g. t <=
-           block_size *)
+        (* and so may an inferred relation, e.g. t <= block_size *)
         let relates c =
-          let names strict a b =
-            match (expr_of_dim a mapping, expr_of_dim b mapping) with
-            | Ok a, Ok b -> prove_or_infer_le ~strict a b
+          let names infer a b =
+            let positive _ =
+              true
+              (* checked already *)
+            in
+            match
+              (expr_of_dim ~positive a mapping, expr_of_dim ~positive b mapping)
+            with
+            | Ok a, Ok b -> infer a b
             | _ -> false
           in
           match c with
-          | Le ((Id _ as a), (Id _ as b)) -> names false a b
-          | Lt ((Id _ as a), (Id _ as b)) -> names true a b
+          | Le (a, b) -> names (prove_or_infer_le ~strict:false) a b
+          | Lt (a, b) -> names (prove_or_infer_le ~strict:true) a b
+          | Eq (Mul (b, Div (a, b')), a') when a = a' && b = b' ->
+              names prove_or_infer_divides b a
           | _ -> false
         in
         (* a bound on a name that's 0 or 1 at this call is a sign fact too,
@@ -1741,7 +1959,11 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
         in
         List.iter
           (fun (c, inferred) ->
-            match constr_expr c mapping with
+            let positive e =
+              let e = Z3.Arithmetic.mk_gt Z3utils.ctx e (mk_int_numeral 0) in
+              if inferred then prove_or_infer e else Z3utils.prove e
+            in
+            match constr_expr ~positive c mapping with
             | Ok e
               when (if inferable c then prove_or_infer else Z3utils.prove) e ->
                 ()
@@ -1773,7 +1995,13 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
             | Error err -> raise (TypeError (show_dim_error err)))
           sg.ensures;
 
-        check_ret_type_with_mapping sg.ret mapping
+        let result = check_ret_type_with_mapping sg.ret mapping in
+        (match (sg.ret, result) with
+        | IntExpr e, SymInt v ->
+            let value x = Result.to_option (expr_of_dim (Id x) mapping) in
+            name_value value e (Some (Z3utils.mk_int v))
+        | _ -> ());
+        result
 
 let sig_of_funtyp ((params, ret) : funtyp) : signature =
   {
@@ -1806,6 +2034,11 @@ let check_overload_sigs (overloads : signature list) (argtyps : arg list) : arg
   let attempts = without_inference (fun () -> go overloads) in
   let inferred =
     match List.rev attempts with
+    (* but an int's value is worth some, e.g. n >= 1 for k // n *)
+    | Ok Int :: _ when !inference <> None -> (
+        match List.rev (go overloads) with
+        | Ok _ :: _ as inferred -> List.rev inferred
+        | _ -> attempts)
     | Ok _ :: _ -> attempts
     | _ when !inference <> None -> go overloads
     | _ -> attempts
@@ -1851,7 +2084,12 @@ type term =
   | Var of string
   | Lit of int
   | Call of string * term list
-  | Shape of term list (* ints used as a shape, e.g. reshape(x, (n, d)) *)
+  | Shape of term list
+    (* ints used as a shape, e.g. reshape(x, (n, d)). a Splat's are spliced in,
+       and so are those of an only item that's a shape: zeros(x.shape) *)
+  | Splat of term (* *t in a Shape, where t is a shape or a tuple of ints *)
+  | Each of string option * string * term * term
+    (* [e for i, x in enumerate(s)], or without i, for a shape s *)
   | Scalar (* a float, which broadcasts like a 0-d array *)
   | Tup of term list (* a tuple, e.g. return a, b *)
   | Slice of term * term item list
@@ -1879,6 +2117,8 @@ and 'a item =
     (* start:stop:step, a dim of the positions in range *)
   | Point of 'a (* i, which drops the dim *)
   | Points of 'a list (* [i, j], a dim of as many positions *)
+  | NewAxis (* None, a new dim of size 1 *)
+  | Rest (* ..., the dims the other items don't take *)
 [@@deriving show]
 
 type stmt =
@@ -1888,6 +2128,7 @@ type stmt =
   | Unpack of string list * term (* a, b = f(x) *)
   | Assume of constr
     (* assert c: the rest of the body may assume c. its names are int locals *)
+  | Assert of cond (* the same, for a test that isn't a constr *)
   | Loop of (string * string) list * stmt list
     (* a body that runs any number of times, e.g. for layer in self.layers.
        each pair names a local before the body and after it; the body must
@@ -1909,6 +2150,9 @@ let rec string_of_term = function
   | Call (f, args) ->
       f ^ "(" ^ String.concat ", " (List.map string_of_term args) ^ ")"
   | Shape ts -> "(" ^ String.concat ", " (List.map string_of_term ts) ^ ")"
+  | Splat t -> "*" ^ string_of_term t
+  | Each (_, x, s, t) ->
+      "[" ^ string_of_term t ^ " for " ^ x ^ " in " ^ string_of_term s ^ "]"
   | Scalar -> "<float>"
   | Tup ts -> "(" ^ String.concat ", " (List.map string_of_term ts) ^ ")"
   | Slice (t, items) ->
@@ -1920,6 +2164,8 @@ let rec string_of_term = function
         | Point i -> string_of_term i
         | Points is ->
             "[" ^ String.concat ", " (List.map string_of_term is) ^ "]"
+        | NewAxis -> "None"
+        | Rest -> "..."
       in
       string_of_term t ^ "[" ^ String.concat ", " (List.map item items) ^ "]"
   | If (c, a, b) ->
@@ -1942,6 +2188,7 @@ let rec string_of_stmt = function
   | Return t -> "return " ^ string_of_term t
   | Unpack (xs, t) -> String.concat ", " xs ^ " = " ^ string_of_term t
   | Assume c -> "assert " ^ show_constr c
+  | Assert c -> "assert " ^ string_of_cond c
   | Loop _ | For _ -> "for ..."
   | At (_, text, _) -> text
 
@@ -1979,6 +2226,7 @@ let satisfiable () : bool =
 (* a value with its list variables' unfoldings written out *)
 let rec expand_arg : arg -> arg = function
   | Dimensions l -> Dimensions (Z3utils.expand l)
+  | Sizes l -> Sizes (Z3utils.expand l)
   | Tuple l -> Tuple (List.map expand_arg l)
   | Maybe v -> Maybe (expand_arg v)
   | v -> v
@@ -2015,6 +2263,14 @@ let given (c : Z3.Expr.expr) (f : unit -> arg) : arg option =
 
 (* a if c else b: dims and ints that aren't equal are whichever c picks *)
 let rec merge (c : Z3.Expr.expr) (a : arg) (b : arg) : arg =
+  match (a, b) with
+  | Sizes l1, Sizes l2 -> (
+      match merge c (Dimensions l1) (Dimensions l2) with
+      | Dimensions l -> Sizes l
+      | v -> v)
+  | _ -> merge_values c a b
+
+and merge_values (c : Z3.Expr.expr) (a : arg) (b : arg) : arg =
   let pick x y = Z3.Boolean.mk_ite Z3utils.ctx c x y in
   let mismatch () =
     raise
@@ -2079,6 +2335,7 @@ let rec same_value (before : arg) (after : arg) : bool =
              | _ -> false)
            l1 l2
   | Int, (Int | SymInt _ | LiteralInt _) -> true
+  | Sizes a, Sizes b -> same_value (Dimensions a) (Dimensions b)
   | Tuple a, Tuple b ->
       List.length a = List.length b && List.for_all2 same_value a b
   | Maybe a, Maybe b -> same_value a b
@@ -2106,14 +2363,12 @@ let dim_of_int (v : arg) : string =
            ^ " may be negative"))
   (* like zeros of an opaque int: some size, unknown *)
   | Int -> Z3utils.fresh_dim ~label:"?" ()
-  | Dimensions _ | Tuple _ | Maybe _ ->
+  | Dimensions _ | Sizes _ | Tuple _ | Maybe _ ->
       raise (TypeError ("expected an int in a shape, got " ^ string_of_arg v))
 
-(* the dims of ints used as a shape. one may be -1, which a callee's requires
+(* the dims of ints used as a shape. a -1 is one that a callee's requires
    determine (see check_sig) *)
 let dims_of_shape (vs : arg list) : string list =
-  if List.length (List.filter (( = ) (LiteralInt (-1))) vs) > 1 then
-    raise (TypeError "only one size in a shape can be -1");
   List.map
     (function
       | LiteralInt -1 ->
@@ -2192,6 +2447,63 @@ let rec growth (amounts : Z3.Expr.expr list) (before : arg) (after : arg) :
             (grows x y)
       | _ -> None)
 
+(* a shape's dims as ints, e.g. to unpack it, if their number is known *)
+let ints_of_sizes (l : string list) : arg list option =
+  let l = Z3utils.expand l in
+  if List.exists Z3utils.is_list_var l then None
+  else Some (List.map (fun d -> SymInt d) l)
+
+(* a shape's dims from start to stop, x.shape[:-1]. an index is a known int,
+   on a side of any list variable that makes its position known *)
+let slice_sizes (l : string list)
+    ((start, stop, step) : arg option * arg option * arg option) : string list =
+  let l = Z3utils.expand l in
+  let len = List.length l in
+  let known = not (List.exists Z3utils.is_list_var l) in
+  let fail () =
+    raise
+      (TypeError
+         ("can't slice shape " ^ string_of_dims l
+        ^ " here: the position isn't known"))
+  in
+  let position default = function
+    | None -> default
+    | Some v -> (
+        match Option.bind (int_value v) Z3utils.determined_int with
+        | None -> fail ()
+        | Some i ->
+            let p = if i < 0 then len + i else i in
+            if known then max 0 (min len p)
+            else if
+              p < 0 || p > len
+              || List.exists Z3utils.is_list_var
+                   (let front, back = Utils.take_n l p in
+                    if i < 0 then back else front)
+            then fail ()
+            else p)
+  in
+  (match step with
+  | None | Some (LiteralInt 1) -> ()
+  | Some _ -> raise (TypeError "a shape's slice can't have a step"));
+  let a = position 0 start and b = position len stop in
+  if a >= b then [] else fst (Utils.take_n (snd (Utils.take_n l a)) (b - a))
+
+(* x.shape[i], one of the dims as an int *)
+let index_sizes (l : string list) (i : arg) : arg =
+  let l = Z3utils.expand l in
+  match Option.bind (int_value i) Z3utils.determined_int with
+  | None -> raise (TypeError "an index into a shape must be a known int")
+  | Some k -> (
+      match resolve_index l k with
+      | Some p when not (Z3utils.is_list_var (List.nth l p)) ->
+          SymInt (List.nth l p)
+      | _ ->
+          raise
+            (TypeError
+               (Printf.sprintf
+                  "index %d is out of range or unknown for shape %s" k
+                  (string_of_dims l))))
+
 let rec has_ite (e : Z3.Expr.expr) : bool =
   Z3.Boolean.is_ite e || List.exists has_ite (Z3.Expr.get_args e)
 
@@ -2254,20 +2566,12 @@ let slice_dim (dim : string)
                  ("a slice's step must be positive, got " ^ string_of_arg v)))
   in
   (* a stop within the dim makes the length plain arithmetic. when that
-     isn't known, the body may need it, as a requires relating two of the
-     signature's names *)
-  (match (stop, !inference) with
-  | Some v, Some inf -> (
-      match int_expr "stop" v with
-      | Some x
-        when Z3utils.prove (mk_ge ctx x zero)
-             && not (Z3utils.prove (mk_le ctx x n)) -> (
-          match relation ~strict:false x n with
-          | Some ((_, c) as r)
-            when not (List.exists (fun (_, c') -> c' = c) inf.relations) ->
-              inf.relations <- inf.relations @ [ r ]
-          | _ -> ())
-      | _ -> ())
+     isn't known, the body may need it, as a requires *)
+  (match Option.bind stop (int_expr "stop") with
+  | Some x
+    when Z3utils.prove (mk_ge ctx x zero) && not (Z3utils.prove (mk_le ctx x n))
+    ->
+      offer (relation ~strict:false x n)
   | _ -> ());
   match (bound "start" zero start, bound "stop" n stop, step) with
   | Some a, Some b, Some k ->
@@ -2330,6 +2634,9 @@ let slice_dims (dims : string list) (items : arg item list) : string list =
   let rec go dims items =
     match (items, Z3utils.expand dims) with
     | [], rest -> rest
+    | NewAxis :: items, rest ->
+        Z3utils.add_to_solver (mk_int_numeral 1) :: go rest items
+    | Rest :: _, _ -> raise (TypeError "only one ... is supported in an index")
     | _ :: _, [] -> raise (TypeError "too many indices for the array's dims")
     | Range (a, b, c) :: items, d :: rest when not (Z3utils.is_list_var d) ->
         slice_dim d (a, b, c) :: go rest items
@@ -2349,7 +2656,41 @@ let slice_dims (dims : string list) (items : arg item list) : string list =
                ("can't slice " ^ string_of_dims dims
               ^ ": the dims to slice aren't known"))
   in
-  go dims items
+  let rec split before = function
+    | [] -> None
+    | Rest :: after -> Some (List.rev before, after)
+    | i :: rest -> split (i :: before) rest
+  in
+  match split [] items with
+  | None -> go dims items
+  | Some (before, after) ->
+      (* the items after ... take the last dims *)
+      let taken =
+        List.length
+          (List.filter (function NewAxis -> false | _ -> true) after)
+      in
+      let rec last_dims k dims =
+        let dims = Z3utils.expand dims in
+        if k = 0 then (dims, [])
+        else
+          match List.rev dims with
+          | [] -> raise (TypeError "too many indices for the array's dims")
+          | d :: rest when not (Z3utils.is_list_var d) ->
+              let front, back = last_dims (k - 1) (List.rev rest) in
+              (front, back @ [ d ])
+          | d :: _ ->
+              if Z3utils.can_unfold d then (
+                Z3utils.unfold ~right:true d;
+                last_dims k dims)
+              else
+                raise
+                  (TypeError
+                     ("can't slice " ^ string_of_dims dims
+                    ^ ": the last dims aren't known"))
+      in
+      let front, back = last_dims taken dims in
+      let front = go front before in
+      front @ go back after
 
 (* the dims an entry of a parameter's shape stands for inside the function's
    body. its dimension and spread variables become rigid: unknowns that stand
@@ -2446,6 +2787,7 @@ let rigid_param (mapping : mapping_type) ((name, typ) : string * typ) :
             ([], mapping) l
         in
         (Dimensions dims, mapping)
+    | TypeShape _ -> raise (TypeError "shape parameters aren't supported")
     | TypeTuple _ -> raise (TypeError "tuple parameters aren't supported")
     | TypeOptional _ -> raise (TypeError "Optional parameters aren't supported")
   in
@@ -2462,6 +2804,11 @@ let rec match_typ (what : string) (typ : typ) (value : arg)
            (fun (i, mapping) t v ->
              (i + 1, match_typ (Printf.sprintf "%s[%d]" what i) t v mapping))
            (0, mapping) ts vs)
+  | TypeTuple ts, Sizes l
+    when Option.fold ~none:false
+           ~some:(fun vs -> List.length vs = List.length ts)
+           (ints_of_sizes l) ->
+      match_typ what typ (Tuple (Option.get (ints_of_sizes l))) mapping
   | TypeTuple ts, _ ->
       raise
         (TypeError
@@ -2512,7 +2859,67 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
         | Some v -> v
         | None -> raise (TypeError ("unbound variable " ^ x)))
     | Lit i -> LiteralInt i
-    | Shape ts -> Dimensions (dims_of_shape (List.map (eval locals) ts))
+    | Shape ts ->
+        let sizes = function
+          | Sizes l -> List.map (fun d -> Left d) l
+          | Tuple vs -> List.map (fun v -> Right v) vs
+          | v ->
+              raise
+                (TypeError ("expected a tuple of ints, got " ^ string_of_arg v))
+        in
+        let items =
+          match ts with
+          | [ t ] when match t with Splat _ -> false | _ -> true -> (
+              match eval locals t with
+              | (Sizes _ | Tuple _) as v -> sizes v
+              | v -> [ Right v ])
+          | _ ->
+              List.concat_map
+                (function
+                  | Splat t -> sizes (eval locals t)
+                  | t -> [ Right (eval locals t) ])
+                ts
+        in
+        (* the ints become dims together, since only one may be -1 *)
+        let dims =
+          dims_of_shape
+            (List.filter_map
+               (function Right v -> Some v | Left _ -> None)
+               items)
+        in
+        let rec place items dims =
+          match (items, dims) with
+          | [], _ -> []
+          | Left d :: items, _ -> d :: place items dims
+          | Right _ :: items, d :: dims -> d :: place items dims
+          | Right _ :: _, [] -> assert false
+        in
+        Sizes (place items dims)
+    | Splat _ -> raise (TypeError "* is only supported in a shape")
+    | Each (i, x, s, t) ->
+        let vs =
+          match eval locals s with
+          | Tuple vs -> vs
+          | Sizes l -> (
+              match ints_of_sizes l with
+              | Some vs -> vs
+              | None ->
+                  raise
+                    (TypeError
+                       ("can't loop over shape " ^ string_of_dims l
+                      ^ ", whose number of dims isn't known")))
+          | v -> raise (TypeError ("can't loop over " ^ string_of_arg v))
+        in
+        Tuple
+          (List.mapi
+             (fun k v ->
+               let locals =
+                 match i with
+                 | Some i -> StringMap.add i (LiteralInt k) locals
+                 | None -> locals
+               in
+               eval (StringMap.add x v locals) t)
+             vs)
     | Scalar -> Dimensions []
     | Tup ts -> Tuple (List.map (eval locals) ts)
     | If (c, a, b) -> (
@@ -2532,12 +2939,26 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             (function
               | Range (a, b, c) -> Range (opt a, opt b, opt c)
               | Point i -> Point (eval locals i)
-              | Points is -> Points (List.map (eval locals) is))
+              | Points is -> Points (List.map (eval locals) is)
+              | NewAxis -> NewAxis
+              | Rest -> Rest)
             items
         in
-        match eval locals t with
-        | Dimensions l -> Dimensions (slice_dims l items)
-        | v -> raise (TypeError ("can't slice " ^ string_of_arg v)))
+        match (eval locals t, items) with
+        | Dimensions l, _ -> Dimensions (slice_dims l items)
+        | Sizes l, [ Range (a, b, c) ] -> Sizes (slice_sizes l (a, b, c))
+        | Sizes l, [ Point i ] -> index_sizes l i
+        | Tuple vs, [ Point i ] -> (
+            match
+              Option.bind
+                (Option.bind (int_value i) Z3utils.determined_int)
+                (fun k ->
+                  let k = if k < 0 then List.length vs + k else k in
+                  if k < 0 then None else List.nth_opt vs k)
+            with
+            | Some v -> v
+            | None -> raise (TypeError "index out of range for a tuple"))
+        | v, _ -> raise (TypeError ("can't slice " ^ string_of_arg v)))
     | Call (f, ts) -> (
         let args = List.map (eval locals) ts in
         try
@@ -2571,7 +2992,24 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     | Cmp (op, a, b) -> (
         let a = eval locals a in
         let b = eval locals b in
+        let items = function
+          | Sizes l -> ints_of_sizes l
+          | Tuple l -> Some l
+          | _ -> None
+        in
         match (int_value a, int_value b) with
+        | _ when op = CmpEq && items a <> None && items b <> None ->
+            (* shapes are equal if they have as many dims, each equal *)
+            let a = Option.get (items a) and b = Option.get (items b) in
+            if List.length a <> List.length b then Z3.Boolean.mk_false ctx
+            else
+              Z3.Boolean.mk_and ctx
+                (List.map2
+                   (fun a b ->
+                     match (int_value a, int_value b) with
+                     | Some a, Some b -> Z3.Boolean.mk_eq ctx a b
+                     | _ -> unknown ())
+                   a b)
         | Some a, Some b -> (
             match op with
             | CmpLt -> Z3.Arithmetic.mk_lt ctx a b
@@ -2582,8 +3020,8 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             testable b;
             unknown ())
   in
-  let constr_value mapping c =
-    match constr_expr c mapping with
+  let constr_value ?positive mapping c =
+    match constr_expr ?positive c mapping with
     | Ok e -> e
     | Error (Unknown_param x) when List.mem x fd.sg.exists ->
         raise (TypeError ("the return value doesn't determine " ^ x))
@@ -2639,9 +3077,16 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             let vs =
               with_relations @@ fun () ->
               here (fun () ->
-                  match eval locals t with
-                  | Tuple vs when List.length vs = List.length xs -> vs
-                  | v ->
+                  let v = eval locals t in
+                  let items =
+                    match v with
+                    | Sizes l -> ints_of_sizes l
+                    | Tuple vs -> Some vs
+                    | _ -> None
+                  in
+                  match items with
+                  | Some vs when List.length vs = List.length xs -> vs
+                  | _ ->
                       raise
                         (TypeError
                            (Printf.sprintf "can't unpack %s into %d names"
@@ -2669,6 +3114,10 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                match constr_expr ~positive c mapping' with
                | Ok e -> Z3.Solver.add Z3utils.solver [ e ]
                | Error _ -> ());
+            walk ~loop locals kinds mapping rest
+        | Assert c ->
+            let c = here (fun () -> condition locals c) in
+            Z3.Solver.add Z3utils.solver [ c ];
             walk ~loop locals kinds mapping rest
         | Loop (carried, body) ->
             (* checking the body once, from the locals before it, covers
@@ -2843,7 +3292,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                       check_arith_signature kinds e;
                       kinds
                   | TypeInt | TypeLiteralInt _ -> kinds
-                  | TypeTuple _ | TypeOptional _ ->
+                  | TypeTuple _ | TypeOptional _ | TypeShape _ ->
                       raise
                         (TypeError
                            (string_of_typ typ ^ " annotations aren't supported")))
@@ -2878,9 +3327,12 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
       in
       in_fn "" (fun () ->
           assume_invariant fd.sg mapping;
-          List.iter
-            (fun c -> Z3.Solver.add Z3utils.solver [ constr_value mapping c ])
-            (fd.sg.requires @ fd.sg.inferred);
+          let assume ?positive c =
+            Z3.Solver.add Z3utils.solver [ constr_value ?positive mapping c ]
+          in
+          List.iter (fun c -> assume c) fd.sg.requires;
+          (* callers prove an inferred a % b == 0's divisor positive *)
+          List.iter (assume ~positive:(fun _ -> true)) fd.sg.inferred;
           if Z3.Solver.check Z3utils.solver [] = Z3.Solver.UNSATISFIABLE then
             raise (TypeError "the requires clauses are contradictory"));
       let var_mapping, _, _ = mapping in
@@ -2902,13 +3354,37 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
         @ facts 1 int_params @ facts 0 int_params
       in
       let names =
-        int_params
-        @ List.filter
-            (fun (x, _) -> not (List.mem_assoc x int_params))
-            (StringMap.bindings var_mapping)
+        List.map
+          (fun (x, v) -> (Id x, v))
+          (int_params
+          @ List.filter
+              (fun (x, _) -> not (List.mem_assoc x int_params))
+              (StringMap.bindings var_mapping))
       in
-      let inf = { candidates; inferred = []; names; relations = [] } in
-      if infer then inference := Some inf;
+      let inf =
+        {
+          candidates;
+          inferred = [];
+          names;
+          known = Hashtbl.create 16;
+          relations = [];
+        }
+      in
+      if infer then (
+        inference := Some inf;
+        (* arithmetic in the signature's shapes *)
+        let rec arrays_of = function
+          | Nparray l | TypeShape l -> [ l ]
+          | TypeOptional t -> arrays_of t
+          | TypeTuple ts -> List.concat_map arrays_of ts
+          | TypeInt | TypeLiteralInt _ | IntExpr _ -> []
+        in
+        let value x = Result.to_option (expr_of_dim (Id x) mapping) in
+        List.iter
+          (List.iter (function
+            | (Add _ | Sub _ | Mul _ | Div _) as e -> name_value value e None
+            | _ -> ()))
+          (List.concat_map arrays_of (fd.sg.ret :: List.map snd fd.sg.params)));
       Fun.protect
         ~finally:(fun () ->
           inference := None;

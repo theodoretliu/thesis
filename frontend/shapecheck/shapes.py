@@ -11,6 +11,9 @@ The mapping onto the checker's entries:
     #n          n or 1                        BroadcastDim (in a return type, n
                                               must be bound by a parameter)
     dim-1       arithmetic on names and ints  Add/Sub/Mul/Div (+ - * //)
+    {n//2}      a Python expression over the  its value, a dim expression over
+                function's arguments, e.g.    the int parameters and instance
+                {self.d_k}                    dims
 
 Stubs may also use list functions that jaxtyping doesn't have, since library
 signatures need them: *drop(A,i), *keep(A,i), *permute(A,i,j), *swap(A,i,j),
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Callable
 
 from . import ir
 from .ir import Json
@@ -37,8 +41,15 @@ class Scope:
     its annotations). Dims bind wherever they first appear; spreads must be
     bound before a return type may use them."""
 
-    def __init__(self, stub: bool, int_params: set[str] = frozenset()):
+    def __init__(
+        self,
+        stub: bool,
+        int_params: set[str] = frozenset(),
+        resolve: Callable[[ast.expr], Json] | None = None,
+    ):
         self.stub = stub
+        self.resolve = resolve  # the value of a {expression}, as a dim entry
+        self.braces: dict[str, Json] = {}  # {expression}s, by the names standing for them
         self.int_params = set(int_params)
         self.dims: set[str] = set()
         self.spreads: set[str] = set()
@@ -58,9 +69,9 @@ def tokens(s: str) -> list[str]:
     *drop(A, dim)."""
     out, cur, depth = [], "", 0
     for c in s:
-        if c in "([":
+        if c in "([{":
             depth += 1
-        elif c in ")]":
+        elif c in ")]}":
             depth -= 1
         if c.isspace() and depth == 0:
             if cur:
@@ -81,7 +92,31 @@ def parse_shape(s: str, scope: Scope, binding: bool) -> list[Json]:
     return [parse_token(t, scope, binding) for t in tokens(s)]
 
 
+def braced(tok: str, scope: Scope) -> str:
+    """tok with each {expression} replaced by a name for its value."""
+
+    def replace(m: re.Match) -> str:
+        src = m.group(1)
+        if scope.resolve is None:
+            raise ShapeError(f"`{{{src}}}` isn't supported here")
+        try:
+            node = ast.parse(src.strip(), mode="eval").body
+        except SyntaxError:
+            raise ShapeError(f"can't parse `{{{src}}}`") from None
+        name = f"_brace_{len(scope.braces)}"
+        scope.braces[name] = scope.resolve(node)
+        return name
+
+    return re.sub(r"\{([^{}]*)\}", replace, tok)
+
+
 def parse_token(tok: str, scope: Scope, binding: bool) -> Json:
+    if "{" in tok:
+        tok = braced(tok, scope)
+        if tok in scope.braces:
+            return scope.braces[tok]
+        if tok.startswith("#") and scope.braces.get(tok[1:], [None])[0] == "Id":
+            return ir.BroadcastDim(scope.braces[tok[1:]][1])
     if tok == "...":
         tok = "*_"
     if re.match(r"\*[a-z]+\(", tok):
@@ -167,7 +202,7 @@ def arith(node: ast.expr, scope: Scope) -> Json:
             return ir.Int(-node.operand.value)
         return ir.binop("Sub", ir.Int(0), arith(node.operand, scope))
     if isinstance(node, ast.Name):
-        return ir.Id(node.id)
+        return scope.braces.get(node.id) or ir.Id(node.id)
     if (
         scope.stub
         and isinstance(node, ast.Call)
