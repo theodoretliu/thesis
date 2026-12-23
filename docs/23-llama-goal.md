@@ -48,7 +48,7 @@ check, and `test_progress` is a ratchet over `PASSING`, as for the [nanoGPT goal
 |---|---|---|
 | 1. Shapes as values (done, [24](24-shapes-as-values.md)) | L1, L2, L3 | `RMSNorm`, `precompute_freqs_cis`, `reshape_for_broadcast`, `apply_rotary_emb` (6) |
 | 2. Run-time `if` (done, [25](25-run-time-ifs.md)) | L4 | `repeat_kv` (1) |
-| 3. Optional settings | L5, L6 | `FeedForward`, and the `__init__`s of `Attention` and `TransformerBlock` (4) |
-| 4. The cache | L7 | the `forward`s of `Attention` and `TransformerBlock` (2) |
+| 3. Optional settings (done, [26](26-optional-settings.md)) | L5, L6 | `FeedForward`, `TransformerBlock`, and `Attention.__init__` (5) |
+| 4. The cache | L7 | `Attention.forward` (1) |
 | 5. The model | L8, L9 | `Transformer` (2) |
 | 6. Decoding | L10 | `sample_top_p`, `generate` (2) |

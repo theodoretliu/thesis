@@ -20,3 +20,31 @@ def max(a: float, b: float) -> float: ...
 def len(x: Shape["*A"]) -> Dim["rank(A)"]: ...
 @overload
 def len(x: Shaped[Tensor, "n *A"]) -> Dim["n"]: ...
+
+# int(a / b), math.floor(a / b) and math.ceil(a / b), which the frontend calls
+# with a and b, since a quotient of ints is exact only if it's never a float.
+# For floats the result is some int
+
+@overload
+def int_quotient(a: int, b: int) -> Dim["a//b"]:
+    assert a >= 0 and b > 0
+@overload
+def int_quotient(a: int, b: int) -> int: ...
+@overload
+def int_quotient(a: float, b: float) -> float: ...
+
+@overload
+def floor_quotient(a: int, b: int) -> Dim["a//b"]:
+    assert b > 0
+@overload
+def floor_quotient(a: int, b: int) -> int: ...
+@overload
+def floor_quotient(a: float, b: float) -> float: ...
+
+@overload
+def ceil_quotient(a: int, b: int) -> Dim["0-(0-a)//b"]:
+    assert b > 0
+@overload
+def ceil_quotient(a: int, b: int) -> int: ...
+@overload
+def ceil_quotient(a: float, b: float) -> float: ...

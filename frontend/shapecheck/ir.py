@@ -137,6 +137,12 @@ def Splat(t: Json) -> Json:
     return ["Splat", t]
 
 
+def Opaque(label: str, key: str | None, t: Json) -> Json:
+    """An int computed from t's value in a way the checker doesn't model, like
+    int(p * n). Those with the same key are the same int."""
+    return ["Opaque", label, key, t]
+
+
 def Each(i: str | None, x: str, shape: Json, t: Json) -> Json:
     """[t for i, x in enumerate(shape)], or [t for x in shape]."""
     return ["Each", i, x, shape, t]

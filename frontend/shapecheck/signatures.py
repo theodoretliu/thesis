@@ -81,6 +81,9 @@ class Param:
     # stubs: a parameter that takes a tuple or list of this many arrays, like
     # cat's, passed as that many arguments
     items: int | None = None
+    # an Optional[int] or Optional[float] of __init__: a setting. It's always
+    # passed, and this is what None is passed as (see Translator.setting)
+    witness: Json | None = None
 
 
 @dataclass
@@ -297,15 +300,33 @@ def constraints(test: ast.expr, scope: Scope) -> list[Json]:
 
 def instance_ints(init: ast.FunctionDef | None) -> list[str]:
     """A class's instance dims: the parameters of its __init__ annotated
-    `int` (bools are flags, not dims)."""
+    `int` or `Optional[int]` (bools are flags, not dims)."""
     if init is None:
         return []
     a = init.args
     return [
         arg.arg
         for arg in (a.posonlyargs + a.args)[1:] + a.kwonlyargs
-        if isinstance(arg.annotation, ast.Name) and arg.annotation.id == "int"
+        if setting_type(arg.annotation) in ("int", "int?")
     ]
+
+
+def setting_type(ann: ast.expr | None) -> str | None:
+    """ "int", "bool" or "float", with a "?" if the annotation is Optional,
+    or None if it's something else."""
+    if ann is None:
+        return None
+    if isinstance(ann, ast.Name):
+        return ann.id if ann.id in ("int", "bool", "float") else None
+    inner = optional_inner(ann)
+    if isinstance(inner, ast.Name) and inner.id in ("int", "float"):
+        return inner.id + "?"
+    return None
+
+
+# what None is passed as, for a setting: no case that tests it uses the value,
+# so any will do, and 1 satisfies the usual requires (n >= 1, m % n == 0)
+WITNESSES = {"int?": ir.Lit(1), "float?": ir.Scalar()}
 
 
 def attribute_type(ann: ast.expr, ints: list[str], stub: bool, what: str) -> Json:
@@ -407,9 +428,17 @@ def build_signature(
             params.append(Param(arg.arg, arg.arg, kind, value_default, False, value=value))
             continue
         optional = inner is not None
+        witness = None
         if optional:
             if init:
-                raise FrontendError("`Optional` parameters aren't supported on `__init__` yet", arg)
+                witness = WITNESSES.get(setting_type(ann))
+                if witness is None:
+                    raise FrontendError(
+                        "on `__init__`, only `Optional[int]` and `Optional[float]` "
+                        "are supported yet",
+                        arg,
+                    )
+                optional = False
             ann = inner
         cfg = None if ann is None or config_class is None else config_class(ann)
         if cfg is not None:
@@ -429,7 +458,9 @@ def build_signature(
             ir_params += [[n, ir.IntType()] for n in cfg.passed]
             int_params.update(cfg.passed)
             continue
-        if optional and default is not None and is_none(default):
+        if witness is not None and default is not None and is_none(default):
+            default_value = witness
+        elif optional and default is not None and is_none(default):
             default_value = NONE
         else:
             default_value = None if default is None else default_term(default)
@@ -478,6 +509,7 @@ def build_signature(
                 default=default_value,
                 shape=shape,
                 optional=optional,
+                witness=witness,
             )
         )
         ir_params.append([name, typ])

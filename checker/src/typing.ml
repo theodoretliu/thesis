@@ -1209,7 +1209,9 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
    the image must be proved, except two: a slice's stop being within its dim
    (see slice_dim and with_relations), and a callee's inferred relation *)
 type inference = {
-  candidates : (Z3.Expr.expr * constr) list; (* stronger facts first *)
+  mutable candidates : (Z3.Expr.expr * constr) list;
+      (* stronger facts first. those about an Opaque int, named by its label,
+         can't be a caller's to prove, so they're assumptions *)
   mutable inferred : constr list; (* newest first *)
   mutable names : (entry * Z3.Expr.expr) list;
       (* what relations are about: the signature's int parameters and dims,
@@ -2088,6 +2090,10 @@ type term =
     (* ints used as a shape, e.g. reshape(x, (n, d)). a Splat's are spliced in,
        and so are those of an only item that's a shape: zeros(x.shape) *)
   | Splat of term (* *t in a Shape, where t is a shape or a tuple of ints *)
+  | Opaque of string * string option * term
+    (* an int computed from the term's value in a way that isn't modeled, like
+       int(p * n), labeled by its source. an int's own value is kept. with a
+       key, it's computed once: another Opaque of the same key is the same *)
   | Each of string option * string * term * term
     (* [e for i, x in enumerate(s)], or without i, for a shape s *)
   | Scalar (* a float, which broadcasts like a 0-d array *)
@@ -2156,6 +2162,7 @@ let rec string_of_term = function
       f ^ "(" ^ String.concat ", " (List.map string_of_term args) ^ ")"
   | Shape ts -> "(" ^ String.concat ", " (List.map string_of_term ts) ^ ")"
   | Splat t -> "*" ^ string_of_term t
+  | Opaque (label, _, _) -> label
   | Each (_, x, s, t) ->
       "[" ^ string_of_term t ^ " for " ^ x ^ " in " ^ string_of_term s ^ "]"
   | Scalar -> "<float>"
@@ -2861,6 +2868,22 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
   in_fn "" (fun () -> check_signature fd.sg);
   (* the body may call the function itself *)
   let env = (fd.name, Sig fd.sg) :: env in
+  let opaque : (string, string) Hashtbl.t = Hashtbl.create 4 in
+  (* offer the sign facts about an opaque int, whose label must name it *)
+  let assume_sign label v inf =
+    let taken l =
+      List.exists (fun (_, c) -> c = Le (Int 0, Id l)) inf.candidates
+    in
+    let rec name i =
+      let l = if i = 1 then label else Printf.sprintf "%s (%d)" label i in
+      if taken l then name (i + 1) else l
+    in
+    let x = name 1 in
+    let at_least k =
+      (Z3.Arithmetic.mk_ge Z3utils.ctx v (mk_int_numeral k), Le (Int k, Id x))
+    in
+    inf.candidates <- (at_least 1 :: inf.candidates) @ [ at_least 0 ]
+  in
   let rec eval locals = function
     | Var x -> (
         match StringMap.find_opt x locals with
@@ -2904,6 +2927,26 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
         in
         Sizes (place items dims)
     | Splat _ -> raise (TypeError "* is only supported in a shape")
+    | Opaque (label, key, t) -> (
+        match eval locals t with
+        | (SymInt _ | LiteralInt _) as v -> v
+        | Dimensions l when not (all_ones (Z3utils.expand l)) ->
+            raise
+              (TypeError
+                 (label ^ " needs a single value, got "
+                 ^ string_of_arg (Dimensions l)))
+        | Int | Dimensions _ -> (
+            match Option.bind key (Hashtbl.find_opt opaque) with
+            | Some v -> SymInt v
+            | None ->
+                let v = Z3utils.mk_string () in
+                Hashtbl.replace Z3utils.dim_labels v label;
+                Option.iter (fun k -> Hashtbl.replace opaque k v) key;
+                Option.iter (assume_sign label (Z3utils.mk_int v)) !inference;
+                SymInt v)
+        | v ->
+            raise
+              (TypeError (label ^ " needs a number, got " ^ string_of_arg v)))
     | Each (i, x, s, t) ->
         let vs =
           match eval locals s with

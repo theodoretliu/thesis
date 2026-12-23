@@ -112,6 +112,9 @@ let rec term (j : Yojson.Safe.t) : term =
   | `List [ `String "Call"; f; args ] -> Call (string f, list term args)
   | `List [ `String "Shape"; ts ] -> Shape (list term ts)
   | `List [ `String "Splat"; t ] -> Splat (term t)
+  | `List [ `String "Opaque"; label; key; t ] ->
+      let key = match key with `Null -> None | k -> Some (string k) in
+      Opaque (string label, key, term t)
   | `List [ `String "Each"; i; x; s; t ] ->
       let i = match i with `Null -> None | i -> Some (string i) in
       Each (i, string x, term s, term t)

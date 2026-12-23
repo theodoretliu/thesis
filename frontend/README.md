@@ -186,7 +186,8 @@ optional_none.py:12: in masked[mask=None]: `mask` is None here
 
 Tests may combine `is None` and `is not None` with `not`, `and` and `or`, and `x if y is None else z` is
 decided the same way, as is `self.x is None` for an attribute `__init__` assigns. A function may have at
-most 4 `Optional` parameters (16 cases). They aren't supported on `__init__`. Stubs may have them. See
+most 4 `Optional` parameters (16 cases). On `__init__`
+they're [settings](#flags) instead. Stubs may have them. See
 [docs/15-attention.md](../docs/15-attention.md).
 
 ## Modules
@@ -216,8 +217,8 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
 - Any other attribute is its expression, evaluated again from the instance dims: `self.d_k = d_model //
   h` makes `self.d_k` the int `d_model // h`.
 - An attribute must be assigned once, at the top level of `__init__`, or inside `if`s on flags, which
-  are decided in each case (see [Flags](#flags)). It can't be assigned anywhere else, and `__init__`
-  can't reassign an int parameter.
+  are decided in each case (see [Flags](#flags)). It can't be assigned anywhere else, and A
+  method sees through `__init__`'s locals and the parameters it reassigns, unless a loop changes them.
 - `__init__` returns `None`, and `super().__init__()` is skipped.
 - A method may assume its class invariant: the requires of `__init__`, including those inferred for it,
   and its asserts about its int parameters (`assert d_model % h == 0`). Every instance was built
@@ -325,6 +326,9 @@ a flag tested only under another is only split there (`[self.fast=False,shift=Tr
   mask_case.py:18: in Masked.forward[self.fast=True]: `self.mask` isn't assigned in this case: `Masked.__init__` assigns it under `if not self.fast:`
   ```
 
+- An `Optional[int]` or `Optional[float]` parameter of `__init__`, or field of a config, is a setting: whether
+  it's `None` is a flag, as in `Attention.forward[n_kv_heads=None]`. See
+  [docs/26-optional-settings.md](../docs/26-optional-settings.md).
 - `self.training`, `nn.Module`'s flag, is a flag too, unless `__init__` assigns it. `train()` and
   `eval()` set it between calls, so each call is in one case. Used as a value, it's its case's value.
 - A function may test at most 4 flags (16 cases, for each case of its `Optional` parameters).
@@ -417,6 +421,7 @@ sig    {"params": [[name, typ]], "ret": typ, "requires": [constr], "exists": [na
 term   ["Var", x] ["Lit", i] ["Call", f, [term]] ["Shape", [term]] ["Scalar"] ["Tuple", [term]]
        ["Slice", term, [item]] ["If", cond, term, term]
        ["Splat", term] ["Each", i | null, x, term, term]         *t in a Shape, and [e for i, x in enumerate(t)]
+       ["Opaque", label, key | null, term]                       some int computed from term, one per key
 cond   ["Lt"|"Le"|"Eq", term, term] ["Not", cond] ["And"|"Or", [cond]] ["Unknown", [term]]
 item   [start, stop, step] ["Index", term] ["List", [term]] ["NewAxis"] ["Rest"]
                                                                  start, stop, step are terms or null

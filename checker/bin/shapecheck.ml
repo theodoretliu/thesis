@@ -1,14 +1,34 @@
 (* shapecheck [FILE]: check a program in the JSON IR (from FILE, or stdin) and
    print one result per function as JSON:
      {"results": [{"name": "f", "error": null | "message",
-                   "inferred": ["n >= 0", ...]}, ...]}
-   inferred lists the preconditions the checker added to f's signature. the
+                   "inferred": ["n >= 0", ...], "assumed": [...]}, ...]}
+   inferred lists the preconditions the checker added to f's signature, and
+   assumed what it assumed of ints whose values it doesn't model. the
    exit code is 0 when everything checks, 1 when something doesn't, and 2 when
    the input isn't valid IR *)
 
 open Numpy_checking.Typing
 
-type result = { name : string; error : string option; inferred : constr list }
+type result = {
+  name : string;
+  error : string option;
+  inferred : constr list;
+  assumed : constr list;
+}
+
+(* a fact about an Opaque int, which is named by its source, like int(p * n).
+   no caller can prove it, so it's reported and not required *)
+let is_assumption (c : constr) : bool =
+  let rec entry = function
+    | Id x -> String.contains x '('
+    | Add (a, b) | Sub (a, b) | Mul (a, b) | Div (a, b) | Min (a, b) | Max (a, b)
+      ->
+        entry a || entry b
+    | _ -> false
+  in
+  match c with
+  | Eq (a, b) | Le (a, b) | Lt (a, b) -> entry a || entry b
+  | BroadcastsTo _ -> false
 
 (* a fact inferred for the parameters, e.g. n >= 0 *)
 let string_of_inferred = function
@@ -72,6 +92,7 @@ let check_all ({ env; items } : Ir_json.program) : result list =
                 name;
                 error = Some ("in stub " ^ name ^ ": " ^ m);
                 inferred = [];
+                assumed = [];
               })
       env
   in
@@ -169,7 +190,11 @@ let check_all ({ env; items } : Ir_json.program) : result list =
     let fresh =
       List.filter_map
         (function
-          | name, Ok (_ :: _ as cs) -> Some (group_of name, cs) | _ -> None)
+          | name, Ok cs -> (
+              match List.filter (fun c -> not (is_assumption c)) cs with
+              | [] -> None
+              | cs -> Some (group_of name, cs))
+          | _ -> None)
         results
     in
     if fresh = [] then (results, inferred)
@@ -216,6 +241,8 @@ let check_all ({ env; items } : Ir_json.program) : result list =
           name;
           error = (match r with Ok _ -> None | Error m -> Some m);
           inferred = inferred_for inferred name;
+          assumed =
+            (match r with Ok cs -> List.filter is_assumption cs | _ -> []);
         })
       results
 
@@ -240,7 +267,11 @@ let () =
             ( "results",
               `List
                 (List.map
-                   (fun { name; error; inferred } ->
+                   (fun { name; error; inferred; assumed } ->
+                     let facts cs =
+                       `List
+                         (List.map (fun c -> `String (string_of_inferred c)) cs)
+                     in
                      `Assoc
                        [
                          ("name", `String name);
@@ -248,11 +279,8 @@ let () =
                            match error with
                            | Some m -> `String m
                            | None -> `Null );
-                         ( "inferred",
-                           `List
-                             (List.map
-                                (fun c -> `String (string_of_inferred c))
-                                inferred) );
+                         ("inferred", facts inferred);
+                         ("assumed", facts assumed);
                        ])
                    results) );
           ]

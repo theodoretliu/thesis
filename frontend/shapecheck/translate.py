@@ -67,6 +67,7 @@ from .signatures import (
     build_signature,
     instance_ints,
     is_none,
+    setting_type,
     typ_of,
 )
 
@@ -104,9 +105,9 @@ class ModuleClass:
     flags: list[str] = field(default_factory=list)
     # user classes: __init__'s float parameters, which don't affect shapes
     floats: list[str] = field(default_factory=list)
-    # user classes: the names __init__ assigns, so a parameter in it isn't the
-    # instance dim any more
-    rebound: set[str] = field(default_factory=set)
+    # user classes: __init__'s Optional[int] and Optional[float] parameters
+    # (see setting)
+    optionals: set[str] = field(default_factory=set)
     # an nn.ModuleDict attribute's entries, as a class of their own (see
     # dict_class)
     module_dict: bool = False
@@ -169,16 +170,18 @@ class ConfigClass:
     its bool fields are flags, and its float fields don't affect shapes."""
 
     name: str
-    kinds: dict[str, str]  # field -> "int", "bool", "float" or "other"
+    # field -> "int", "bool", "float", "int?" or "float?" for an Optional one,
+    # or "other"
+    kinds: dict[str, str]
 
     @property
     def ints(self) -> list[str]:
-        return [n for n, k in self.kinds.items() if k == "int"]
+        return [n for n, k in self.kinds.items() if k in ("int", "int?")]
 
     @property
     def passed(self) -> list[str]:
         """The fields a config is passed as, in order: its ints and flags."""
-        return [n for n, k in self.kinds.items() if k in ("int", "bool")]
+        return [n for n, k in self.kinds.items() if k in ("int", "int?", "bool")]
 
 
 @dataclass
@@ -188,17 +191,20 @@ class Config:
 
     cls: ConfigClass
     terms: dict[str, Json | None]
+    # whether it's a parameter of the function translated, or of the __init__
+    # of its self, so the case gives its settings (see setting)
+    own: bool = True
 
     @staticmethod
     def of(cls: ConfigClass, flags: bool) -> Config:
         """A config parameter, whose fields are the parameters named by field."""
         terms: dict[str, Json | None] = {}
         for n, k in cls.kinds.items():
-            if k == "int" or (k == "bool" and flags):
+            if k in ("int", "int?") or (k == "bool" and flags):
                 terms[n] = ir.Var(n)
             elif k == "bool":
                 terms[n] = None
-            elif k == "float":
+            elif k in ("float", "float?"):
                 terms[n] = ir.Scalar()
         return Config(cls, terms)
 
@@ -399,6 +405,12 @@ MAX_FLAGS = 4
 # nn.Module's training, a flag of every module
 TRAINING = "self.training"
 
+# functions from a number to an int, like int itself (see to_int)
+TO_INT = {"math.floor": "floor", "math.ceil": "ceil"}
+
+# a flag that's whether a setting is None, e.g. n_kv_heads=None
+IS_NONE = "=None"
+
 # run-time `if`s that may double the code after them, one inside another
 MAX_SPLITS = 4
 
@@ -431,6 +443,9 @@ class Case:
     name: str
     sig: Json
     body: list[Json] | None = None  # None if its body has errors
+    # __init__: what it asserts about the instance dims in this case, and not
+    # in every case, where it's in the signature's ensures
+    facts: list[Json] = field(default_factory=list)
 
 
 @dataclass
@@ -520,6 +535,7 @@ class Translator:
         self.config_locals: dict[str, Config] = {}  # config parameters
         self.reserved: set[str] = set()  # IR names locals can't take
         self.config_fields: set[tuple[str, str]] = set()  # attributes config_value is in
+        self.setting_fields: set[tuple[str, str]] = set()  # attributes setting is in
         self.configs: dict[str, ConfigClass] = {}  # user config classes
         self.nones: set[str] = set()  # locals that are None here
         self.value_locals: dict[str, str] = {}  # locals that aren't shapes, e.g. a torch.device
@@ -587,7 +603,10 @@ class Translator:
                 self.errors.append(Error(e.line or f.node.lineno, name, e.message))
             for v in f.variants:
                 self.owners[v.name] = name
-        for name, f in self.functions.items():
+        # constructors first: a method may assume what they assert
+        inits = [f for f in self.functions.items() if f[1].node.name == "__init__"]
+        rest = [f for f in self.functions.items() if f[1].node.name != "__init__"]
+        for name, f in inits + rest:
             reported: set[tuple[int, str]] = set()
             for v in f.variants:
                 v.cases = self.cases(f, v, reported)
@@ -622,7 +641,7 @@ class Translator:
         out = []
         while todo:
             flags = todo.pop(0)
-            labels = v.labels + [f"{k}={b}" for k, b in flags.items()]
+            labels = v.labels + [flag_label(k, b) for k, b in flags.items()]
             base = self.owners[v.name]
             name = f"{base}[{','.join(labels)}]" if labels else base
             case = Case(flags, name, copy.deepcopy(v.overload.sig))
@@ -646,6 +665,7 @@ class Translator:
             # about every instance
             common = [x for x in out[0].sig["ensures"] if all(x in c.sig["ensures"] for c in out)]
             for c in out:
+                c.facts = [x for x in c.sig["ensures"] if x not in common]
                 c.sig["ensures"] = common
         return out
 
@@ -772,9 +792,7 @@ class Translator:
         kinds = {}
         for s in node.body:
             if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
-                ann = s.annotation
-                name = ann.id if isinstance(ann, ast.Name) else None
-                kinds[s.target.id] = name if name in ("int", "bool", "float") else "other"
+                kinds[s.target.id] = setting_type(s.annotation) or "other"
             elif isinstance(s, ast.FunctionDef) and annotated(s):
                 self.notes.append(
                     Error(
@@ -809,7 +827,7 @@ class Translator:
         if cfg is None:
             return None
         terms = {n: None if t is None else substitute(t, base) for n, t in cfg.terms.items()}
-        return Config(cfg.cls, terms)
+        return Config(cfg.cls, terms, cfg.own and base.own)
 
     def config_field(self, cfg: Config, name: str, e: ast.AST) -> Json:
         """The term for a config's field, e.g. config.n_embd."""
@@ -823,6 +841,8 @@ class Translator:
                 e,
             )
         t = cfg.terms[name]
+        if isinstance(e, ast.Attribute) and self.is_none_setting(e):
+            raise FrontendError(f"`{ast.unparse(e)}` is None here", e)
         if t is None:
             raise FrontendError(
                 f"`{cfg.cls.name}.{name}` is a flag, not an instance dim, so it's only known "
@@ -830,6 +850,54 @@ class Translator:
                 e,
             )
         return t
+
+    # ---- settings: Optional[int] and Optional[float], in a config or on a
+    # constructor. Whether one is None is a flag, so a body that tests it is
+    # checked for each case. An int is an instance dim, which has some value
+    # in the case where it's None too, that nothing uses
+
+    def setting(self, e: ast.expr) -> tuple[str, Json] | None:
+        """The setting that e is, as its name and its value: a parameter of
+        __init__, a config's field, or an attribute __init__ sets to one."""
+        cls = self.cls
+        if isinstance(e, ast.Name):
+            if cls is None or e.id not in cls.optionals:
+                return None
+            if not self.in_instance and not (self.in_init and self.locals.get(e.id) == e.id):
+                return None  # not a parameter of __init__, or reassigned
+            if not self.own:
+                raise FrontendError(f"`{e.id}` is a setting of another module, which may be None")
+            return e.id, ir.Scalar() if e.id in cls.floats else ir.Var(e.id)
+        if not isinstance(e, ast.Attribute):
+            return None
+        cfg = self.config_value(e.value)
+        if cfg is not None:
+            if not cfg.cls.kinds.get(e.attr, "").endswith("?"):
+                return None
+            if not cfg.own:
+                raise FrontendError(
+                    f"`{ast.unparse(e)}` is a setting of another module, which may be None", e
+                )
+            return e.attr, cfg.terms[e.attr]
+        base = self.field_of(e)
+        if base is None:
+            return None
+        value = base.cls.fields[e.attr]
+        if not isinstance(value, (ast.Name, ast.Attribute)):
+            return None
+        key = (base.cls.name, e.attr)
+        if key in self.setting_fields:
+            return None  # an attribute defined in terms of itself is reported elsewhere
+        self.setting_fields.add(key)
+        try:
+            return self.as_instance(base.cls, lambda: self.setting(value), base.own)
+        finally:
+            self.setting_fields.discard(key)
+
+    def is_none_setting(self, e: ast.expr) -> bool:
+        """Whether e is a setting that's None in the case translated."""
+        s = self.setting(e)
+        return s is not None and self.flag(f"{s[0]}{IS_NONE}")
 
     def flatten(self, params: list[Param], terms: list[Json], e: ast.AST) -> list[Json]:
         """The IR arguments for bound terms: a module is passed as its
@@ -910,14 +978,14 @@ class Translator:
             return
         ints = instance_ints(init)
         a = init.args
-        cls.rebound = {
-            n.id for n in ast.walk(init) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-        }
         for arg in (a.posonlyargs + a.args)[1:] + a.kwonlyargs:
-            if isinstance(arg.annotation, ast.Name) and arg.annotation.id == "bool":
+            kind = setting_type(arg.annotation)
+            if kind == "bool":
                 cls.flags.append(arg.arg)
-            if isinstance(arg.annotation, ast.Name) and arg.annotation.id == "float":
+            if kind in ("float", "float?"):
                 cls.floats.append(arg.arg)
+            if kind in ("int?", "float?"):
+                cls.optionals.add(arg.arg)
             if arg.arg in ints:
                 cls.ints.append(arg.arg)
                 continue
@@ -992,7 +1060,7 @@ class Translator:
             sources=cls.sources,
             flags=cls.flags,
             floats=cls.floats,
-            rebound=cls.rebound,
+            optionals=cls.optionals,
             module_dict=True,
         )
         self.dict_classes[id(value)] = d
@@ -1372,10 +1440,29 @@ class Translator:
         if stmts and is_docstring(stmts[0]):
             stmts.pop(0)
         out, returned = self.block(stmts)
+        out = self.case_facts(f, case) + out
         # falling off the end returns None
         if self.returns_none and not returned:
             out.append(ir.Return(ir.Tuple([])))
         return out
+
+    def case_facts(self, f: Function, case: Case) -> list[Json]:
+        """What self's __init__ asserted, for a method: the facts of every
+        case of __init__ that has the flags this case does."""
+        init = (
+            None if f.cls is None or self.in_init else self.functions.get(f"{f.cls.name}.__init__")
+        )
+        if init is None:
+            return []
+        built = [
+            c.facts
+            for v in init.variants
+            for c in v.cases
+            if all(case.flags.get(k, b) == b for k, b in c.flags.items())
+        ]
+        facts = [x for x in built[0] if all(x in fs for fs in built)] if built else []
+        line = f.node.lineno
+        return [ir.At(line, "the asserts of `__init__`", ir.Assume(x)) for x in facts]
 
     def block(self, stmts: list[ast.stmt]) -> tuple[list[Json], bool]:
         """The statements' IR, and whether they return. An `if` on whether a
@@ -1418,9 +1505,10 @@ class Translator:
                 isinstance(s, ast.Assign)
                 and len(s.targets) == 1
                 and isinstance(s.targets[0], ast.Name)
-                and is_none(s.value)
+                and self.static_none(s.value)
             ):
-                # x = None: known statically, like a None parameter
+                # x = None, or another variable that's None: known statically,
+                # like a None parameter
                 name = s.targets[0].id
                 self.assign(name)
                 del self.locals[name]
@@ -1472,7 +1560,7 @@ class Translator:
                 ]
                 if rest and differ:
                     return self.split(s, test, (body, after_body), (orelse, after_orelse), rest)
-                names = self.join(assigned, after_body, after_orelse)
+                names = self.join(assigned, (body, after_body), (orelse, after_orelse))
         finally:
             self.branches -= 1
         node = ir.Cond(test, body, orelse, names)
@@ -1507,7 +1595,7 @@ class Translator:
             names = sorted(set(self.locals.values()))
         elif not body_returns:
             assigned = assigned_names([s, *rest])
-            names = self.join(assigned, after_body, after_orelse)
+            names = self.join(assigned, (body_ir, after_body), (orelse_ir, after_orelse))
         node = ir.Cond(test, body_ir, orelse_ir, names)
         return [ir.At(s.lineno, self.text(s), node)], body_returns and orelse_returns, True
 
@@ -1532,10 +1620,16 @@ class Translator:
         # a term may depend on what was known, e.g. on whether a local is None
         self.terms = {}
 
-    def join(self, assigned: set[str], a: State, b: State) -> list[str]:
-        """The state after a run-time `if` whose branches leave a and b, and
-        the IR names of the locals to join. A name that they leave with
-        different kinds of value can't be used afterwards."""
+    def join(
+        self,
+        assigned: set[str],
+        body: tuple[list[Json], State],
+        orelse: tuple[list[Json], State],
+    ) -> list[str]:
+        """The state after a run-time `if`, given its branches and the states
+        they leave, and the IR names of the locals to join. A name that they
+        leave with different kinds of value can't be used afterwards."""
+        a, b = body[1], orelse[1]
         self.restore(a)
         names = []
         for n in sorted(assigned):
@@ -1543,7 +1637,15 @@ class Translator:
                 self.forget(n)
                 self.one_branch.add(n)
             elif n in a.locals:
-                names.append(a.locals[n])
+                name = a.locals[n]
+                if name != b.locals[n]:
+                    # one branch reassigns a parameter whose IR name is taken
+                    name = name if name not in self.reserved else b.locals[n]
+                    for stmts, s in [body, orelse]:
+                        if s.locals[n] != name:
+                            stmts.append(ir.Let(name, ir.Var(s.locals[n])))
+                    self.locals[n] = name
+                names.append(name)
                 if n not in b.masks:
                     self.masks.discard(n)
         self.one_branch |= b.one_branch
@@ -1725,6 +1827,8 @@ class Translator:
             left, right = test.left, test.comparators[0]
             if is_none(left):
                 left, right = right, left
+            if is_none(right) and self.setting(left) is not None:
+                return self.is_none_setting(left) == isinstance(test.ops[0], ast.Is)
             if is_none(right) and isinstance(left, ast.Name):
                 if not self.is_local(left.id):
                     raise FrontendError(f"`{left.id}` isn't a local variable", left)
@@ -1904,6 +2008,8 @@ class Translator:
         those, or an attribute whose value is one. Anything else isn't."""
         if is_none(e):
             return True
+        if self.setting(e) is not None:
+            return self.is_none_setting(e)
         if isinstance(e, ast.Name):
             return e.id in self.nones
         if isinstance(e, ast.IfExp):
@@ -2013,8 +2119,9 @@ class Translator:
             return ir.binop("Sub", ir.Int(0), self.assert_arith(e.operand, lets))
         if isinstance(e, ast.Name) and e.id in self.locals:
             return ir.Id(self.locals[e.id])
-        if isinstance(e, ast.Attribute) and self.config_value(e.value) is not None:
-            # config.n_head is an int parameter, so the fact is about it
+        if isinstance(e, ast.Attribute):
+            # config.n_head is an int parameter, and self.n_head may be one's
+            # value, so the fact is about it
             t = self.term(e)
             if t[0] == "Var":
                 return ir.Id(t[1])
@@ -2122,11 +2229,6 @@ class Translator:
         self.module_locals.pop(name, None)
         self.config_locals.pop(name, None)
         if self.in_init and self.cls is not None and name in self.locals:
-            if name in self.cls.ints and name not in self.cls.sources:
-                raise FrontendError(
-                    f"`__init__` can't reassign `{name}`: it's one of the instance's dims, "
-                    "which its methods refer to"
-                )
             if name in self.cls.flags and self.locals[name] == name:
                 raise FrontendError(
                     f"`__init__` can't reassign `{name}`: it's a flag, which its attributes "
@@ -2212,8 +2314,8 @@ class Translator:
 
     def term_of(self, e: ast.expr) -> Json:
         if isinstance(e, ast.Name):
-            if self.in_instance and e.id in self.cls.rebound:
-                raise FrontendError(f"`{e.id}` is reassigned in `__init__`", e)
+            if self.is_none_setting(e):
+                raise FrontendError(f"`{e.id}` is None here", e)
             if e.id in self.locals:
                 return ir.Var(self.locals[e.id])
             if e.id in self.nones:
@@ -2277,6 +2379,13 @@ class Translator:
             return self.call(e)
         if isinstance(e, ast.Attribute):
             return self.attribute(e)
+        if isinstance(e, ast.BoolOp) and isinstance(e.op, ast.Or) and len(e.values) == 2:
+            # n or m, for a setting or a local that may be None
+            a, b = e.values
+            if self.static_none(a):
+                return self.term(b)
+            t = self.term(a)
+            return ir.If(ir.Compare("Eq", t, ir.Lit(0)), self.term(b), t)
         if isinstance(e, ast.IfExp):
             test = self.condition(e.test)
             if isinstance(test, bool):
@@ -2409,6 +2518,9 @@ class Translator:
 
     def call(self, e: ast.Call) -> Json:
         f = e.func
+        to_int = "int" if self.is_builtin(f, "int") else TO_INT.get(self.qualname(f) or "")
+        if to_int is not None:
+            return self.to_int(to_int, e)
         if any(k.arg is None for k in e.keywords):
             raise FrontendError("**kwargs in calls aren't supported", e)
         keywords = keywords_of(e)
@@ -2459,6 +2571,30 @@ class Translator:
             callee = self.member(self.stubs.methods, f, "method")
             return self.stub_call(callee, [("receiver", self.term(f.value))] + args, keywords, e)
         raise FrontendError(f"unsupported call `{ast.unparse(e)}`", e)
+
+    def to_int(self, how: str, e: ast.Call) -> Json:
+        """int(x), math.floor(x) or math.ceil(x). For a quotient of ints it's
+        exact. Otherwise it's some int that the checker doesn't know."""
+        if len(e.args) != 1 or e.keywords or isinstance(e.args[0], ast.Starred):
+            raise FrontendError(f"`{ast.unparse(e.func)}` takes one number", e)
+        (x,) = e.args
+        if how == "int" and isinstance(x, ast.Constant) and isinstance(x.value, (int, float)):
+            return ir.Lit(int(x.value))
+        if isinstance(x, ast.BinOp) and isinstance(x.op, ast.Div):
+            callee = self.stubs.functions[f"builtins.{how}_quotient"]
+            t = self.stub_call(callee, [x.left, x.right], {}, e)
+        else:
+            t = self.term(x)
+        key = None
+        if self.in_instance:
+            # self's attributes all come from one run of __init__, where this
+            # expression has one value
+            if not self.own:
+                raise FrontendError(
+                    f"`{ast.unparse(e)}` is only known to the module whose __init__ computes it", e
+                )
+            key = f"{self.cls.name}:{e.lineno}:{e.col_offset}"
+        return ir.Opaque(self.text(e), key, t)
 
     def attribute(self, e: ast.Attribute) -> Json:
         cfg = self.config_value(e.value)
@@ -2692,6 +2828,11 @@ class Translator:
             if named and p.value.endswith(".device"):
                 return OPAQUE  # "cuda"
             raise BindError(f"`{p.name}` takes a `{p.value}`")
+        if p is not None and p.witness is not None:
+            s = self.setting(a)
+            if s is not None:
+                return s[1]  # passed on, whether it's None or not
+            return p.witness if self.none_value(a) else self.term(a)
         if p is not None and self.none_value(a):
             if p.optional:
                 return NONE
@@ -2738,10 +2879,62 @@ def substitute(t: Json, inst: Instance) -> Json:
     return go(t)
 
 
+def flag_label(key: str, value: bool) -> str:
+    if key.endswith(IS_NONE):
+        return key if value else key.replace(IS_NONE, "!=None")
+    return f"{key}={value}"
+
+
+Env = dict[str, ast.expr]  # the values of __init__'s locals, over its parameters
+
+
+def inlined(e: ast.expr, env: Env) -> ast.expr:
+    """e with the locals in env written out, so it's over __init__'s
+    parameters. Nodes keep their places in the source."""
+
+    def go(node, env: Env):
+        if isinstance(node, list):
+            return [go(x, env) for x in node]
+        if not isinstance(node, ast.AST):
+            return node
+        if isinstance(node, ast.Name):
+            return env.get(node.id, node) if isinstance(node.ctx, ast.Load) else node
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp)):
+            bound = {n for g in node.generators for n in names_in_target(g.target)}
+            env = {n: v for n, v in env.items() if n not in bound}
+        if isinstance(node, ast.Lambda):
+            env = {n: v for n, v in env.items() if n not in {a.arg for a in all_args(node)}}
+        fields = {name: go(value, env) for name, value in ast.iter_fields(node)}
+        if all(same(value, getattr(node, name)) for name, value in fields.items()):
+            return node
+        return ast.copy_location(type(node)(**fields), node)
+
+    def same(a, b) -> bool:
+        if isinstance(a, list):
+            return len(a) == len(b) and all(x is y for x, y in zip(a, b))
+        return a is b
+
+    return go(e, env)
+
+
+def names_in_target(target: ast.expr) -> set[str]:
+    return {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
+
+
+def unknown(name: str, node: ast.AST) -> ast.expr:
+    """The value of a local of __init__ that isn't an expression over the
+    parameters: a name that nothing has, for the error."""
+    return ast.copy_location(ast.Name(f"{name} (reassigned)", ast.Load()), node)
+
+
+MAX_INLINED = 1000  # nodes in a local's value
+
+
 def fields_of(init: ast.FunctionDef, self_name: str) -> dict[str, ast.expr | Guarded | None]:
     """The attributes __init__ assigns: self.f = value at its top level, or
     inside `if`s, where it's Guarded by their tests. An attribute assigned
-    more than once at the top level, or anywhere else, maps to None."""
+    more than once at the top level, or anywhere else, maps to None. A value
+    is over __init__'s parameters, with the locals it uses written out."""
 
     def attribute(t: ast.expr) -> str | None:
         if (
@@ -2755,27 +2948,69 @@ def fields_of(init: ast.FunctionDef, self_name: str) -> dict[str, ast.expr | Gua
     assigned: dict[str, list[tuple[list[tuple[ast.expr, bool]], ast.expr]]] = {}
     top: set[int] = set()
 
-    def visit(stmts: list[ast.stmt], guards: list[tuple[ast.expr, bool]]) -> None:
+    def bind(env: Env, target: ast.expr, value: ast.expr) -> None:
+        """target = value, where value is over the parameters."""
+        if isinstance(target, ast.Name):
+            small = sum(1 for _ in ast.walk(value)) <= MAX_INLINED
+            env[target.id] = value if small else unknown(target.id, target)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            exact = isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)
+            starred = any(isinstance(x, ast.Starred) for x in target.elts)
+            for i, x in enumerate(target.elts):
+                if starred:
+                    for n in names_in_target(x):
+                        env[n] = unknown(n, x)
+                elif exact:
+                    bind(env, x, value.elts[i])
+                else:
+                    item = ast.Subscript(value, ast.Constant(i), ast.Load())
+                    ast.copy_location(item.slice, x)
+                    bind(env, x, ast.copy_location(item, x))
+
+    def visit(stmts: list[ast.stmt], guards: list[tuple[ast.expr, bool]], env: Env) -> bool:
+        """Records the attributes, and updates env. Gives whether the
+        statements return or raise."""
         for s in stmts:
+            if isinstance(s, (ast.Return, ast.Raise)):
+                return True
             if isinstance(s, ast.If):
-                visit(s.body, guards + [(s.test, True)])
-                visit(s.orelse, guards + [(s.test, False)])
+                test = inlined(s.test, env)
+                body, orelse = dict(env), dict(env)
+                body_ends = visit(s.body, guards + [(test, True)], body)
+                orelse_ends = visit(s.orelse, guards + [(test, False)], orelse)
+                if body_ends and orelse_ends:
+                    return True
+                for n in assigned_names([s]):
+                    # a name that only one branch binds may be a parameter
+                    a = body.get(n) or ast.copy_location(ast.Name(n, ast.Load()), s)
+                    b = orelse.get(n) or ast.copy_location(ast.Name(n, ast.Load()), s)
+                    env[n] = (
+                        b if body_ends else a if orelse_ends
+                        else ast.copy_location(ast.IfExp(test, a, b), s)
+                    )  # fmt: skip
                 continue
             target = value = None
             name = None
             if isinstance(s, ast.Assign) and len(s.targets) == 1:
-                target, value = s.targets[0], s.value
-            elif isinstance(s, ast.AnnAssign):
-                target, value = s.target, s.value
+                target, value = s.targets[0], inlined(s.value, env)
+            elif isinstance(s, ast.AnnAssign) and s.value is not None:
+                target, value = s.target, inlined(s.value, env)
             elif isinstance(s, ast.Expr) and buffer_of(s.value, self_name) is not None:
                 target = s.value
                 name, value = buffer_of(s.value, self_name)
+                value = inlined(value, env)
             name = name or (None if target is None else attribute(target))
             if name is not None and value is not None:
                 top.add(id(target))
                 assigned.setdefault(name, []).append((guards, value))
+            elif value is not None and isinstance(target, (ast.Name, ast.Tuple, ast.List)):
+                bind(env, target, value)
+            else:
+                for n in assigned_names([s]):
+                    env[n] = unknown(n, s)
+        return False
 
-    visit(init.body, [])
+    visit(init.body, [], {})
     fields: dict[str, ast.expr | Guarded | None] = {}
     for name, xs in assigned.items():
         if any(guards for guards, _ in xs):

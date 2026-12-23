@@ -60,6 +60,7 @@ methods check.
 | Llama | Check Llama 3's `model.py` and decoding loop | in progress | [23-llama-goal.md](23-llama-goal.md) |
 | Llama 1 | Shapes as values, `{expr}` dims, inferred divisibility, `expand` | done | [24-shapes-as-values.md](24-shapes-as-values.md) |
 | Llama 2 | `if` statements decided at run time, early returns, `raise` | done | [25-run-time-ifs.md](25-run-time-ifs.md) |
+| Llama 3 | Settings that may be `None`, constructor locals, `int(...)` of a float | done | [26-optional-settings.md](26-optional-settings.md) |
 
 ## Scorecard after steps 0–9
 

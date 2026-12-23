@@ -561,7 +561,6 @@ class C(nn.Module):
             ("return torch.relu(self.w)", "`self.w` is a module; only calls to it are supported"),
             ("return self.forward", "`self.forward` is a method; call it"),
             ("return self.twice(x)", "`self.twice` must be assigned once"),
-            ("return self.local(x)", "`e` is reassigned in `__init__`"),
             ("return self.k(x)", "`self.k` isn't a module"),
             ("m = nn.Linear(d, d)\n        return x", "a module can only be created in `__init__`"),
         ]:
@@ -589,7 +588,6 @@ class C(nn.Module):
 
     def test_init_errors(self):
         for body, msg in [
-            ("d = 2 * d", "can't reassign `d`: it's one of the instance's dims"),
             ("self.w.bias = d", "only supported when `torch.nn.Linear` declares it"),
             ("self.a = self.b\n        self.b = self.a", "`self.b` is defined in terms of itself"),
         ]:
@@ -1052,9 +1050,9 @@ class Optionals(unittest.TestCase):
             ),
             (
                 "class C(nn.Module):\n"
-                "    def __init__(self, d: Optional[int] = None):\n"
+                "    def __init__(self, d: Optional[Tensor] = None):\n"
                 "        super().__init__()",
-                "`Optional` parameters aren't supported on `__init__`",
+                "only `Optional\[int\]` and `Optional\[float\]` are supported",
             ),
             (
                 "def f(x: nn.Dropout = 3) -> int: return 0",

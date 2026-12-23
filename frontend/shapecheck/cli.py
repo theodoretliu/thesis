@@ -79,6 +79,11 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
         (lines.get(name, 1), f"{name} requires {', '.join(cs)} (inferred from its body)")
         for name, cs in inferred.items()
     ]
+    assumed = {r["name"]: r["assumed"] for r in results if r.get("assumed")}
+    notes += [
+        (lines.get(name, 1), f"{name} assumes {', '.join(cs)}, which the checker can't know")
+        for name, cs in assumed.items()
+    ]
     notes.sort(key=lambda n: n[0])
     failed = {r["name"] for r in results if r["error"] is not None}
     ok = {

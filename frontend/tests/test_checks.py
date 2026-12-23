@@ -427,7 +427,7 @@ class ShapeValues(Checks):
                 def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n e"]:
                     return self.proj(x)
             """,
-            "`e` is reassigned in `__init__`",
+            "expected e, got 2 * e",
         )
 
     def test_new_axes_and_ellipsis(self):
@@ -715,3 +715,262 @@ class RunTimeIfs(Checks):
                 return x
             """
         )
+
+
+class Settings(Checks):
+    """Optional[int] and Optional[float] settings, and what __init__ computes
+    from its parameters (docs/26)."""
+
+    GROUPED = """
+        class Grouped(nn.Module):
+            def __init__(self, d: int, heads: int, kv_heads: Optional[int] = None):
+                super().__init__()
+                assert d % heads == 0
+                self.kv_heads = heads if kv_heads is None else kv_heads
+                self.k = d // heads
+                self.keys = nn.Linear(d, self.kv_heads * self.k)
+
+            def forward(self, x: Float[Tensor, "b t d"]) -> Float[Tensor, "b t"]:
+                b, t, _ = x.shape
+                keys = self.keys(x).view(b, t, self.kv_heads, self.k)
+                return keys.sum(dim=-1).sum(dim=-1)
+        """
+
+    def test_optional_int(self):
+        self.accepts(
+            self.GROUPED
+            + """
+        class Uses(nn.Module):
+            def __init__(self, d: int, kv_heads: Optional[int]):
+                super().__init__()
+                self.default = Grouped(12, 3)
+                self.none = Grouped(12, 3, None)
+                self.one = Grouped(12, 3, kv_heads=1)
+                self.passed = Grouped(12, 4, kv_heads)
+
+            def forward(self, x: Float[Tensor, "b t 12"]) -> Float[Tensor, "b t"]:
+                return self.default(x) + self.none(x) + self.one(x) + self.passed(x)
+        """,
+            {
+                "Grouped.__init__": ["heads >= 1", "d >= 0", "kv_heads >= 0"],
+                "Uses.__init__": ["kv_heads >= 0"],
+            },
+        )
+        # each case is checked: only one of them has as many key heads
+        self.rejects(
+            self.GROUPED.replace("view(b, t, self.kv_heads,", "view(b, t, heads(self),").replace(
+                "heads(self)", "self.k"
+            ),
+            "Grouped.forward[kv_heads=None]",
+            "Grouped.forward[kv_heads!=None]",
+        )
+
+    def test_a_setting_that_may_be_none(self):
+        self.rejects(
+            """
+            class C(nn.Module):
+                def __init__(self, d: int, e: Optional[int] = None):
+                    super().__init__()
+                    self.proj = nn.Linear(d, e)
+            """,
+            "C.__init__[e=None]: `e` is None here",
+        )
+        # a signature is the same in every case, so it can't be over one
+        self.rejects(
+            self.GROUPED.replace('Float[Tensor, "b t"]', 'Float[Tensor, "b t {self.kv_heads}"]'),
+            "depends on the flag",
+        )
+
+    def test_reassigned_default(self):
+        self.accepts(
+            """
+            @dataclass
+            class Args:
+                dim: int
+                hidden: Optional[int] = None
+                scale: Optional[float] = None
+
+            class MLP(nn.Module):
+                def __init__(self, args: Args, mult: Optional[int] = None):
+                    super().__init__()
+                    hidden = args.hidden
+                    if hidden is None:
+                        hidden = 4 * args.dim
+                    if mult is None:
+                        mult = 2
+                    self.args = args
+                    self.up = nn.Linear(args.dim, hidden * mult)
+                    self.down = nn.Linear(mult * hidden, args.dim)
+
+                def forward(self, x: Float[Tensor, "*b dim"]) -> Float[Tensor, "*b dim"]:
+                    y = self.down(F.relu(self.up(x)))
+                    return y if self.args.scale is None else y * self.args.scale
+            """,
+            {"MLP.__init__": ["dim >= 0", "mult >= 0", "hidden >= 0"]},
+        )
+
+    def test_or(self):
+        src = """
+            class C(nn.Module):
+                def __init__(self, d: int, e: Optional[int] = None):
+                    super().__init__()
+                    e = e or 2 * d
+                    self.up = nn.Linear(d, e)
+                    self.down = nn.Linear(e, d)
+
+                def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n d"]:
+                    return self.down(self.up(x))
+            """
+        self.accepts(src, {"C.__init__": ["d >= 0", "e >= 0"]})
+        self.rejects(
+            src.replace("nn.Linear(e, d)", "nn.Linear(2 * d, d)"), "got 2 * d if e == 0 else e"
+        )
+
+    def test_locals_of_init(self):
+        src = """
+            class C(nn.Module):
+                def __init__(self, d: int, deep: bool):
+                    super().__init__()
+                    a, b = d, 2 * d
+                    a, b = b, a
+                    if deep:
+                        a = a + 1
+                    pe = torch.zeros(7, d)
+                    pe[:, :] = 1.0
+                    pe = pe.unsqueeze(0)
+                    self.up = nn.Linear(b, a)
+                    self.down = nn.Linear(a, b)
+                    self.register_buffer("pe", pe)
+
+                def forward(self, x: Float[Tensor, "n 7 d"]) -> Float[Tensor, "n 7 d"]:
+                    return self.down(self.up(x + self.pe))
+            """
+        self.accepts(src, {"C.__init__": ["d >= 0"]})
+        self.rejects(src.replace("nn.Linear(a, b)", "nn.Linear(2 * d, b)"), "(2 * d) + 1")
+        self.rejects(
+            src.replace("pe.unsqueeze(0)", "pe.unsqueeze(1)"), "Cannot compute Broadcasted"
+        )
+
+    def test_locals_that_are_not_known(self):
+        self.rejects(
+            """
+            class C(nn.Module):
+                def __init__(self, d: int, n: int):
+                    super().__init__()
+                    e = d
+                    for _ in range(n):
+                        e = e + 1
+                    self.proj = nn.Linear(e, d)
+
+                def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n d"]:
+                    return self.proj(x)
+            """,
+            "`e (reassigned)` isn't an int or float parameter",
+        )
+
+    HIDDEN = """
+        class Hidden(nn.Module):
+            def __init__(self, d: int, p: float):
+                super().__init__()
+                hidden = int(p * d)
+                self.up = nn.Linear(d, hidden)
+                self.down = nn.Linear(hidden, d)
+                self.other = nn.Linear(int(p * d), d)
+
+            def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n d"]:
+                return self.down(self.up(x))
+        """
+
+    def test_an_int_from_a_float(self):
+        self.accepts(self.HIDDEN, {"Hidden.__init__": ["d >= 0"]})
+        # nothing else is known about it
+        for a, b, message in [
+            ("nn.Linear(hidden, d)", "nn.Linear(d, d)", "in_features = d, got int(p * d)"),
+            ("self.up(x)", "self.up(x)[:, :5]", ""),
+            ("self.down(self", "self.other(self", "got int(p * d)"),
+        ]:
+            with self.subTest(b):
+                self.rejects(self.HIDDEN.replace(a, b), message)
+
+    def test_an_int_from_a_quotient(self):
+        self.accepts(
+            """
+            def f(n: int, k: int) -> Float[Tensor, "{n//k} {(n+k-1)//k}"]:
+                assert n >= 0
+                return torch.zeros(int(n / k), math.ceil(n / k))
+
+            def g(x: Float[Tensor, "n"]) -> Float[Tensor, "n//3"]:
+                return x[: math.floor(x.size(0) / 3)]
+            """,
+            {"f": ["k >= 1"]},
+        )
+        # rounded down, and up
+        self.rejects(
+            """
+            def f(n: int) -> Float[Tensor, "{n//2+1}"]:
+                assert n >= 0
+                return torch.zeros(math.ceil(n / 2))
+            """,
+            "expected (n // 2) + 1",
+        )
+
+    def test_reassigned_in_a_branch(self):
+        self.accepts(
+            """
+            class C(nn.Module):
+                def __init__(self, d: int, e: int):
+                    super().__init__()
+                    if e < d:
+                        e = d
+                    self.up = nn.Linear(d, e)
+                    self.down = nn.Linear(e, d)
+                    assert e >= d
+
+                def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n d"]:
+                    return self.down(self.up(x))
+            """,
+            {"C.__init__": ["d >= 0"]},
+        )
+
+    FACT = """
+        class C(nn.Module):
+            def __init__(self, d: int, e: Optional[int] = None):
+                super().__init__()
+                self.e = e
+                if e is not None:
+                    assert d == e
+
+            def forward(
+                self, x: Float[Tensor, "n d"], y: Float[Tensor, "n e"]
+            ) -> Float[Tensor, "n d"]:
+                return x if self.e is None else x + y
+        """
+
+    def test_a_fact_of_one_case(self):
+        self.accepts(self.FACT)
+        # the method doesn't test e, so it can't use what one case asserts
+        self.rejects(
+            self.FACT.replace("x if self.e is None else x + y", "x + y"),
+            "Cannot compute Broadcasted",
+        )
+        # a reassigned parameter isn't the instance dim
+        self.rejects(
+            self.FACT.replace("self.e = e\n", "self.e = e\n                e = d\n"),
+            "Cannot compute Broadcasted",
+        )
+
+    def test_nothing_else_is_assumed_of_an_unknown_int(self):
+        for body, message in [
+            ("x.view(k, -1).sum()", "n may not be divisible by int(p)"),
+            ("x[k]", "index int(p) may be out of range"),
+            ("x.view(k, x.size(0) // k).sum()", "Precondition not provable"),
+        ]:
+            with self.subTest(body):
+                self.rejects(
+                    f"""
+                    def f(x: Float[Tensor, "n"], p: float) -> Float[Tensor, ""]:
+                        k = int(p)
+                        return {body}
+                    """,
+                    message,
+                )
