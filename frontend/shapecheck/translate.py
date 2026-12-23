@@ -108,6 +108,10 @@ class ModuleClass:
     # user classes: __init__'s Optional[int] and Optional[float] parameters
     # (see setting)
     optionals: set[str] = field(default_factory=set)
+    # user classes: the attributes that start as nn.ModuleList(), and are then
+    # filled by an append in a loop. their fields are written as if by an
+    # nn.ModuleList([... for ...])
+    appended: set[str] = field(default_factory=set)
     # an nn.ModuleDict attribute's entries, as a class of their own (see
     # dict_class)
     module_dict: bool = False
@@ -148,6 +152,24 @@ class Instance:
     cls: ModuleClass
     ints: list[Json]
     own: bool = False
+
+
+@dataclass
+class ListElement:
+    """How __init__ builds each module of an nn.ModuleList."""
+
+    call: ast.Call
+    index: str | None  # the variable that numbers them, if the call uses it
+    over: ast.Call  # the range it's in
+
+
+@dataclass
+class ModuleItems:
+    """The modules of an nn.ModuleList: inst is the one numbered INDEX."""
+
+    inst: Instance
+    indexed: bool  # whether inst's terms use INDEX
+    bounds: Callable[[], list[Json]]  # the first index, and the one past the last
 
 
 @dataclass
@@ -421,7 +443,12 @@ ENTRY_OPS = {
 }  # fmt: skip
 
 MODULE_LIST = "torch.nn.ModuleList"
-MODULE_LIST_FORM = "`nn.ModuleList([Module(...) for _ in range(n)])`"
+MODULE_LIST_FORM = (
+    "`nn.ModuleList([Module(...) for _ in range(n)])`, or as `nn.ModuleList()` and then "
+    "one `append` in a `for` over a range"
+)
+# the IR name of the index of an nn.ModuleList's module, in its instance's terms
+INDEX = "(index)"
 MODULE_DICT = "torch.nn.ModuleDict"
 MODULE_DICT_FORM = "`nn.ModuleDict(dict(name=Module(...), ...))`"
 # a module dict's name for self, which no Python name can be: its entries are
@@ -934,7 +961,7 @@ class Translator:
         self.instance_dims(cls, init)
         if init is not None:
             cls.self_name = init.args.args[0].arg if init.args.args else "self"
-            cls.fields = fields_of(init, cls.self_name)
+            cls.fields, cls.appended = fields_of(init, cls.self_name)
         errors: list[FrontendError] = []
         cls.attrs = declared_attributes(node, cls.ints, stub=False, errors=errors)
         self.errors += [Error(e.line or node.lineno, node.name, e.message) for e in errors]
@@ -1061,6 +1088,7 @@ class Translator:
             flags=cls.flags,
             floats=cls.floats,
             optionals=cls.optionals,
+            appended=cls.appended,
             module_dict=True,
         )
         self.dict_classes[id(value)] = d
@@ -1192,7 +1220,7 @@ class Translator:
         assert isinstance(value, ast.Call)
         return self.built_instance(base, name, value, e)
 
-    def list_instance(self, e: ast.expr) -> Instance | None:
+    def list_instance(self, e: ast.expr) -> ModuleItems | None:
         """The modules of an nn.ModuleList attribute such as self.layers. They
         are all built by the same call, so one instance stands for each."""
         if not isinstance(e, ast.Attribute):
@@ -1202,10 +1230,24 @@ class Translator:
             return None
         value = self.field(base, e.attr, e)
         element = self.as_instance(base.cls, lambda: self.list_element(value), base.own)
-        return None if element is None else self.built_instance(base, e.attr, element, e)
+        if element is None:
+            return None
+        inst = self.built_instance(base, e.attr, element.call, e, element.index)
 
-    def list_element(self, value: ast.expr) -> ast.Call | None:
-        """For nn.ModuleList([C(...) for _ in range(n)]), the call that builds
+        def bounds() -> list[Json]:
+            terms = self.field_terms_of(
+                base,
+                f"{e.attr}'s range",
+                lambda: list(self.range_bounds(element.over)),
+                e,
+                f"the length of `self.{e.attr}`",
+            )
+            return [substitute(t, base) for t in terms]
+
+        return ModuleItems(inst, element.index is not None, bounds)
+
+    def list_element(self, value: ast.expr) -> ListElement | None:
+        """For nn.ModuleList([C(...) for i in range(n)]), the call that builds
         each module; None if value isn't an nn.ModuleList."""
         if not (isinstance(value, ast.Call) and self.qualname(value.func) == MODULE_LIST):
             return None
@@ -1216,29 +1258,31 @@ class Translator:
         if (
             gen.ifs
             or gen.is_async
+            or not isinstance(gen.target, ast.Name)
             or not isinstance(gen.iter, ast.Call)
             or not isinstance(gen.iter.func, ast.Name)
             or gen.iter.func.id != "range"
             or self.is_local("range")
         ):
             raise FrontendError(f"an nn.ModuleList must be built as {MODULE_LIST_FORM}", gen)
-        targets = {n.id for n in ast.walk(gen.target) if isinstance(n, ast.Name)}
-        if any(isinstance(n, ast.Name) and n.id in targets for n in ast.walk(comp.elt)):
-            raise FrontendError(
-                "the modules of an nn.ModuleList must all be built alike, so the loop "
-                "variable can't be used",
-                comp.elt,
-            )
         if not (isinstance(comp.elt, ast.Call) and self.class_named(comp.elt.func) is not None):
             raise FrontendError(f"an nn.ModuleList must be built as {MODULE_LIST_FORM}", comp.elt)
-        return comp.elt
+        i = gen.target.id
+        used = any(isinstance(n, ast.Name) and n.id == i for n in ast.walk(comp.elt))
+        return ListElement(comp.elt, i if used else None, gen.iter)
 
-    def built_instance(self, base: Instance, name: str, value: ast.Call, e: ast.AST) -> Instance:
-        """The module the call value builds for base.name in __init__."""
+    def built_instance(
+        self, base: Instance, name: str, value: ast.Call, e: ast.AST, index: str | None = None
+    ) -> Instance:
+        """The module the call value builds for base.name in __init__. index is
+        the variable that numbers the modules of an nn.ModuleList, if the call
+        uses it: INDEX, in the instance's terms."""
         cls = self.in_class(base.cls, value.func)
         assert cls is not None
 
         def terms() -> list[Json]:
+            if index is not None:
+                self.locals[index] = INDEX
             params = self.init_params(cls, value)
             thunks = self.bind_thunks(params, list(value.args), keywords_of(value))
             by_name = dict(zip((p.name for p in params), thunks))
@@ -1694,13 +1738,21 @@ class Translator:
 
     def loop(self, s: ast.For) -> Json:
         """for layer in self.layers:, over an nn.ModuleList, or for i in
-        range(n):. The body is translated once, with layer as the list's
-        instance, and each local it reassigns must keep its shape: that's the
-        loop's invariant, so one check covers any number of iterations. In a
-        loop over a range, it may also grow by the same amount in each."""
+        range(n):, or for i, layer in enumerate(self.layers):. The body is
+        translated once, with layer as the list's instance, and each local it
+        reassigns must keep its shape: that's the loop's invariant, so one
+        check covers any number of iterations. In a loop over a range, it may
+        also grow by the same amount in each."""
         bounds = self.range_bounds(s.iter)
-        inst = None if bounds else self.list_instance(s.iter)
-        if inst is None and bounds is None:
+        over, targets = s.iter, [s.target]
+        if isinstance(over, ast.Call) and self.is_builtin(over.func, "enumerate"):
+            if not (isinstance(s.target, ast.Tuple) and len(s.target.elts) == 2):
+                raise FrontendError("`enumerate` gives pairs, e.g. `for i, x in enumerate(xs)`", s)
+            if len(over.args) != 1 or over.keywords:
+                raise FrontendError("`enumerate` with a start isn't supported", over)
+            over, targets = over.args[0], s.target.elts
+        items = None if bounds else self.list_instance(over)
+        if items is None and bounds is None:
             raise FrontendError(
                 "`for` is only supported over a range, or over an nn.ModuleList attribute, "
                 f"e.g. `for layer in self.layers:`: `{self.text(s)}`",
@@ -1708,7 +1760,7 @@ class Translator:
             )
         if s.orelse:
             raise FrontendError("`for ... else` isn't supported", s)
-        if not isinstance(s.target, ast.Name):
+        if not all(isinstance(t, ast.Name) for t in targets):
             raise FrontendError("the loop variable must be a name", s.target)
         locals_before = dict(self.locals)
         modules_before = dict(self.module_locals)
@@ -1720,17 +1772,33 @@ class Translator:
         modules = sorted(assigned & (modules_before.keys() | configs_before.keys()))
         if modules:
             raise FrontendError(f"the loop can't reassign the module `{modules[0]}`", s)
-        target = s.target.id
+        target = targets[-1].id
         # a mask the body reassigns may not be one from the second iteration
         self.masks -= assigned
         var = self.assign(target)
-        if inst is not None:
+        first: list[Json] = []
+        if items is not None:
             del self.locals[target]
-            self.module_locals[target] = inst
+            index = f"{var} (index)"
+            if items.indexed or len(targets) == 2:
+                bounds = items.bounds()
+            if len(targets) == 2:
+                # enumerate counts from 0, whichever range numbers the modules
+                i = self.assign(targets[0].id)
+                count = ir.Var(index)
+                if bounds[0] != ir.Lit(0):
+                    args = [("i", count), ("start", bounds[0])]
+                    count = self.stub_call(self.stubs.functions["operator.sub"], args, {}, s)
+                first = [ir.Let(i, count)]
+            var = index
+            terms = [renamed(t, INDEX, index) for t in items.inst.ints]
+            self.module_locals[target] = Instance(items.inst.cls, terms)
         body, returned = self.block(s.body)
+        body = first + body
         if returned:
             raise FrontendError("`return` inside a loop isn't supported", s)
-        carried = sorted(assigned & locals_before.keys() - {target})
+        bound = {t.id for t in targets}
+        carried = sorted(assigned & locals_before.keys() - bound)
         for name in carried:
             if name not in self.locals:
                 raise FrontendError(f"`{name}` must keep its shape in the loop", s)
@@ -1741,7 +1809,7 @@ class Translator:
         self.locals, self.module_locals, self.nones = locals_before, modules_before, nones_before
         self.config_locals, self.value_locals = configs_before, values_before
         self.masks = masks_before - assigned
-        for name in (assigned | {target}) - set(carried):
+        for name in (assigned | bound) - set(carried):
             self.locals.pop(name, None)
             self.module_locals.pop(name, None)
             self.nones.discard(name)
@@ -2180,6 +2248,13 @@ class Translator:
                 f"`{target} = {target} {op} {value}`",
                 s,
             )
+        if isinstance(s, ast.Expr) and self.in_init and self.self_name is not None:
+            appended = append_to(s.value, self.self_name)
+            if appended is not None and appended[0] in self.cls.appended:
+                name, call = appended
+                if not (isinstance(call, ast.Call) and self.class_named(call.func) is not None):
+                    raise FrontendError("only a new module, `Module(...)`, can be appended", s)
+                return ir.Let(f"({self.self_name}.{name})", self.built(call, module=True))
         if isinstance(s, ast.Expr) and self.cls is not None and self.self_name is not None:
             buffer = buffer_of(s.value, self.self_name)
             if buffer is not None and not self.is_local(self.self_name):
@@ -2271,7 +2346,18 @@ class Translator:
             # self.config = config: later reads go through the field
             t = ir.Tuple([self.config_field(cfg, n, value) for n in cfg.cls.passed])
             return ir.Let(name, t)
+        if is_empty_list(value) and target.attr in inst.cls.appended:
+            return None  # each append is checked where it is
         # later statements read self.f from the class's fields, not this name
+        element = self.list_element(value)
+        if element is not None and element.index is not None:
+            # one constructor call checks them all, for any index
+            bounds = self.range_bounds(element.over)
+            before = self.state()
+            self.locals[element.index] = INDEX
+            call = self.built(element.call, module=True)
+            self.restore(before)
+            return ir.For(INDEX, *bounds, [], [ir.Let(name, call)])
         return ir.Let(name, self.built(value, module=False))
 
     def update_attribute(self, inst: Instance, target: ast.Attribute, value: ast.expr) -> Json:
@@ -2314,7 +2400,13 @@ class Translator:
         if element is not None:
             # the modules are all built alike, so checking one constructor
             # call checks them all (and asks for more when there are none)
-            value = element
+            if element.index is not None:
+                raise FrontendError(
+                    "the loop variable can only be used in an nn.ModuleList that's an attribute "
+                    "of its own",
+                    value,
+                )
+            value = element.call
         entries = self.dict_entries(value) if isinstance(value, ast.Call) else None
         if entries is not None:
             # each entry is built, like an attribute of its own
@@ -2341,8 +2433,9 @@ class Translator:
     def term(self, e: ast.expr) -> Json:
         # binding tries each overload, so an argument is translated once
         if id(e) not in self.terms:
-            self.terms[id(e)] = self.term_of(e)
-        return self.terms[id(e)]
+            # e is kept too, so that no other node can get its id
+            self.terms[id(e)] = (e, self.term_of(e))
+        return self.terms[id(e)][1]
 
     def term_of(self, e: ast.expr) -> Json:
         if isinstance(e, ast.Name):
@@ -2966,11 +3059,45 @@ def unknown(name: str, node: ast.AST) -> ast.expr:
 MAX_INLINED = 1000  # nodes in a local's value
 
 
-def fields_of(init: ast.FunctionDef, self_name: str) -> dict[str, ast.expr | Guarded | None]:
+def append_to(e: ast.expr, self_name: str) -> tuple[str, ast.expr] | None:
+    """self.name.append(value): the name and the value."""
+    if (
+        isinstance(e, ast.Call)
+        and isinstance(e.func, ast.Attribute)
+        and e.func.attr == "append"
+        and isinstance(e.func.value, ast.Attribute)
+        and isinstance(e.func.value.value, ast.Name)
+        and e.func.value.value.id == self_name
+        and len(e.args) == 1
+        and not e.keywords
+    ):
+        return e.func.value.attr, e.args[0]
+    return None
+
+
+def is_empty_list(e: ast.expr | None) -> bool:
+    """Whether e is written nn.ModuleList()."""
+    return (
+        isinstance(e, ast.Call) and last(e.func) == "ModuleList" and not e.args and not e.keywords
+    )
+
+
+def renamed(t: Json, old: str, new: str) -> Json:
+    """The term t with the variable old called new."""
+    if t == ["Var", old]:
+        return ["Var", new]
+    return [renamed(x, old, new) for x in t] if isinstance(t, list) else t
+
+
+def fields_of(
+    init: ast.FunctionDef, self_name: str
+) -> tuple[dict[str, ast.expr | Guarded | None], set[str]]:
     """The attributes __init__ assigns: self.f = value at its top level, or
     inside `if`s, where it's Guarded by their tests. An attribute assigned
     more than once at the top level, or anywhere else, maps to None. A value
-    is over __init__'s parameters, with the locals it uses written out."""
+    is over __init__'s parameters, with the locals it uses written out.
+
+    Also the attributes that are nn.ModuleList(), filled by a loop."""
 
     def attribute(t: ast.expr) -> str | None:
         if (
@@ -2982,6 +3109,7 @@ def fields_of(init: ast.FunctionDef, self_name: str) -> dict[str, ast.expr | Gua
         return None
 
     assigned: dict[str, list[tuple[list[tuple[ast.expr, bool]], ast.expr]]] = {}
+    appended: set[str] = set()
     top: set[int] = set()
 
     def bind(env: Env, target: ast.expr, value: ast.expr) -> None:
@@ -3002,6 +3130,38 @@ def fields_of(init: ast.FunctionDef, self_name: str) -> dict[str, ast.expr | Gua
                     item = ast.Subscript(value, ast.Constant(i), ast.Load())
                     ast.copy_location(item.slice, x)
                     bind(env, x, ast.copy_location(item, x))
+
+    def filled(s: ast.For, env: Env) -> None:
+        """for i in range(n): self.f.append(C(...)), where self.f is still
+        empty: self.f is nn.ModuleList([C(...) for i in range(n)])."""
+        if not isinstance(s.target, ast.Name):
+            return
+        over = inlined(s.iter, env)
+        env = dict(env)
+        for n in assigned_names(s.body):
+            env[n] = unknown(n, s)  # from an earlier iteration
+        if s.target.id not in assigned_names(s.body):
+            env.pop(s.target.id, None)
+        for x in s.body:
+            if isinstance(x, ast.Assign) and len(x.targets) == 1:
+                bind(env, x.targets[0], inlined(x.value, env))
+                continue
+            item = append_to(x.value, self_name) if isinstance(x, ast.Expr) else None
+            if item is None:
+                for n in assigned_names([x]):
+                    env[n] = unknown(n, x)
+                continue
+            name, value = item
+            before = assigned.get(name, [])
+            if len(before) == 1 and not before[0][0] and is_empty_list(before[0][1]):
+                gen = ast.comprehension(s.target, over, [], 0)
+                comp = ast.copy_location(ast.ListComp(inlined(value, env), [gen]), value)
+                call = ast.Call(before[0][1].func, [comp], [])
+                assigned[name] = [([], ast.copy_location(call, value))]
+                top.add(id(x.value))
+                appended.add(name)
+            else:
+                assigned.setdefault(name, []).append(([], value))  # more than one kind
 
     def visit(stmts: list[ast.stmt], guards: list[tuple[ast.expr, bool]], env: Env) -> bool:
         """Records the attributes, and updates env. Gives whether the
@@ -3027,6 +3187,8 @@ def fields_of(init: ast.FunctionDef, self_name: str) -> dict[str, ast.expr | Gua
                 continue
             target = value = None
             name = None
+            if isinstance(s, ast.For) and not guards:
+                filled(s, env)
             if isinstance(s, ast.Assign) and len(s.targets) == 1:
                 target, value = s.targets[0], inlined(s.value, env)
             elif isinstance(s, ast.AnnAssign) and s.value is not None:
@@ -3059,9 +3221,11 @@ def fields_of(init: ast.FunctionDef, self_name: str) -> dict[str, ast.expr | Gua
             name = attribute(node)
         elif isinstance(node, ast.Call) and buffer_of(node, self_name) is not None:
             name = buffer_of(node, self_name)[0]
+        elif isinstance(node, ast.Call) and append_to(node, self_name) is not None:
+            name = append_to(node, self_name)[0]
         if name is not None and id(node) not in top:
             fields[name] = None
-    return fields
+    return fields, {n for n in appended if fields[n] is not None}
 
 
 def buffer_of(e: ast.expr, self_name: str) -> tuple[str, ast.expr] | None:

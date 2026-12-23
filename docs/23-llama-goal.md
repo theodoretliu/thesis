@@ -50,5 +50,5 @@ check, and `test_progress` is a ratchet over `PASSING`, as for the [nanoGPT goal
 | 2. Run-time `if` (done, [25](25-run-time-ifs.md)) | L4 | `repeat_kv` (1) |
 | 3. Optional settings (done, [26](26-optional-settings.md)) | L5, L6 | `FeedForward`, `TransformerBlock`, and `Attention.__init__` (5) |
 | 4. The cache (done, [27](27-the-cache.md)) | L7 | `Attention.forward` (1) |
-| 5. The model | L8, L9 | `Transformer` (2) |
+| 5. The model (done, [28](28-the-llama-model.md)) | L8, L9 | `Transformer` (2) |
 | 6. Decoding | L10 | `sample_top_p`, `generate` (2) |

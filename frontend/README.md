@@ -239,7 +239,8 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
 
   Stub modules declare theirs the same way (`nn.Linear.weight`), so weight tying,
   `self.proj.weight = self.embed.weight`, checks that the shapes agree.
-- `self.layers = nn.ModuleList([Layer(d) for _ in range(n)])` is a list of modules built alike. `for
+- `self.layers = nn.ModuleList([Layer(d) for _ in range(n)])` is a list of modules built alike, by one call that
+  may use the loop's variable. So is `nn.ModuleList()` and then `self.layers.append(Layer(d))` in a loop. `for
   layer in self.layers:` checks its body once, with `layer` as one of them. Each local the body reassigns
   must keep its shape, which makes the loop's invariant. A name only the body binds isn't known after the
   loop.

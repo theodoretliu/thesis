@@ -62,6 +62,7 @@ methods check.
 | Llama 2 | `if` statements decided at run time, early returns, `raise` | done | [25-run-time-ifs.md](25-run-time-ifs.md) |
 | Llama 3 | Settings that may be `None`, constructor locals, `int(...)` of a float | done | [26-optional-settings.md](26-optional-settings.md) |
 | Llama 4 | The key/value cache: attributes that methods assign, inferred `start + n <= max_len` | done | [27-the-cache.md](27-the-cache.md) |
+| Llama 5 | The model: `nn.ModuleList` filled by `append`, modules that know their index, `enumerate` | done | [28-the-llama-model.md](28-the-llama-model.md) |
 
 ## Scorecard after steps 0–9
 

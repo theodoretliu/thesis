@@ -28,6 +28,8 @@ PASSING = {
     "FeedForward.forward",
     "TransformerBlock.__init__",
     "TransformerBlock.forward",
+    "Transformer.__init__",
+    "Transformer.forward",
 }
 
 

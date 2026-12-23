@@ -1082,3 +1082,122 @@ class UpdatedAttributes(Checks):
         """,
             "`cache.kept` can only be assigned by the module it belongs to",
         )
+
+
+class ModuleLists(Checks):
+    """nn.ModuleList filled by append, and numbered modules (docs/28)."""
+
+    LAYER = """
+        class Layer(nn.Module):
+            def __init__(self, a: int, b: int):
+                super().__init__()
+                self.proj = nn.Linear(a, b)
+
+            def forward(self, x: Float[Tensor, "*n a"]) -> Float[Tensor, "*n b"]:
+                return self.proj(x)
+        """
+
+    def stack(self, init: str, forward: str) -> str:
+        """A module whose __init__ and forward have these lines."""
+        pad = "\n" + " " * 16
+        return (
+            self.LAYER
+            + f"""
+        class Stack(nn.Module):
+            def __init__(self, n: int, d: int):
+                super().__init__()
+                {pad.join(init.splitlines())}
+
+            def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                {pad.join(forward.splitlines())}
+                return x
+        """
+        )
+
+    LOOP = "for layer in self.layers:\n    x = layer(x)"
+
+    def checks(self, init: str, forward: str = LOOP):
+        r = report(self.stack(init, forward))
+        self.assertEqual(r.errors, [])
+
+    def test_append(self):
+        for item in ["Layer(d, d)", "Layer(d + i - i, d)"]:
+            with self.subTest(item):
+                self.checks(
+                    "self.layers = nn.ModuleList()\n"
+                    f"for i in range(n):\n    k = d\n    self.layers.append({item})"
+                )
+
+    def test_appends_that_are_not_one_kind_of_module(self):
+        empty = "self.layers = nn.ModuleList()\n"
+        for init in [
+            empty,
+            empty + "self.layers.append(Layer(d, d))",
+            empty + "for i in range(n):\n    if i > 0:\n        self.layers.append(Layer(d, d))",
+            empty
+            + "for i in range(n):\n    if i > 0:\n        self.layers.append(Layer(d, 3))\n"
+            + "    self.layers.append(Layer(d, d))",
+            empty + "for i in range(n):\n    self.layers.append(Layer(d, d))\n" * 2,
+        ]:
+            with self.subTest(init):
+                self.rejects(self.stack(init, self.LOOP), "an nn.ModuleList must be built as")
+
+    def test_a_size_from_an_earlier_iteration(self):
+        self.rejects(
+            self.stack(
+                "self.layers = nn.ModuleList()\nk = d\n"
+                "for i in range(n):\n    self.layers.append(Layer(k, d))\n    k = 2 * d",
+                self.LOOP,
+            ),
+            "`k (reassigned)` isn't an int or float parameter",
+        )
+
+    def test_sizes_that_differ(self):
+        init = "self.layers = nn.ModuleList([Layer(d + i, d + i) for i in range(n)])"
+        use = "for i, layer in enumerate(self.layers):\n    y = layer(torch.zeros(x.size(1){}))"
+        self.checks(init, use.format(" + i"))
+        self.rejects(self.stack(init, use.format("")), "expected a = d + (layer (index)), got d")
+        self.rejects(self.stack(init, self.LOOP), "expected a = d + (layer (index)), got d")
+        # enumerate counts from 0, whatever the range
+        init = init.replace("range(n)", "range(2, n)")
+        self.checks(init, use.format(" + i + 2"))
+        self.rejects(self.stack(init, use.format(" + i")), "expected a = d")
+
+    def test_two_loops_over_one_list(self):
+        init = "self.layers = nn.ModuleList([Layer(d + i, d + i) for i in range(n)])"
+        use = (
+            "for i, layer in enumerate(self.layers):\n    y = torch.zeros(x.size(1) + i)\n"
+            "    for j, layer in enumerate(self.layers):\n        z = layer(y)"
+        )
+        self.rejects(self.stack(init, use), "expected a = d + (layer (index))")
+
+    def test_the_index_is_in_range(self):
+        init = "self.layers = nn.ModuleList([Layer(d, d) for _ in range(n)])\n"
+        use = "for i, layer in enumerate(self.layers):\n    y = self.w[i]"
+        self.checks(init + "self.w = torch.zeros(n)", use)
+        self.rejects(self.stack(init + "self.w = torch.zeros(3)", use), "may be out of range")
+
+    def test_mask_or_none(self):
+        """A mask that a dim decides whether there is, passed on (L9)."""
+        src = """
+            def attend(
+                x: Float[Tensor, "t d"], mask: Optional[Float[Tensor, "t t"]]
+            ) -> Float[Tensor, "t d"]:
+                scores = x @ x.transpose(0, 1)
+                if mask is not None:
+                    scores = scores + mask
+                return scores @ x
+
+            def f(x: Float[Tensor, "t d"], n: int) -> Float[Tensor, "t d"]:
+                t = x.size(0)
+                mask = None
+                if t > 1:
+                    mask = torch.full((t, t), float("-inf"))
+                    mask = torch.triu(mask, diagonal=1)
+                    mask = torch.hstack([torch.zeros((t, 0)), mask])
+                for _ in range(n):
+                    x = attend(x, mask)
+                return x
+            """
+        self.accepts(src)
+        self.rejects(src.replace("zeros((t, 0))", "zeros((t, 1))"), "attend")
