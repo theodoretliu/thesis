@@ -44,7 +44,8 @@ every `# expect-error:` substring in its output.
 `examples/goal/transformer.py` is the first goal (docs/12-transformer-goal.md),
 `examples/goal/gpt.py` (nanoGPT) the second (docs/17-nanogpt-goal.md),
 `examples/goal/llama.py` (Llama 3) the third (docs/23-llama-goal.md), and
-`examples/goal/mamba.py` (Mamba) is the current one (docs/30-mamba-goal.md).
+`examples/goal/mamba.py` (Mamba) the fourth (docs/30-mamba-goal.md). All four
+check, and the next one isn't chosen yet.
 `frontend/tests/test_goal.py`, `test_gpt_goal.py`, `test_llama_goal.py` and
 `test_mamba_goal.py` ratchet which of their functions check: when one starts
 checking, add it to `PASSING`.

@@ -133,7 +133,8 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
 - `x[a:b] = v` assigns into a slice. `v` must broadcast to the slice, and `x` keeps its shape.
 - `print(...)` is skipped, but the values it prints, other than strings and the text of f-strings, are
   checked.
-- `pass` is skipped.
+- `pass` is skipped, and so are `model.eval()` and `model.train()` as statements.
+- `with torch.no_grad():` and the like, whose bodies are checked as if they weren't in one.
 - `device = x.device` binds a value that isn't a shape, which can be passed where the stubs expect one
   (`torch.arange(0, t, dtype=torch.long, device=device)`). See [Stubs](#stubs).
 - Expressions: local variables, int/bool/float literals, `float` of a constant (`float("-inf")`), calls, `+ - * / // % ** @ & | ^`, unary `-` and
@@ -158,6 +159,7 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
   afterwards. After a loop with a `break`, a dim that isn't the same at every way out is known at most to be
   no smaller than before the loop. `continue` is
   supported too. See [docs/29-decoding.md](../docs/29-decoding.md).
+- torch's functions also take numpy's names `axis` and `keepdims`, where torch does.
 - `x += v` assigns an int, and writes into an array, which keeps its shape. So does `x.add_(v)`, or any other
   method of the stubs with a `_`. A call may be a statement.
 - `ys = []` or `ys = [x]`, `ys.append(y)` and `ys += [y]`: a list of arrays, which must all have the same shape.
@@ -298,6 +300,9 @@ class GPTConfig:
   (`bias=config.bias`), but not test them yet.
 - `Block(config)` passes a config on. A config can't be used as a value otherwise, or built in checked
   code.
+
+- A field means its value after `__post_init__`, which may add int fields and replace a `None` or a string like
+  `"auto"`. What it asserts is known wherever the config is. See [docs/33-post-init.md](../docs/33-post-init.md).
 
 See [docs/18-configs.md](../docs/18-configs.md).
 

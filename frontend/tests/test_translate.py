@@ -356,7 +356,7 @@ class Bodies(unittest.TestCase):
             ("return x.sum", "`.sum` is a method; call it"),
             ("return torch.frob(x)", "no stub for `torch.frob`"),
             ("return frob(x)", "unknown function `frob`"),
-            ("return x.softmax(axis=0)", "unexpected keyword argument `axis`"),
+            ("return x.softmax(axes=0)", "unexpected keyword argument `axes`"),
             ("return x.sum(0, 1, 2, 3)", "too many positional arguments"),
             ("return torch.softmax(x)", "missing argument `dim`"),
             ("return torch.reshape(x, 3)", "`shape` takes a tuple of ints"),

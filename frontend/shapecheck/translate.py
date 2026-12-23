@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Union
 
 from . import ir, patterns
+from .configs import OR_STR, PostInit, number_or_str
 from .ir import Json
 from .shapes import Scope, ShapeError
 from .signatures import (
@@ -196,6 +197,8 @@ class ConfigClass:
     # field -> "int", "bool", "float", "int?" or "float?" for an Optional one,
     # or "other"
     kinds: dict[str, str]
+    # what its __post_init__ makes true of every config, over `(config).field`
+    facts: list[ast.expr] = field(default_factory=list)
 
     @property
     def ints(self) -> list[str]:
@@ -431,6 +434,11 @@ TRAINING = "self.training"
 # functions from nested lists of numbers to an array
 FROM_DATA = {"torch.tensor", "torch.as_tensor"}
 
+# torch's functions also take numpy's names for these, except for those written
+# in Python
+NUMPY_NAMES = {"axis": "dim", "keepdims": "keepdim"}
+PYTHON_FUNCTIONS = {"torch.Tensor.split", "torch.Tensor.flatten", "torch.flatten", "torch.unique"}
+
 # functions of a list of arrays, by the stub for one that a local holds
 LIST_FUNCTIONS = {
     "torch.stack": "builtins.list_stack",
@@ -440,6 +448,9 @@ LIST_FUNCTIONS = {
 
 # functions from a number to an int, like int itself (see to_int)
 TO_INT = {"math.floor": "floor", "math.ceil": "ceil"}
+
+# a config, in its class's facts
+CONFIG = "(config)"
 
 # a flag that's whether a setting is None, e.g. n_kv_heads=None
 IS_NONE = "=None"
@@ -467,6 +478,9 @@ MODULE_DICT_FORM = "`nn.ModuleDict(dict(name=Module(...), ...))`"
 DICT_SELF = "(dict)"
 DATACLASS = "dataclasses.dataclass"
 # decorators that don't change what a function returns
+CONTEXTS = {
+    "torch.set_grad_enabled", "torch.autocast", "torch.amp.autocast", "torch.cuda.amp.autocast",
+}  # fmt: skip
 DECORATORS = {
     "torch.no_grad", "torch.enable_grad", "torch.inference_mode", "jaxtyping.jaxtyped",
 }  # fmt: skip
@@ -781,6 +795,13 @@ class Translator:
             self.locals = {a.arg: a.arg for a in args if last(a.annotation) in ("int", "bool")}
             configs = {a.arg: self.config_class(a.annotation) for a in args if a.annotation}
             self.config_locals = {n: Config.of(c, flags=True) for n, c in configs.items() if c}
+            # a module is passed as its dims: {model.config.dim} is model.dim
+            modules = {a.arg: self.module_class(a.annotation) for a in args if a.annotation}
+            self.module_locals = {
+                n: Instance(c, [ir.Var(f"{n}.{x}") for x in c.ints], own=False)
+                for n, c in modules.items()
+                if c
+            }
             return self.entry(self.term(e), e)
 
         try:
@@ -832,11 +853,14 @@ class Translator:
 
     def config_def(self, node: ast.ClassDef) -> None:
         """A @dataclass: a config class, known by its annotated fields."""
-        kinds = {}
+        kinds: dict[str, str] = {}
+        methods = {s.name: s for s in node.body if isinstance(s, ast.FunctionDef)}
         for s in node.body:
             if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
-                kinds[s.target.id] = setting_type(s.annotation) or "other"
-            elif isinstance(s, ast.FunctionDef) and annotated(s):
+                kinds[s.target.id] = (
+                    setting_type(s.annotation) or number_or_str(s.annotation) or "other"
+                )
+            elif isinstance(s, ast.FunctionDef) and annotated(s) and s.name != "__post_init__":
                 self.notes.append(
                     Error(
                         s.lineno,
@@ -844,7 +868,16 @@ class Translator:
                         f"skipped `{node.name}.{s.name}`: methods of dataclasses aren't checked",
                     )
                 )
-        self.configs[node.name] = ConfigClass(node.name, kinds)
+        facts: list[ast.expr] = []
+        init = methods.get("__post_init__")
+        if init is not None and init.args.args:
+            after = PostInit(init, kinds, methods)
+            kinds = after.kinds
+            me = {after.self_name: ast.Name(CONFIG, ast.Load())}
+            facts = [inlined(e, me) for e, _ in after.facts]
+        # a string that __post_init__ doesn't replace may be left
+        kinds = {n: "other" if k.endswith(OR_STR) else k for n, k in kinds.items()}
+        self.configs[node.name] = ConfigClass(node.name, kinds, facts)
 
     def config_value(self, e: ast.expr) -> Config | None:
         """The config e is, if it's a config parameter, or an attribute that
@@ -1501,11 +1534,24 @@ class Translator:
         stmts = list(f.node.body)
         if stmts and is_docstring(stmts[0]):
             stmts.pop(0)
+        facts = self.config_facts(f)
         out, returned = self.block(stmts)
-        out = self.case_facts(f, case) + out
+        out = self.case_facts(f, case) + facts + out
         # falling off the end returns None
         if self.returns_none and not returned:
             out.append(ir.Return(ir.Tuple([])))
+        return out
+
+    def config_facts(self, f: Function) -> list[Json]:
+        """What __post_init__ made true of each config parameter. A method's
+        instance dims may be a config's fields, and __init__ states these
+        facts of them, like its asserts."""
+        out: list[Json] = []
+        for name, cfg in list(self.config_locals.items()):
+            for fact in cfg.cls.facts:
+                test = inlined(fact, {CONFIG: ast.Name(name, ast.Load())})
+                out += self.assertion(ast.copy_location(ast.Assert(test), fact))
+        self.terms = {}
         return out
 
     def case_facts(self, f: Function, case: Case) -> list[Json]:
@@ -1553,6 +1599,14 @@ class Translator:
                 continue  # nn.Module's __init__
             if isinstance(s, ast.For):
                 out.append(ir.At(s.lineno, self.text(s), self.loop(s)))
+                continue
+            if isinstance(s, ast.With) and all(self.is_context(x) for x in s.items):
+                inner, returned = self.block(s.body)
+                out += inner
+                if returned:
+                    return out, True
+                continue
+            if isinstance(s, ast.Expr) and self.is_mode_call(s.value):
                 continue
             if isinstance(s, ast.If):
                 if len(s.body) == 1 and isinstance(s.body[0], ast.Raise) and not s.orelse:
@@ -1733,6 +1787,27 @@ class Translator:
         self.value_locals.pop(name, None)
         self.masks.discard(name)
         self.lists.discard(name)
+
+    def is_context(self, item: ast.withitem) -> bool:
+        """torch.no_grad() and the like, which don't affect shapes."""
+        c = item.context_expr
+        q = self.qualname(c.func) if isinstance(c, ast.Call) else None
+        return item.optional_vars is None and (q in DECORATORS or q in CONTEXTS)
+
+    def is_mode_call(self, e: ast.expr) -> bool:
+        """model.eval() or model.train(), as a statement. The model's methods
+        are checked whether it's training or not, but in one of its own that
+        reads self.training, the flag would no longer be what it was."""
+        if not (isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute)):
+            return False
+        inst = self.instance(e.func.value) if e.func.attr in ("eval", "train") else None
+        if inst is None or f"{inst.cls.name}.{e.func.attr}" in self.functions:
+            return False
+        if isinstance(e.func.value, ast.Name) and e.func.value.id == self.self_name:
+            raise FrontendError(f"`{ast.unparse(e)}` isn't supported in the module's own method", e)
+        for a in [*e.args, *(k.value for k in e.keywords)]:
+            self.condition(a)
+        return True
 
     def is_print(self, e: ast.expr) -> bool:
         return isinstance(e, ast.Call) and self.is_builtin(e.func, "print")
@@ -3071,6 +3146,9 @@ class Translator:
         """A call to the overloads whose parameters accept the arguments. The
         checker then picks among them by type. prefix is a method's instance
         dims, which come before the arguments."""
+        if callee.name.startswith("torch.") and callee.name not in PYTHON_FUNCTIONS:
+            if not callee.name.startswith("torch.nn."):
+                keywords = {NUMPY_NAMES.get(k, k): v for k, v in keywords.items()}
         bound: list[tuple[int, list[Json]]] = []
         reasons = []
         for i, ov in enumerate(callee.overloads):

@@ -19,11 +19,12 @@ uvx --python 3.12 --with torch --with numpy --with einops --with jaxtyping --wit
     python examples/goal/run_mamba.py
 ```
 
-`frontend/tests/test_mamba_goal.py` is the spec test, and has a ratchet over the functions that check.
+`frontend/tests/test_mamba_goal.py` is the spec test, and has a ratchet over the functions that check. All 11 do since
+milestone 3.
 
-## What's missing
+## What was missing
 
-`RMSNorm`, `ResidualBlock` and `Mamba` check from the start: `Mamba.__init__`'s padded `vocab_size` is just a field.
+`RMSNorm`, `ResidualBlock` and `Mamba` checked from the start: `Mamba.__init__`'s padded `vocab_size` is just a field.
 
 | Gap | Where |
 |---|---|
@@ -39,4 +40,4 @@ uvx --python 3.12 --with torch --with numpy --with einops --with jaxtyping --wit
 |---|---|
 | 1. einops (done, [31](31-einops.md)) | G1 |
 | 2. Lists of arrays (done, [32](32-lists-of-arrays.md)) | G2, G3 |
-| 3. Settings worked out by a dataclass, and decoding | G4, G5 |
+| 3. Settings worked out by a dataclass, and decoding (done, [33](33-post-init.md)) | G4, G5 |

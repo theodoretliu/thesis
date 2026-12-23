@@ -1976,13 +1976,18 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
             raise (TypeError "the size -1 can't be inferred here")
         end;
         (* a sign fact, like an inferred requires, may be inferred in turn;
-           a relation must be proved, other than a % b == 0 *)
+           a relation must be proved, other than a % b == 0 and k <= x.size(i) *)
         let inferable = function
           | Le (Int (0 | 1), Id _) | Lt (Int 0, Id _) -> true
           | _ -> false
         in
         let divides = function
           | Eq (Mul (b, Div (a, b')), a') -> a = a' && b = b'
+          | _ -> false
+        in
+        (* an int argument that a dim bounds, like topk's k *)
+        let within = function
+          | Le (Id x, Index _) -> List.mem_assoc x sg.params
           | _ -> false
         in
         (* and so may an inferred relation, e.g. t <= block_size *)
@@ -2045,7 +2050,7 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
               when (if inferable c then prove_or_infer else Z3utils.prove) e ->
                 ()
             | Ok e when lower_bound c && prove_or_infer e -> ()
-            | Ok _ when (inferred || divides c) && relates c -> ()
+            | Ok _ when (inferred || divides c || within c) && relates c -> ()
             | Ok _ ->
                 raise
                   (TypeError

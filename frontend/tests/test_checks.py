@@ -217,14 +217,33 @@ class Sampling(Checks):
                 v, _ = torch.topk(x, min(k, x.size(-1)))
                 return v[:, -1]
         """, {"f": ["v >= 1", "k >= 1"]})  # fmt: skip
-        self.rejects(
-            """
+        # a caller has to give a k that x has
+        src = """
             def f(x: Float[Tensor, "b v"], k: int) -> Float[Tensor, "b k"]:
                 v, _ = torch.topk(x, k)
                 return v
-            """,
-            "Precondition not provable: k <= A[dim] = v",
+            """
+        self.accepts(src, {"f": ["k >= 0", "k <= v"]})
+        self.rejects(
+            src.replace("topk(x, k)", "topk(x[:, :3], 4)"), "not provable: k = 4 <= A[dim]"
         )
+
+    def test_numpy_names(self):
+        self.accepts("""
+            def f(x: Float[Tensor, "b v"]) -> Float[Tensor, "b 1"]:
+                return torch.softmax(x, axis=0).sum(axis=1, keepdims=True)
+        """)  # fmt: skip
+        # but not for functions that torch has in Python
+        for call in ["F.softmax(x, axis=0)", "x.split(1, axis=0)"]:
+            self.rejects(
+                f"""
+                import torch.nn.functional as F
+
+                def f(x: Float[Tensor, "b v"]) -> Float[Tensor, "b v"]:
+                    return {call}
+                """,
+                "unexpected keyword argument `axis`",
+            )
 
     def test_multinomial(self):
         self.accepts("""
@@ -1953,3 +1972,127 @@ class ArrayLists(Checks):
         ]:
             with self.subTest(src):
                 self.rejects(src, message)
+
+
+class PostInit(Checks):
+    """Fields that a dataclass's __post_init__ works out (docs/33)."""
+
+    def source(self, fields, post, body, ret):
+        post = "\n".join(" " * 20 + s for s in post.split("\n"))
+        fields = "\n".join(" " * 16 + s for s in fields.split("\n"))
+        return f"""
+            import math
+            from dataclasses import dataclass
+            from typing import Union
+
+            @dataclass
+            class C:
+{fields}
+                def __post_init__(self):
+{post}
+                def fix(self):
+                    self.m = 7
+
+            def reset(c):
+                c.n = 9
+
+            def f(c: C, x: Float[Tensor, "{{c.n}}"]) -> Float[Tensor, "{ret}"]:
+                return {body}
+            """
+
+    def test_known(self):
+        n_m = "n: int\nm: int = 0"
+        for fields, post, body, ret in [
+            ("n: int", "self.k = 2 * self.n", "torch.cat((x, x))", "{c.k}"),
+            ("n: int", "self.k = int(self.n * 2)", "torch.cat((x, x))", "{c.k}"),
+            ("n: int", 'object.__setattr__(self, "k", self.n)', "x", "{c.k}"),
+            (n_m, "assert self.n == self.m", "x", "{c.m}"),
+            (n_m, "if self.n != self.m:\n    raise ValueError()", "x", "{c.m}"),
+            (n_m, "self.m += 1\nassert self.n == self.m", "x", "{c.m}"),
+        ]:
+            with self.subTest(post):
+                self.accepts(self.source(fields, post, body, ret))
+
+    def test_kinds(self):
+        for fields, post, inferred in [
+            ("n: int\nm: Optional[int] = None", "if self.m is None:\n    self.m = self.n", []),
+            ("n: int\nm: Optional[int] = None", "self.m = self.m or self.n", []),
+            ("n: int\nm: Union[int, str] = 'auto'", "if self.m == 'auto':\n    self.m = 4", []),
+            ("n: int\nm: int | str = 'auto'", "self.m = 4 if self.m == 'auto' else self.m", []),
+            ("n: int", "self.m = math.ceil(self.n / 3)", None),
+            ("n: int", "self.m = max(self.n, 3)", None),
+        ]:
+            with self.subTest(post):
+                src = self.source(fields, post, "torch.zeros(c.m)", "{c.m}")
+                self.accepts(src, {"f": ["m >= 0"]} if inferred is not None else {})
+
+    def test_not_known(self):
+        n_m = "n: int\nm: int = 0"
+        for fields, post, msg in [
+            # facts about values that the fields no longer have
+            (n_m, "assert self.n == self.m\nself.n += 1", "expected m, got n"),
+            (n_m, "self.m = self.n\nself.n = self.n + 1", "expected m, got n"),
+            (n_m, "self.m = self.m + self.n", "expected m, got n"),
+            # or that may not be reached
+            (n_m, "if self.n > 3:\n    return\nassert self.n == self.m", "expected m, got n"),
+            (n_m, "if self.n > 3:\n    self.m = self.n", "expected m, got n"),
+            (n_m, "k = 3\nassert self.n == self.m + k - 3 * 1", "expected m, got n"),
+            # fields that aren't ints, or may not be
+            (n_m, "self.m = self.n\nself.fix()", "`C.m` isn't one"),
+            (n_m, "self.m = self.n\nreset(self)", "isn't one"),
+            (n_m, "for i in range(3):\n    self.m = i", "`C.m` isn't one"),
+            ("n: int", "if self.n > 3:\n    self.m = 3", "`C.m` isn't one"),
+            ("n: int\nm: Union[int, str] = 'auto'", "pass", "`C.m` isn't one"),
+            ("n: int\nm: Union[int, str] = 'a'", "if self.n == 3:\n    self.m = 3", "isn't one"),
+        ]:
+            with self.subTest(post):
+                self.rejects(self.source(fields, post, "x", "{c.m}"), msg)
+
+    def test_methods(self):
+        """A module's methods know the facts about the config it was given."""
+        src = """
+            from dataclasses import dataclass
+
+            @dataclass
+            class C:
+                d: int
+                h: int
+
+                def __post_init__(self):
+                    assert self.d % self.h == 0
+                    self.k = self.d // self.h
+
+            class M(nn.Module):
+                def __init__(self, c: C):
+                    super().__init__()
+                    self.c = c
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b h k"]:
+                    return x.view(x.size(0), self.c.h, self.c.k)
+            """
+        self.accepts(src, {"M.__init__": ["h >= 1"]})
+        self.rejects(src.replace("assert self.d % self.h == 0", "pass"), "in M.forward")
+
+    def test_modes(self):
+        src = """
+            class M(nn.Module):
+                def __init__(self, d: int):
+                    super().__init__()
+                    self.d = d
+
+                def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n d"]:
+                    return x
+
+            def f(m: M, x: Float[Tensor, "n {m.d}"]) -> Float[Tensor, "n"]:
+                m.eval()
+                with torch.no_grad(), torch.autocast("cuda"):
+                    y = m(x)
+                    with torch.inference_mode():
+                        return y.sum(dim=1)
+            """
+        self.accepts(src)
+        self.rejects(src.replace("dim=1", "dim=0"), "expected n, got m.d")
+        self.rejects(
+            src.replace("return x", "self.eval()\n                    return x"), "own method"
+        )
+        self.rejects(src.replace("torch.no_grad()", "open('f')"), "`with` isn't supported")

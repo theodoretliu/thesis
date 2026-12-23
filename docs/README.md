@@ -64,9 +64,10 @@ methods check.
 | Llama 4 | The key/value cache: attributes that methods assign, inferred `start + n <= max_len` | done | [27-the-cache.md](27-the-cache.md) |
 | Llama 5 | The model: `nn.ModuleList` filled by `append`, modules that know their index, `enumerate` | done | [28-the-llama-model.md](28-the-llama-model.md) |
 | Llama 6 | Decoding: a first iteration unlike the others, `break`, writes in place, arrays from lists | done | [29-decoding.md](29-decoding.md) |
-| Mamba | Check mamba-minimal: einops, lists of arrays, settings worked out by a dataclass | in progress | [30-mamba-goal.md](30-mamba-goal.md) |
+| Mamba | Check mamba-minimal: einops, lists of arrays, settings worked out by a dataclass | done | [30-mamba-goal.md](30-mamba-goal.md) |
 | Mamba 1 | einops patterns and einsum equations as signatures; cancelling factors in `//` | done | [31-einops.md](31-einops.md) |
 | Mamba 2 | Lists that a loop appends arrays to; `split` by sizes; `Conv1d` and `Conv2d` modules | done | [32-lists-of-arrays.md](32-lists-of-arrays.md) |
+| Mamba 3 | Fields that `__post_init__` works out; `with torch.no_grad()`, `model.eval()`; `topk`'s bound inferred | done | [33-post-init.md](33-post-init.md) |
 
 ## Scorecard after steps 0–9
 
