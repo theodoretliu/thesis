@@ -53,3 +53,11 @@ def ceil_quotient(a: float, b: float) -> float: ...
 # which aren't true or false. a bool is a float here
 def all(x: Shaped[Tensor, "n"]) -> float: ...
 def any(x: Shaped[Tensor, "n"]) -> float: ...
+
+# torch.stack(xs, dim) and torch.cat(xs, dim), where xs is a list that the
+# function made: the frontend passes its n arrays, which all have shape *A, as
+# one array. torch rejects an empty list
+def list_stack(tensors: Shaped[Tensor, "n *A"], dim: int = 0) -> Shaped[Tensor, "*insertat(A,dim,n)"]:
+    assert n >= 1
+def list_cat(tensors: Shaped[Tensor, "n *A"], dim: int = 0) -> Shaped[Tensor, "*setat(A,dim,n*A[dim])"]:
+    assert n >= 1

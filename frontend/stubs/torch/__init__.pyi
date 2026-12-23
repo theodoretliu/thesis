@@ -200,6 +200,16 @@ class Tensor:
     def split(self: Shaped[Tensor, "*A"], split_size: int, dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,split_size)"], Shaped[Tensor, "*setat(A,dim,split_size)"], Shaped[Tensor, "*setat(A,dim,split_size)"], Shaped[Tensor, "*setat(A,dim,A[dim]-3*split_size)"]]:
         assert split_size >= 1 and 3 * split_size < A[dim] and A[dim] <= 4 * split_size
 
+    # x.split([a, b], dim): pieces of these sizes, which must add up to the dim
+    @overload
+    def split_with_sizes(self: Shaped[Tensor, "*A"], split_sizes: Shape["a b"], dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,a)"], Shaped[Tensor, "*setat(A,dim,b)"]]:
+        assert a + b == A[dim]
+    @overload
+    def split_with_sizes(self: Shaped[Tensor, "*A"], split_sizes: Shape["a b c"], dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,a)"], Shaped[Tensor, "*setat(A,dim,b)"], Shaped[Tensor, "*setat(A,dim,c)"]]:
+        assert a + b + c == A[dim]
+    @overload
+    def split_with_sizes(self: Shaped[Tensor, "*A"], split_sizes: Shape["a b c d"], dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,a)"], Shaped[Tensor, "*setat(A,dim,b)"], Shaped[Tensor, "*setat(A,dim,c)"], Shaped[Tensor, "*setat(A,dim,d)"]]:
+        assert a + b + c + d == A[dim]
     # x.chunk(k, dim) is k equal pieces, where k divides x[dim]. where it doesn't,
     # torch makes the last piece smaller or even gives fewer, which is left out
     @overload

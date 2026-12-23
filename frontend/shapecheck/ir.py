@@ -156,6 +156,21 @@ def Tuple(terms: list[Json]) -> Json:
     return ["Tuple", terms]
 
 
+def List(terms: list[Json]) -> Json:
+    """[a, b], a list of arrays of one shape, which can grow."""
+    return ["List", terms]
+
+
+def Append(xs: Json, x: Json) -> Json:
+    """The list xs after xs.append(x)."""
+    return ["Append", xs, x]
+
+
+def Stacked(xs: Json) -> Json:
+    """A list's arrays as one array, with a new first dim."""
+    return ["Stacked", xs]
+
+
 def Slice(t: Json, items: list[Json]) -> Json:
     """t[start:stop:step, i, [j], ...]: each item is [start, stop, step],
     where None is a bound left out, IndexItem(i) or ListItem([j])."""

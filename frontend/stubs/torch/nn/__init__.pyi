@@ -7,6 +7,8 @@
 # instance satisfies them, so its methods may assume them. A class-level
 # annotation declares an attribute's shape, over the instance dims.
 
+from typing import overload
+
 from jaxtyping import Float, Int, Shaped
 from torch import Tensor
 
@@ -45,3 +47,40 @@ class ReLU(Module):
 class GELU(Module):
     def __init__(self) -> None: ...
     def forward(self, input: Float[Tensor, "*A"]) -> Float[Tensor, "*A"]: ...
+
+# each group of in_channels // groups channels makes out_channels // groups.
+# kernel_size and the rest are ints: torch also takes a tuple, and a string as
+# the padding
+class Conv1d(Module):
+    weight: Float[Tensor, "out_channels in_channels//groups kernel_size"]
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0, dilation: int = 1, groups: int = 1, bias: bool = True) -> None:
+        assert in_channels >= 0 and out_channels >= 1 and kernel_size >= 1
+        assert stride >= 1 and padding >= 0 and dilation >= 1 and groups >= 1
+        assert groups * (in_channels // groups) == in_channels
+        assert groups * (out_channels // groups) == out_channels
+    @overload
+    def forward(self, input: Float[Tensor, "b in_channels l"]) -> Float[Tensor, "b out_channels (l+2*padding-dilation*(kernel_size-1)-1)//stride+1"]:
+        assert l >= 1
+        assert dilation * (kernel_size - 1) + 1 <= l + 2 * padding
+    @overload
+    def forward(self, input: Float[Tensor, "in_channels l"]) -> Float[Tensor, "out_channels (l+2*padding-dilation*(kernel_size-1)-1)//stride+1"]:
+        assert l >= 1
+        assert dilation * (kernel_size - 1) + 1 <= l + 2 * padding
+
+class Conv2d(Module):
+    weight: Float[Tensor, "out_channels in_channels//groups kernel_size kernel_size"]
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0, dilation: int = 1, groups: int = 1, bias: bool = True) -> None:
+        assert in_channels >= 0 and out_channels >= 1 and kernel_size >= 1
+        assert stride >= 1 and padding >= 0 and dilation >= 1 and groups >= 1
+        assert groups * (in_channels // groups) == in_channels
+        assert groups * (out_channels // groups) == out_channels
+    @overload
+    def forward(self, input: Float[Tensor, "b in_channels h w"]) -> Float[Tensor, "b out_channels (h+2*padding-dilation*(kernel_size-1)-1)//stride+1 (w+2*padding-dilation*(kernel_size-1)-1)//stride+1"]:
+        assert h >= 1 and w >= 1
+        assert dilation * (kernel_size - 1) + 1 <= h + 2 * padding
+        assert dilation * (kernel_size - 1) + 1 <= w + 2 * padding
+    @overload
+    def forward(self, input: Float[Tensor, "in_channels h w"]) -> Float[Tensor, "out_channels (h+2*padding-dilation*(kernel_size-1)-1)//stride+1 (w+2*padding-dilation*(kernel_size-1)-1)//stride+1"]:
+        assert h >= 1 and w >= 1
+        assert dilation * (kernel_size - 1) + 1 <= h + 2 * padding
+        assert dilation * (kernel_size - 1) + 1 <= w + 2 * padding

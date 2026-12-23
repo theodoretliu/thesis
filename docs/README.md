@@ -66,6 +66,7 @@ methods check.
 | Llama 6 | Decoding: a first iteration unlike the others, `break`, writes in place, arrays from lists | done | [29-decoding.md](29-decoding.md) |
 | Mamba | Check mamba-minimal: einops, lists of arrays, settings worked out by a dataclass | in progress | [30-mamba-goal.md](30-mamba-goal.md) |
 | Mamba 1 | einops patterns and einsum equations as signatures; cancelling factors in `//` | done | [31-einops.md](31-einops.md) |
+| Mamba 2 | Lists that a loop appends arrays to; `split` by sizes; `Conv1d` and `Conv2d` modules | done | [32-lists-of-arrays.md](32-lists-of-arrays.md) |
 
 ## Scorecard after steps 0–9
 

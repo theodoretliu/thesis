@@ -182,6 +182,7 @@ class State:
     nones: set[str]
     value_locals: dict[str, str]
     masks: set[str]
+    lists: set[str]
     after_loop: set[str]
     one_branch: set[str]
 
@@ -430,6 +431,13 @@ TRAINING = "self.training"
 # functions from nested lists of numbers to an array
 FROM_DATA = {"torch.tensor", "torch.as_tensor"}
 
+# functions of a list of arrays, by the stub for one that a local holds
+LIST_FUNCTIONS = {
+    "torch.stack": "builtins.list_stack",
+    "torch.cat": "builtins.list_cat",
+    "torch.concat": "builtins.list_cat",
+}
+
 # functions from a number to an int, like int itself (see to_int)
 TO_INT = {"math.floor": "floor", "math.ceil": "ceil"}
 
@@ -570,6 +578,8 @@ class Translator:
         self.nones: set[str] = set()  # locals that are None here
         self.value_locals: dict[str, str] = {}  # locals that aren't shapes, e.g. a torch.device
         self.masks: set[str] = set()  # locals known to be boolean arrays
+        self.lists: set[str] = set()  # locals that are lists of arrays, which can grow
+        self.growing: set[str] = set()  # the names that the body appends to
         self.after_loop: set[str] = set()  # names bound only inside a loop's body
         # the breaks and continues of the innermost loop: the names to fill in,
         # and what's known there
@@ -1472,6 +1482,8 @@ class Translator:
         self.nones = set(v.nones)
         self.value_locals = {}
         self.masks = {a.arg for a in all_args(f.node) if is_bool_array(a.annotation)}
+        self.lists = set()
+        self.growing = appended_names(f.node.body)
         self.after_loop = set()
         self.one_branch = set()
         self.branches = self.splits = 0
@@ -1667,6 +1679,7 @@ class Translator:
             set(self.nones),
             dict(self.value_locals),
             set(self.masks),
+            set(self.lists),
             set(self.after_loop),
             set(self.one_branch),
         )
@@ -1675,6 +1688,7 @@ class Translator:
         self.locals, self.module_locals = dict(s.locals), dict(s.module_locals)
         self.config_locals, self.nones = dict(s.config_locals), set(s.nones)
         self.value_locals, self.masks = dict(s.value_locals), set(s.masks)
+        self.lists = set(s.lists)
         self.after_loop, self.one_branch = set(s.after_loop), set(s.one_branch)
         # a term may depend on what was known, e.g. on whether a local is None
         self.terms = {}
@@ -1718,6 +1732,7 @@ class Translator:
         self.nones.discard(name)
         self.value_locals.pop(name, None)
         self.masks.discard(name)
+        self.lists.discard(name)
 
     def is_print(self, e: ast.expr) -> bool:
         return isinstance(e, ast.Call) and self.is_builtin(e.func, "print")
@@ -1766,11 +1781,13 @@ class Translator:
             if len(over.args) != 1 or over.keywords:
                 raise FrontendError("`enumerate` with a start isn't supported", over)
             over, targets = over.args[0], s.target.elts
-        items = None if bounds else self.list_instance(over)
-        if items is None and bounds is None:
+        arrays = self.list_local(over)  # for x in xs, over a list of arrays
+        items = None if bounds or arrays else self.list_instance(over)
+        if items is None and bounds is None and arrays is None:
             raise FrontendError(
-                "`for` is only supported over a range, or over an nn.ModuleList attribute, "
-                f"e.g. `for layer in self.layers:`: `{self.text(s)}`",
+                "`for` is only supported over a range, over an nn.ModuleList attribute, "
+                "e.g. `for layer in self.layers:`, or over a list of arrays made here: "
+                f"`{self.text(s)}`",
                 s,
             )
         if s.orelse:
@@ -1783,7 +1800,10 @@ class Translator:
         nones_before = set(self.nones)
         values_before = dict(self.value_locals)
         masks_before = set(self.masks)
+        lists_before = set(self.lists)
         assigned = assigned_names(s.body)
+        if arrays is not None and over.id in assigned:
+            raise FrontendError(f"the loop can't change `{over.id}`, which it goes over", s)
         modules = sorted(assigned & (modules_before.keys() | configs_before.keys()))
         if modules:
             raise FrontendError(f"the loop can't reassign the module `{modules[0]}`", s)
@@ -1795,7 +1815,7 @@ class Translator:
         if items is not None:
             del self.locals[target]
             index = f"{var} (index)"
-            if items.indexed or len(targets) == 2:
+            if items.indexed or len(targets) == 2 or assigned & self.lists:
                 bounds = items.bounds()
             if len(targets) == 2:
                 # enumerate counts from 0, whichever range numbers the modules
@@ -1808,6 +1828,14 @@ class Translator:
             var = index
             terms = [renamed(t, INDEX, index) for t in items.inst.ints]
             self.module_locals[target] = Instance(items.inst.cls, terms)
+        if arrays is not None:
+            index = f"{var} (index)"
+            length = self.stub_call(self.stubs.functions["builtins.len"], [("x", arrays)], {}, s)
+            bounds = (ir.Lit(0), length)
+            first = [ir.Let(var, ir.Slice(arrays, [ir.IndexItem(ir.Var(index))]))]
+            if len(targets) == 2:
+                first.append(ir.Let(self.assign(targets[0].id), ir.Var(index)))
+            var = index
         outer, self.jumps = self.jumps, []
         body, returned = self.block(s.body)
         jumps, self.jumps = self.jumps, outer
@@ -1833,11 +1861,13 @@ class Translator:
         self.locals, self.module_locals, self.nones = locals_before, modules_before, nones_before
         self.config_locals, self.value_locals = configs_before, values_before
         self.masks = masks_before - assigned
+        self.lists = lists_before
         for name in (assigned | bound) - set(carried):
             self.locals.pop(name, None)
             self.module_locals.pop(name, None)
             self.nones.discard(name)
             self.value_locals.pop(name, None)
+            self.lists.discard(name)
             self.after_loop.add(name)
         if bounds is not None:
             return ir.For(var, *bounds, pairs, body)
@@ -2245,6 +2275,11 @@ class Translator:
                 del self.locals[target.id]
                 self.value_locals[target.id] = kind
                 return None
+            if target.id in self.growing and isinstance(s.value, ast.List):
+                t = ir.List([self.term(x) for x in s.value.elts])
+                name = self.assign(target.id)
+                self.lists.add(target.id)
+                return ir.Let(name, t)
             t = self.term(s.value)
             mask = self.is_mask(s.value)
             name = self.assign(target.id)
@@ -2263,8 +2298,6 @@ class Translator:
             typ, _ = typ_of(s.annotation, self.scope, True, s.target.id)
             t = self.term(s.value)
             return ir.LetAnnot(self.assign(s.target.id), typ, t)
-        if isinstance(s, ast.AugAssign):
-            return self.augmented(s)
         if isinstance(s, ast.Expr) and self.in_init and self.self_name is not None:
             appended = append_to(s.value, self.self_name)
             if appended is not None and appended[0] in self.cls.appended:
@@ -2279,6 +2312,20 @@ class Translator:
                 name, value = buffer
                 target = ast.Attribute(ast.Name(self.self_name, ast.Load()), name, ast.Store())
                 return self.set_attribute(ast.copy_location(target, s), value)
+        grown = appended_to(s)
+        if grown is not None and self.is_local(grown[0].id):
+            xs, items = grown
+            if xs.id not in self.lists:
+                raise FrontendError(
+                    f"only a list that this function makes can be appended to, e.g. `{xs.id} = []`",
+                    s,
+                )
+            t = ir.Var(self.locals[xs.id])
+            for x in items:
+                t = ir.Append(t, self.term(x))
+            return ir.Let(self.locals[xs.id], t)
+        if isinstance(s, ast.AugAssign):
+            return self.augmented(s)
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
             # called for what it does. nothing a call can do changes the shape
             # of an array that the caller has: see in_place
@@ -2338,6 +2385,14 @@ class Translator:
             self.masks.add(s.target.id)
         return ir.Let(name, t)
 
+    def list_local(self, e: ast.AST) -> Json | None:
+        """The arrays of a local that's a list, stacked, or None if e isn't
+        one. A list has no other use: a second name for it, like a call's
+        parameter, would miss what's appended later."""
+        if isinstance(e, ast.Name) and e.id in self.lists and e.id in self.locals:
+            return ir.Stacked(ir.Var(self.locals[e.id]))
+        return None
+
     def in_place(self, old: Json, new: Arg, e: ast.AST) -> Json:
         """An operation that writes new into old, whose shape can't change."""
         callee = self.stubs.functions["operator.inplace"]
@@ -2346,6 +2401,7 @@ class Translator:
     def assign(self, name: str) -> str:
         self.nones.discard(name)
         self.masks.discard(name)
+        self.lists.discard(name)
         self.value_locals.pop(name, None)
         self.after_loop.discard(name)
         self.one_branch.discard(name)
@@ -2489,6 +2545,12 @@ class Translator:
         if isinstance(e, ast.Name):
             if self.is_none_setting(e):
                 raise FrontendError(f"`{e.id}` is None here", e)
+            if self.list_local(e) is not None:
+                raise FrontendError(
+                    f"`{e.id}` is a list, which can only be appended to, indexed (`{e.id}[i]`), "
+                    "looped over, stacked or concatenated, or passed to `len`",
+                    e,
+                )
             if e.id in self.locals:
                 return ir.Var(self.locals[e.id])
             if e.id in self.nones:
@@ -2641,7 +2703,10 @@ class Translator:
             else:
                 # an int; the checker rejects anything else, like a mask
                 out.append(ir.IndexItem(self.term(item)))
-        return ir.Slice(self.term(e.value), out)
+        xs = self.list_local(e.value)
+        if xs is not None and [x[0] for x in out] != ["Index"]:
+            raise FrontendError(f"a list only takes an int as its index: `{self.text(e)}`", e)
+        return ir.Slice(xs or self.term(e.value), out)
 
     def set_slice(self, target: ast.Subscript, value: ast.expr, s: ast.stmt) -> Json:
         """x[a:b] = value, which assigns into x in place: the value must
@@ -2726,6 +2791,18 @@ class Translator:
                 return t
         if q in patterns.FUNCTIONS:
             return self.pattern_call(q, e)
+        xs = self.list_local(args[0]) if args else None
+        if xs is not None and self.is_builtin(f, "len"):
+            args[0] = ("x", xs)
+        if xs is not None and q in LIST_FUNCTIONS:
+            callee = self.stubs.functions[LIST_FUNCTIONS[q]]
+            named = Callee(f"{q} of a list", callee.overloads)
+            return self.stub_call(named, [("tensors", xs), *args[1:]], keywords, e)
+        if q == "torch.split" and args:
+            # x.split(...), whose second parameter has another name
+            sizes = keywords.pop("split_size_or_sections", None)
+            keywords = keywords if sizes is None else {"split_size": sizes, **keywords}
+            return self.split_call(args[0], args[1:], keywords, e)
         if q is not None:
             callee = self.stubs.functions.get(q)
             if callee is None:
@@ -2750,6 +2827,8 @@ class Translator:
                     f"`{f.id}` has no annotations, so calls to it can't be checked", e
                 )
             raise FrontendError(f"unknown function `{f.id}`", e)
+        if isinstance(f, ast.Attribute) and f.attr == "split":
+            return self.split_call(f.value, args, keywords, e)
         if isinstance(f, ast.Attribute):
             base = f.attr[:-1]
             if (
@@ -2766,6 +2845,17 @@ class Translator:
             callee = self.member(self.stubs.methods, f, "method")
             return self.stub_call(callee, [("receiver", self.term(f.value))] + args, keywords, e)
         raise FrontendError(f"unsupported call `{ast.unparse(e)}`", e)
+
+    def split_call(
+        self, x: ast.expr, args: list[Arg], keywords: dict[str, ast.expr], e: ast.Call
+    ) -> Json:
+        """x.split(n, dim), or x.split([a, b], dim), which has another stub."""
+        name = "split"
+        if isinstance(args[0] if args else keywords.get("split_size"), (ast.List, ast.Tuple)):
+            name = "split_with_sizes"
+            keywords = {"split_sizes" if k == "split_size" else k: v for k, v in keywords.items()}
+        callee = self.stubs.functions[f"torch.Tensor.{name}"]
+        return self.stub_call(callee, [("receiver", self.term(x)), *args], keywords, e)
 
     def pattern_call(self, q: str, e: ast.Call) -> Json:
         """A call of einops or einsum, checked against the signature that its
@@ -3211,6 +3301,29 @@ def unknown(name: str, node: ast.AST) -> ast.expr:
     return ast.copy_location(ast.Name(f"{name} (reassigned)", ast.Load()), node)
 
 
+def appended_to(s: ast.stmt) -> tuple[ast.Name, list[ast.expr]] | None:
+    """The name and items of xs.append(x), or of xs += [x, y]."""
+    if isinstance(s, ast.AugAssign) and isinstance(s.op, ast.Add) and isinstance(s.value, ast.List):
+        return (s.target, s.value.elts) if isinstance(s.target, ast.Name) else None
+    if (
+        isinstance(s, ast.Expr)
+        and isinstance(s.value, ast.Call)
+        and isinstance(s.value.func, ast.Attribute)
+        and s.value.func.attr == "append"
+        and isinstance(s.value.func.value, ast.Name)
+        and len(s.value.args) == 1
+        and not s.value.keywords
+    ):
+        return s.value.func.value, s.value.args
+    return None
+
+
+def appended_names(stmts: Sequence[ast.stmt]) -> set[str]:
+    """The names that statements append to, at any depth."""
+    nodes = (n for s in stmts for n in ast.walk(s) if isinstance(n, ast.stmt))
+    return {grown[0].id for grown in map(appended_to, nodes) if grown is not None}
+
+
 MAX_INLINED = 1000  # nodes in a local's value
 
 
@@ -3406,8 +3519,8 @@ def buffer_of(e: ast.expr, self_name: str) -> tuple[str, ast.expr] | None:
 
 
 def assigned_names(stmts: Sequence[ast.stmt]) -> set[str]:
-    """The names that statements assign, at any depth."""
-    return {
+    """The names that statements assign or append to, at any depth."""
+    return appended_names(stmts) | {
         n.id
         for s in stmts
         for n in ast.walk(s)
@@ -3419,7 +3532,7 @@ def kind(s: State, name: str) -> str | None:
     """What kind of value a local holds in a state, or None if it's not
     known: locals of the same kind can be joined after an `if`."""
     if name in s.locals:
-        return "a shape"
+        return "a list" if name in s.lists else "a shape"
     if name in s.nones:
         return "None"
     if name in s.module_locals or name in s.config_locals:

@@ -84,6 +84,11 @@ type arg =
   | Int (* an int with no known value or identity *)
   | SymInt of string (* an int whose value is the named z3 variable *)
   | Tuple of arg list
+  | Arrays of string list option
+    (* a list of arrays of one shape, as the dims they'd have stacked: their
+       number, and then theirs. None is an empty list, whose arrays' shape
+       isn't known yet. a list changes where it's appended to, so it can't be
+       given a second name: see Append *)
   | Maybe of arg
     (* an Optional result: None or the value. only unpacking or returning it
        is supported, since which one isn't known *)
@@ -212,6 +217,10 @@ let rec string_of_arg = function
   | Tuple [] -> "None"
   | Tuple l -> "tuple (" ^ String.concat ", " (List.map string_of_arg l) ^ ")"
   | Maybe v -> "None or " ^ string_of_arg v
+  | Arrays None -> "an empty list"
+  | Arrays (Some []) -> assert false
+  | Arrays (Some (n :: l)) ->
+      "a list of " ^ string_of_dim n ^ " arrays of shape " ^ string_of_dims l
 
 module StringMap = Map.Make (struct
   type t = string
@@ -2164,6 +2173,11 @@ type term =
     (* [e for i, x in enumerate(s)], or without i, for a shape s *)
   | Scalar (* a float, which broadcasts like a 0-d array *)
   | Tup of term list (* a tuple, e.g. return a, b *)
+  | List of term list (* [a, b], a list of arrays of one shape *)
+  | Append of term * term (* the list after xs.append(x) *)
+  | Stacked of term
+    (* a list's arrays as one array with a new first dim, which is also what
+       its length, items and concatenation are found from *)
   | Slice of term * term item list
     (* x[start:stop:step, i, [j], ...]: each item takes one of x's leading
        dims *)
@@ -2237,6 +2251,9 @@ let rec string_of_term = function
       "[" ^ string_of_term t ^ " for " ^ x ^ " in " ^ string_of_term s ^ "]"
   | Scalar -> "<float>"
   | Tup ts -> "(" ^ String.concat ", " (List.map string_of_term ts) ^ ")"
+  | List ts -> "[" ^ String.concat ", " (List.map string_of_term ts) ^ "]"
+  | Append (xs, x) -> string_of_term xs ^ ".append(" ^ string_of_term x ^ ")"
+  | Stacked t -> string_of_term t
   | Slice (t, items) ->
       let part = function None -> "" | Some t -> string_of_term t in
       let item = function
@@ -2315,6 +2332,7 @@ let rec expand_arg : arg -> arg = function
   | Sizes l -> Sizes (Z3utils.expand l)
   | Tuple l -> Tuple (List.map expand_arg l)
   | Maybe v -> Maybe (expand_arg v)
+  | Arrays l -> Arrays (Option.map Z3utils.expand l)
   | v -> v
 
 (* run f where c holds, e.g. a branch of a conditional. None if c can't hold,
@@ -2353,6 +2371,15 @@ let rec merge (c : Z3.Expr.expr) (a : arg) (b : arg) : arg =
   | Sizes l1, Sizes l2 -> (
       match merge c (Dimensions l1) (Dimensions l2) with
       | Dimensions l -> Sizes l
+      | v -> v)
+  | Arrays None, Arrays None -> a
+  | Arrays None, Arrays (Some (_ :: l)) ->
+      merge c (Arrays (Some (Z3utils.add_to_solver (mk_int_numeral 0) :: l))) b
+  | Arrays (Some (_ :: l)), Arrays None ->
+      merge c a (Arrays (Some (Z3utils.add_to_solver (mk_int_numeral 0) :: l)))
+  | Arrays (Some l1), Arrays (Some l2) -> (
+      match merge c (Dimensions l1) (Dimensions l2) with
+      | Dimensions l -> Arrays (Some l)
       | v -> v)
   | _ -> merge_values c a b
 
@@ -2421,7 +2448,9 @@ let rec same_value (before : arg) (after : arg) : bool =
              | _ -> false)
            l1 l2
   | Int, (Int | SymInt _ | LiteralInt _) -> true
-  | Sizes a, Sizes b -> same_value (Dimensions a) (Dimensions b)
+  | Sizes a, Sizes b | Arrays (Some a), Arrays (Some b) ->
+      same_value (Dimensions a) (Dimensions b)
+  | Arrays None, Arrays None -> true
   | Tuple a, Tuple b ->
       List.length a = List.length b && List.for_all2 same_value a b
   | Maybe a, Maybe b -> same_value a b
@@ -2433,18 +2462,37 @@ let rec same_value (before : arg) (after : arg) : bool =
 (* a loop changes the int of this name by a different amount each time *)
 exception Irregular of string * string
 
-(* which of a value's dims and ints aren't what they were, in order. None if
-   it's another kind of value, or has another number of dims *)
-let rec differences (before : arg) (now : arg) : bool list option =
+(* how a dim or an int compares with what it was: the same, larger, at least
+   as large, or neither is known *)
+type change = Same | Larger | Grew | Changed
+
+(* what's known of both of two *)
+let either (a : change) (b : change) : change =
+  match (a, b) with
+  | _ when a = b -> a
+  | Changed, _ | _, Changed -> Changed
+  | _ -> Grew
+
+(* how each of a value's dims and ints compares, in order. None if it's
+   another kind of value, or has another number of dims *)
+let rec differences (before : arg) (now : arg) : change list option =
   match (before, now) with
-  | Dimensions l1, Dimensions l2 | Sizes l1, Sizes l2 ->
+  | Arrays None, Arrays None -> Some []
+  | Dimensions l1, Dimensions l2
+  | Sizes l1, Sizes l2
+  | Arrays (Some l1), Arrays (Some l2) ->
       let l1 = Z3utils.expand l1 and l2 = Z3utils.expand l2 in
       let differs a b =
         if Z3utils.is_list_var a || Z3utils.is_list_var b then
-          if a = b then Some false else None
+          if a = b then Some Same else None
         else
+          let a = Z3utils.mk_int a and b = Z3utils.mk_int b in
           Some
-            (not (Z3utils.prove_int_eq (Z3utils.mk_int a) (Z3utils.mk_int b)))
+            (let ctx = Z3utils.ctx in
+             if Z3utils.prove_int_eq a b then Same
+             else if Z3utils.prove (Z3.Arithmetic.mk_lt ctx a b) then Larger
+             else if Z3utils.prove (Z3.Arithmetic.mk_le ctx a b) then Grew
+             else Changed)
       in
       if List.length l1 <> List.length l2 then None
       else
@@ -2455,26 +2503,41 @@ let rec differences (before : arg) (now : arg) : bool list option =
       if List.mem None ds then None else Some (List.concat_map Option.get ds)
   | Maybe a, Maybe b -> differences a b
   | (Int | SymInt _ | LiteralInt _), (Int | SymInt _ | LiteralInt _) ->
-      Some [ not (same_value before now) ]
+      Some [ (if same_value before now then Same else Changed) ]
   | _ -> None
 
 (* the value, not knowing the dims and ints that differences marked *)
-let loosen (v : arg) (marks : bool list) : arg =
+let loosen (v : arg) (marks : change list) : arg =
   let marks = ref marks in
   let marked () =
     match !marks with
     | m :: rest ->
         marks := rest;
         m
-    | [] -> false
+    | [] -> Same
   in
-  let dim d = if marked () then Z3utils.fresh_dim ~label:"?" () else d in
+  let dim d =
+    match marked () with
+    | Same -> d
+    | m ->
+        let d' = Z3utils.fresh_dim ~label:"?" () in
+        let ctx = Z3utils.ctx in
+        let was = Z3utils.mk_int d and is = Z3utils.mk_int d' in
+        (match m with
+        | Larger -> Z3utils.add [ Z3.Arithmetic.mk_lt ctx was is ]
+        | Grew -> Z3utils.add [ Z3.Arithmetic.mk_le ctx was is ]
+        | Same | Changed -> ());
+        d'
+  in
   let rec go = function
     | Dimensions l -> Dimensions (List.map dim (Z3utils.expand l))
     | Sizes l -> Sizes (List.map dim (Z3utils.expand l))
+    | Arrays l ->
+        Arrays (Option.map (fun l -> List.map dim (Z3utils.expand l)) l)
     | Tuple l -> Tuple (List.map go l)
     | Maybe v -> Maybe (go v)
-    | (Int | SymInt _ | LiteralInt _) as v -> if marked () then Int else v
+    | (Int | SymInt _ | LiteralInt _) as v ->
+        if marked () = Same then v else Int
   in
   go v
 
@@ -2507,7 +2570,7 @@ let dim_of_int (v : arg) : string =
            ^ " may be negative"))
   (* like zeros of an opaque int: some size, unknown *)
   | Int -> Z3utils.fresh_dim ~label:"?" ()
-  | Dimensions _ | Sizes _ | Tuple _ | Maybe _ ->
+  | Dimensions _ | Sizes _ | Tuple _ | Maybe _ | Arrays _ ->
       raise (TypeError ("expected an int in a shape, got " ^ string_of_arg v))
 
 (* the dims of ints used as a shape. a -1 is one that a callee's requires
@@ -2537,6 +2600,11 @@ let rec growth (amounts : Z3.Expr.expr list) (before : arg) (after : arg) :
     (Z3.Expr.expr -> arg) option =
   let ctx = Z3utils.ctx in
   let grows x y =
+    let x =
+      match Z3utils.determined_int x with
+      | Some k -> mk_int_numeral k
+      | None -> x
+    in
     let step = Z3.Arithmetic.mk_sub ctx [ y; x ] in
     let amount =
       match Z3utils.determined_int step with
@@ -2576,6 +2644,10 @@ let rec growth (amounts : Z3.Expr.expr list) (before : arg) (after : arg) :
         Option.map
           (fun fs i -> Dimensions (List.map (fun f -> f i) fs))
           (all (List.map2 dim l1 l2))
+  | Arrays (Some l1), Arrays (Some l2) ->
+      Option.map
+        (fun f i -> match f i with Dimensions l -> Arrays (Some l) | v -> v)
+        (growth amounts (Dimensions l1) (Dimensions l2))
   | Tuple l1, Tuple l2 when List.length l1 = List.length l2 ->
       Option.map
         (fun fs i -> Tuple (List.map (fun f -> f i) fs))
@@ -2589,6 +2661,64 @@ let rec growth (amounts : Z3.Expr.expr list) (before : arg) (after : arg) :
               SymInt (define_int ~label:(string_of_expr e) e))
             (grows x y)
       | _ -> None)
+
+(* the list xs once x is appended to it *)
+let append_array (xs : arg) (x : arg) : arg =
+  let dims =
+    match x with
+    | Dimensions l -> Z3utils.expand l
+    | v ->
+        raise
+          (TypeError
+             ("only an array can be in a list here, and this is "
+            ^ string_of_arg v))
+  in
+  match xs with
+  | Arrays None ->
+      Arrays (Some (Z3utils.add_to_solver (mk_int_numeral 1) :: dims))
+  | Arrays (Some (n :: l)) ->
+      if not (same_value (Dimensions l) x) then
+        raise
+          (TypeError
+             (Printf.sprintf
+                "a list's arrays must all have the same shape: it has arrays \
+                 of shape %s, and this is %s"
+                (string_of_dims l) (string_of_arg x)));
+      let e =
+        Z3.Expr.simplify
+          (Z3.Arithmetic.mk_add Z3utils.ctx
+             [ Z3utils.mk_int n; mk_int_numeral 1 ])
+          None
+      in
+      let d = Z3utils.add_to_solver e in
+      if not (Hashtbl.mem Z3utils.dim_labels d) then
+        Hashtbl.replace Z3utils.dim_labels d (string_of_expr e);
+      Arrays (Some (d :: l))
+  | v -> raise (TypeError ("can't append to " ^ string_of_arg v))
+
+(* an int found since only n names were made, as arithmetic on those before
+   it, or on amounts. it's None if it isn't known to be any *)
+let rec outward (n : int) (amounts : Z3.Expr.expr list) (e : Z3.Expr.expr) :
+    Z3.Expr.expr option =
+  match Z3utils.determined_int e with
+  | Some k -> Some (mk_int_numeral k)
+  | None when Z3.Expr.is_const e -> (
+      let name = Z3.Expr.to_string e in
+      if not (Z3utils.made_after n name) then Some e
+      else
+        match List.find_opt (Z3utils.prove_int_eq e) amounts with
+        | Some a -> Some a
+        | None ->
+            Option.bind
+              (Hashtbl.find_opt Z3utils.definitions name)
+              (outward n amounts))
+  | None ->
+      let args = List.map (outward n amounts) (Z3.Expr.get_args e) in
+      if List.mem None args then None
+      else
+        Some
+          (Z3.Expr.mk_app Z3utils.ctx (Z3.Expr.get_func_decl e)
+             (List.map Option.get args))
 
 (* a shape's dims as ints, e.g. to unpack it, if their number is known *)
 let ints_of_sizes (l : string list) : arg list option =
@@ -3020,11 +3150,22 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     in
     inf.candidates <- (at_least 1 :: inf.candidates) @ [ at_least 0 ]
   in
+  let local_value locals x =
+    match StringMap.find_opt x locals with
+    | Some v -> v
+    | None -> raise (TypeError ("unbound variable " ^ x))
+  in
   let rec eval locals = function
     | Var x -> (
-        match StringMap.find_opt x locals with
-        | Some v -> v
-        | None -> raise (TypeError ("unbound variable " ^ x)))
+        match local_value locals x with
+        | Arrays _ ->
+            (* another name for it would miss what's appended later *)
+            raise
+              (TypeError
+                 ("`" ^ x
+                ^ "` is a list, which can only be appended to, indexed, looped \
+                   over, stacked or concatenated"))
+        | v -> v)
     | Lit i -> LiteralInt i
     | Shape ts ->
         let sizes = function
@@ -3109,6 +3250,14 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
              vs)
     | Scalar -> Dimensions []
     | Tup ts -> Tuple (List.map (eval locals) ts)
+    | List ts ->
+        List.fold_left append_array (Arrays None) (List.map (eval locals) ts)
+    | Append (xs, x) -> append_array (list_of locals xs) (eval locals x)
+    | Stacked xs -> (
+        match list_of locals xs with
+        | Arrays (Some l) -> Dimensions l
+        | Arrays None -> Dimensions [ Z3utils.add_to_solver (mk_int_numeral 0) ]
+        | v -> raise (TypeError ("expected a list, got " ^ string_of_arg v)))
     | If (c, a, b) -> (
         let c = condition locals c in
         let given = given ~expand:expand_arg in
@@ -3155,6 +3304,9 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
           | Some (Overloads sgs) -> check_overload_sigs sgs args
           | None -> raise (TypeError "unknown function")
         with TypeError m -> raise (TypeError (f ^ ": " ^ m)))
+  and list_of locals = function
+    | Var x -> local_value locals x
+    | t -> eval locals t
   (* a test, as a solver term *)
   and condition locals (c : cond) : Z3.Expr.expr =
     let ctx = Z3utils.ctx in
@@ -3250,7 +3402,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                             "`%s` is %s before the loop, and %s where it's left"
                             y (string_of_arg v) (string_of_arg now))))
             | Some d when old = [] -> d
-            | Some d -> List.map2 ( || ) old d)
+            | Some d -> List.map2 either old d)
           (List.combine (List.combine carried before) !marks)
           values
     in
@@ -3572,6 +3724,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                         else Some (Z3utils.mk_int d))
                       l
                 | Tuple l -> List.concat_map ints l
+                | Arrays (Some l) -> ints (Dimensions l)
                 | Maybe v -> ints v
                 | v -> Option.to_list (int_value v)
               in
@@ -3589,6 +3742,61 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                            the same amount in each iteration: it's %s before \
                            %s, %s after"
                           y (string_of_arg before) what (string_of_arg now))))
+            in
+            (* a list that's empty before the loop holds arrays of the shape
+               that the first iteration appends. so it starts as none of
+               those: what's appended in every iteration must have the shape *)
+            let seeded before =
+              let made = !Z3utils.made and inferred = inferred_so_far () in
+              let shapes =
+                if not (List.mem (Arrays None) before) then None
+                else
+                  iteration zero before
+                    (List.map2
+                       (fun v now ->
+                         match (v, now) with
+                         | Arrays None, Arrays (Some (_ :: l)) ->
+                             Some
+                               (List.map
+                                  (fun d ->
+                                    if Z3utils.is_list_var d then
+                                      if Z3utils.made_after made d then
+                                        Right None
+                                      else Left d
+                                    else
+                                      Right
+                                        (outward made amounts (Z3utils.mk_int d)))
+                                  (Z3utils.expand l))
+                         | _ -> None)
+                       before)
+              in
+              Option.iter (fun inf -> inf.inferred <- inferred) !inference;
+              (* the dim is only known to be one if the loop runs *)
+              let dim = function
+                | Left d -> d
+                | Right None -> Z3utils.fresh_dim ~label:"?" ()
+                | Right (Some e) ->
+                    let natural = Z3.Arithmetic.mk_ge ctx e zero in
+                    if Z3utils.prove natural then Z3utils.add_to_solver e
+                    else
+                      let d = Z3utils.fresh_dim ~label:(string_of_expr e) () in
+                      Z3utils.add
+                        [
+                          Z3.Boolean.mk_implies ctx natural
+                            (Z3.Boolean.mk_eq ctx (Z3utils.mk_int d) e);
+                        ];
+                      d
+              in
+              match shapes with
+              | None -> before
+              | Some shapes ->
+                  List.map2
+                    (fun v -> function
+                      | None -> v
+                      | Some l ->
+                          Arrays
+                            (Some (Z3utils.add_to_solver zero :: List.map dim l)))
+                    before shapes
             in
             let one = mk_int_numeral 1 in
             let next i =
@@ -3711,7 +3919,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               | Irregular (_, m) -> raise (TypeError m)
               | err -> raise err
             in
-            let after = solve before in
+            let after = solve (seeded before) in
             let locals =
               List.fold_left2
                 (fun l (x, _) v -> StringMap.add x v l)

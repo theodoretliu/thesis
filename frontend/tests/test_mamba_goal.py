@@ -17,6 +17,7 @@ GOAL = Path(__file__).resolve().parents[2] / "examples" / "goal" / "mamba.py"
 PASSING = {
     "RMSNorm.__init__",
     "RMSNorm.forward",
+    "MambaBlock.selective_scan",
     "ResidualBlock.__init__",
     "ResidualBlock.forward",
     "Mamba.__init__",

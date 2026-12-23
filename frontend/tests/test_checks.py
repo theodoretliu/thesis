@@ -1611,3 +1611,345 @@ class Patterns(Checks):
         self.rejects(src.replace("d * h * 3", "d * h * 4"), "(h d) % h == 0")
         self.rejects(src.replace("d * h * 3", "(d * h + 1) * 3"), "expected d, got (d * h) + 1")
         self.rejects(src.replace('"b h d"]', '"b d h"]'), "expected d, got h")
+
+
+class ArrayLists(Checks):
+    """Lists of arrays that a loop appends to (docs/32)."""
+
+    def test_filled_by_a_loop(self):
+        self.accepts(
+            """
+            def ok1(x: Float[Tensor, "t b d"]) -> Float[Tensor, "b t d"]:
+                ys = []
+                for i in range(x.size(0)):
+                    ys.append(x[i] * 2)
+                return torch.stack(ys, dim=1)
+
+            def ok2(x: Float[Tensor, "b d"], k: int) -> Float[Tensor, "b d*{k}"]:
+                assert k >= 1
+                ys = []
+                for i in range(k):
+                    ys.append(x)
+                return torch.cat(ys, dim=-1)
+
+            def ok3(x: Float[Tensor, "b d"], k: int) -> Float[Tensor, "{k+1} b d"]:
+                assert k >= 0
+                ys = [x]
+                for i in range(k):
+                    ys.append(torch.relu(ys[-1]))
+                return torch.stack(ys)
+
+            def ok5(x: Float[Tensor, "b d"], k: int) -> Float[Tensor, "{k} b d//2"]:
+                assert k >= 1
+                ys = []
+                for i in range(k):
+                    h = x[:, : x.size(1) // 2]
+                    ys.append(h)
+                return torch.stack(ys)
+
+            def ok6(x: Float[Tensor, "b d"], k: int, m: int) -> Float[Tensor, "{k} {m} b d"]:
+                assert k >= 1
+                assert m >= 1
+                rows = []
+                for i in range(k):
+                    row = []
+                    for j in range(m):
+                        row.append(x)
+                    rows.append(torch.stack(row))
+                return torch.stack(rows)
+
+            def ok9(x: Float[Tensor, "*b d"], k: int) -> Float[Tensor, "{k} *b d"]:
+                assert k >= 1
+                ys = []
+                for i in range(k):
+                    ys.append(x)
+                return torch.stack(ys)
+
+            def bad2(x: Float[Tensor, "b d"], k: int) -> Float[Tensor, "{k} b d"]:
+                assert k >= 0
+                ys = []
+                for i in range(k):
+                    ys.append(x)
+                return torch.stack(ys)
+            """,
+            {"ok1": ["t >= 1"], "bad2": ["k >= 1"]},
+        )
+        for src, message in [
+            (
+                """
+                def bad1(x: Float[Tensor, "t b d"]) -> Float[Tensor, "t b d"]:
+                    ys = []
+                    for i in range(x.size(0)):
+                        ys.append(x[i])
+                    return torch.stack(ys, dim=1)
+                """,
+                "expected t, got b",
+            ),
+            (
+                """
+                def bad4(x: Float[Tensor, "b d"]) -> Float[Tensor, "2 b d"]:
+                    ys = [x]
+                    ys.append(x.sum(dim=0))
+                    return torch.stack(ys)
+                """,
+                "must all have the same shape",
+            ),
+            (
+                """
+                def bad5(x: Float[Tensor, "b d"], k: int) -> Float[Tensor, "b d"]:
+                    ys = []
+                    for i in range(k):
+                        ys.append(x[:i])
+                    return x
+                """,
+                "must all have the same shape",
+            ),
+            (
+                """
+                def bad11(x: Float[Tensor, "b d"], k: int, e: float) -> Float[Tensor, "{k} b d"]:
+                    assert k >= 1
+                    ys = []
+                    for i in range(k):
+                        if x.sum() > e:
+                            ys.append(x)
+                    return torch.stack(ys)
+                """,
+                "`ys` must keep its shape",
+            ),
+            (
+                """
+                def bad14(x: Float[Tensor, "b d"], k: int) -> Float[Tensor, "b d"]:
+                    ys = []
+                    for i in range(k):
+                        x = torch.cat((x, x[:1]))
+                        ys.append(x)
+                    return ys[0]
+                """,
+                "`x` must keep its shape",
+            ),
+            (
+                """
+                def bad16(x: Float[Tensor, "b d"], k: int) -> Float[Tensor, "b d"]:
+                    ys = []
+                    for i in range(3):
+                        ys.append(3)
+                    return x
+                """,
+                "only an array can be in a list",
+            ),
+        ]:
+            with self.subTest(src):
+                self.rejects(src, message)
+
+    def test_uses(self):
+        self.accepts(
+            """
+            def ok4(x: Float[Tensor, "b d"], y: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                ys = []
+                ys.append(x)
+                ys += [y, x]
+                assert len(ys) == 3
+                out = torch.zeros_like(x)
+                for i, z in enumerate(ys):
+                    out = out + z
+                return out + ys[2]
+
+            def ok8(x: Float[Tensor, "b d"], e: float) -> Float[Tensor, "b d"]:
+                ys = [x]
+                if x.sum() > e:
+                    ys.append(x)
+                return torch.stack(ys).sum(dim=0)
+            """,
+            {},
+        )
+        for src, message in [
+            (
+                """
+                def bad3(x: Float[Tensor, "b d"]) -> Float[Tensor, "n b d"]:
+                    ys = [x]
+                    zs = ys
+                    ys.append(x)
+                    return torch.stack(zs)
+                """,
+                "`ys` is a list, which can only be",
+            ),
+            (
+                """
+                def bad8(x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    ys = [x]
+                    ys.append(x)
+                    return ys
+                """,
+                "`ys` is a list, which can only be",
+            ),
+            (
+                """
+                def bad9(x: Float[Tensor, "b d"]) -> Float[Tensor, "2 b d"]:
+                    ys = [x]
+                    ys.append(x)
+                    return ys * 2
+                """,
+                "`ys` is a list, which can only be",
+            ),
+            (
+                """
+                def bad12(x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    ys = [x]
+                    for y in ys:
+                        ys.append(y)
+                    return x
+                """,
+                "the loop can't change `ys`",
+            ),
+            (
+                """
+                def bad13(x: Float[Tensor, "b d"], ys: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    ys.append(x)
+                    return x
+                """,
+                "only a list that this function makes",
+            ),
+        ]:
+            with self.subTest(src):
+                self.rejects(src, message)
+
+    def test_stopping_early(self):
+        self.accepts(
+            """
+            def ok7(x: Float[Tensor, "b d"], k: int, e: float) -> Float[Tensor, "b d"]:
+                ys = [x]
+                for i in range(k):
+                    if x.sum() > e:
+                        break
+                    ys.append(x)
+                return torch.stack(ys).sum(dim=0)
+
+            def grewlen(x: Float[Tensor, "n"], y: Float[Tensor, "1"], k: int, e: float) -> Float[Tensor, "n"]:
+                n = x.size(0)
+                for i in range(k):
+                    x = torch.cat((x, y))
+                    if x.sum() > e:
+                        break
+                return x[: n]
+
+            def first(x: Float[Tensor, "b d"], k: int, e: float) -> Float[Tensor, "b d"]:
+                assert k >= 1
+                ys = []
+                for i in range(k):
+                    ys.append(x)
+                    if x.sum() > e:
+                        break
+                return torch.stack(ys)[0]
+            """,
+            {},
+        )
+        for src, message in [
+            (
+                """
+                def bad10(x: Float[Tensor, "b d"], k: int, e: float) -> Float[Tensor, "{k} b d"]:
+                    assert k >= 1
+                    ys = []
+                    for i in range(k):
+                        ys.append(x)
+                        if x.sum() > e:
+                            break
+                    return torch.stack(ys)
+                """,
+                "expected k, got ?",
+            ),
+            (
+                """
+                def notfirst(x: Float[Tensor, "b d"], k: int, e: float) -> Float[Tensor, "b d"]:
+                    assert k >= 1
+                    ys = []
+                    for i in range(k):
+                        if x.sum() > e:
+                            break
+                        ys.append(x)
+                    return torch.stack(ys)[0]
+                """,
+                "Precondition not provable: n = ? >= 1",
+            ),
+            (
+                """
+                def shrank(x: Float[Tensor, "n"], k: int, e: float) -> Float[Tensor, "n"]:
+                    n = x.size(0)
+                    z = x
+                    for i in range(k):
+                        x = x[1:]
+                        if x.sum() > e:
+                            break
+                        x = z
+                    return x[: n]
+                """,
+                "expected n, got ?[:n]",
+            ),
+        ]:
+            with self.subTest(src):
+                self.rejects(src, message)
+
+    def test_what_holds_only_in_the_loop(self):
+        self.accepts(
+            """
+            def bad15(x: Float[Tensor, "b d"], k: int) -> Float[Tensor, "b d"]:
+                ys = []
+                for i in range(k):
+                    ys = []
+                    ys.append(x)
+                return torch.stack(ys).sum(dim=0)
+            """,
+            {"bad15": ["k >= 1"]},
+        )
+        for src, message in [
+            (
+                """
+                def neg(x: Float[Tensor, "n"], y: Float[Tensor, "m"], k: int) -> Float[Tensor, "n"]:
+                    ys = []
+                    for i in range(k):
+                        assert y.size(0) >= x.size(0)
+                        ys.append(torch.zeros(y.size(0) - x.size(0)))
+                    return torch.zeros(y.size(0) - x.size(0))
+                """,
+                "may be negative",
+            ),
+        ]:
+            with self.subTest(src):
+                self.rejects(src, message)
+
+    def test_split_by_sizes(self):
+        self.accepts(
+            """
+            def split2(x: Float[Tensor, "b 7"]) -> Float[Tensor, "b 3"]:
+                a, b, c = torch.split(x, split_size_or_sections=[1, 3, 3], dim=-1)
+                return b
+            """,
+            {},
+        )
+        for src, message in [
+            (
+                """
+                def badsplit(x: Float[Tensor, "b 7"]) -> Float[Tensor, "b 3"]:
+                    a, b = x.split([3, 3], dim=-1)
+                    return b
+                """,
+                "a + b = 6",
+            ),
+            (
+                """
+                def badsplit2(x: Float[Tensor, "b 7"]) -> Float[Tensor, "b 3"]:
+                    a, b = x.split([3, -1], dim=-1)
+                    return a
+                """,
+                "-1 can't be inferred",
+            ),
+            (
+                """
+                def split1(x: Float[Tensor, "b d"], k: int) -> Float[Tensor, "b {k}"]:
+                    a, b = x.split([k, x.size(1) - k], dim=1)
+                    return a
+                """,
+                "d - k may be negative",
+            ),
+        ]:
+            with self.subTest(src):
+                self.rejects(src, message)

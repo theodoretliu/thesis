@@ -38,5 +38,5 @@ uvx --python 3.12 --with torch --with numpy --with einops --with jaxtyping --wit
 | Milestone | Gaps |
 |---|---|
 | 1. einops (done, [31](31-einops.md)) | G1 |
-| 2. Lists of arrays | G2, G3 |
+| 2. Lists of arrays (done, [32](32-lists-of-arrays.md)) | G2, G3 |
 | 3. Settings worked out by a dataclass, and decoding | G4, G5 |

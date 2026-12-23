@@ -120,6 +120,9 @@ let rec term (j : Yojson.Safe.t) : term =
       Each (i, string x, term s, term t)
   | `List [ `String "Scalar" ] -> Scalar
   | `List [ `String "Tuple"; ts ] -> Tup (list term ts)
+  | `List [ `String "List"; ts ] -> List (list term ts)
+  | `List [ `String "Append"; xs; x ] -> Append (term xs, term x)
+  | `List [ `String "Stacked"; t ] -> Stacked (term t)
   | `List [ `String "Slice"; t; items ] ->
       let part = function `Null -> None | j -> Some (term j) in
       let item = function

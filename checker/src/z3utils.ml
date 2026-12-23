@@ -11,12 +11,23 @@ let solver =
   Z3.Solver.set_parameters s p;
   s
 
-let mk_string =
-  let i = ref 0 in
-  fun () ->
-    let res = "var" ^ string_of_int !i in
-    i := !i + 1;
-    res
+let made = ref 0 (* the names made so far *)
+
+let mk_string () =
+  let res = "var" ^ string_of_int !made in
+  incr made;
+  res
+
+(* whether a dim's or a list variable's name was made after the first n *)
+let made_after (n : int) (name : string) : bool =
+  let after prefix s =
+    let k = String.length prefix in
+    if String.starts_with ~prefix s then String.sub s k (String.length s - k)
+    else s
+  in
+  match int_of_string_opt (after "var" (after "list" name)) with
+  | Some i -> i >= n
+  | None -> false
 
 let mk_int = Z3.Arithmetic.Integer.mk_const_s ctx
 let mk_int_numeral = Z3.Arithmetic.Integer.mk_numeral_i ctx

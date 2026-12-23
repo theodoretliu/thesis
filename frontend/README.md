@@ -155,10 +155,14 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
 - `for i in range(n):` and `range(a, b)`. A local the body reassigns must keep its shape or grow by the
   same amount in each iteration, so `idx = torch.cat((idx, next), dim=1)` leaves `t + max(0, n)` columns.
   The first iteration may be unlike the others, and an int that changes in another way is some int
-  afterwards. After a loop with a `break`, only what's the same at every way out is known. `continue` is
+  afterwards. After a loop with a `break`, a dim that isn't the same at every way out is known at most to be
+  no smaller than before the loop. `continue` is
   supported too. See [docs/29-decoding.md](../docs/29-decoding.md).
 - `x += v` assigns an int, and writes into an array, which keeps its shape. So does `x.add_(v)`, or any other
   method of the stubs with a `_`. A call may be a statement.
+- `ys = []` or `ys = [x]`, `ys.append(y)` and `ys += [y]`: a list of arrays, which must all have the same shape.
+  It may be stacked, concatenated, indexed (`ys[-1]`), looped over (`for y in ys`) or passed to `len`. See
+  [docs/32-lists-of-arrays.md](../docs/32-lists-of-arrays.md).
 - `rearrange`, `repeat`, `reduce` and `einsum` of einops, and `torch.einsum`, with the pattern written out in the
   call. It's checked as a signature: `rearrange(x, "b (h d) -> b h d", h=8)` needs a multiple of 8. See
   [docs/31-einops.md](../docs/31-einops.md).
@@ -432,6 +436,7 @@ constr ["Eq"|"Le"|"Lt", entry, entry] ["BroadcastsTo", A, B]
 sig    {"params": [[name, typ]], "ret": typ, "requires": [constr], "exists": [name], "ensures": [constr],
         "invariant": [constr], "instances": [{"init": f, "ints": [[init_param, param]]}]}
 term   ["Var", x] ["Lit", i] ["Call", f, [term]] ["Shape", [term]] ["Scalar"] ["Tuple", [term]]
+       ["List", [term]] ["Append", list, term] ["Stacked", list] a list of arrays, where list is a term for one
        ["Slice", term, [item]] ["If", cond, term, term]
        ["Splat", term] ["Each", i | null, x, term, term]         *t in a Shape, and [e for i, x in enumerate(t)]
        ["Opaque", label, key | null, term]                       some int computed from term, one per key

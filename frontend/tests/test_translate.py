@@ -341,7 +341,7 @@ class Bodies(unittest.TestCase):
     def test_errors(self):
         for src, msg in [
             ("while x: pass", "`while` isn't supported yet"),
-            ("for i in x: pass", "`for` is only supported over a range, or over an nn.ModuleList"),
+            ("for i in x: pass", "`for` is only supported over a range, over an nn.ModuleList"),
             ("x.y += 1", "must be assigned once in `__init__`"),
             ("a = b = x", "only assignments to a name"),
             ("a, b.c = x, x", "only assignments to a name"),
