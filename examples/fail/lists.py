@@ -10,7 +10,7 @@ from torch import Tensor
 # expect-error: in may_be_empty, `return torch.stack(seen)[0]`: torch.stack of a list: Precondition not provable
 # expect-error: in one_too_few, `return torch.stack(states)`: return value (array[k + 1, d], given array of shape [k, d])
 # expect-error: in renamed: `states` is a list, which can only be appended to
-# expect-error: in unpadded, `return self.conv(x)`: return value (array[b, d, l], given array of shape [b, d, -2 + l]): expected l
+# expect-error: in Conv.unpadded, `return self.conv(x)`: return value (array[b, d, l], given array of shape [b, d, -2 + l]): expected l
 # expect-error: torch.Tensor.split_with_sizes: No overload matches the arguments
 
 
