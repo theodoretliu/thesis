@@ -1518,3 +1518,96 @@ class Decoding(Checks):
         self.accepts(src)
         self.rejects(src.replace("x / count", "x[count:]"), "expected n")
         self.rejects(src.replace("x / count", "x[count] + x"), "may be out of range")
+
+
+class Patterns(Checks):
+    """einops and einsum, whose patterns are signatures (docs/31)."""
+
+    def check(self, call, x, ret, inferred=None):
+        self.accepts(self.source(call, x, ret), {"f": inferred} if inferred else {})
+
+    def source(self, call, x, ret):
+        return f"""
+            from einops import einsum, rearrange, reduce, repeat
+
+            def f(x: Float[Tensor, "{x}"], h: int) -> Float[Tensor, "{ret}"]:
+                return {call}
+            """
+
+    def test_accepted(self):
+        for call, x, ret, inferred in [
+            ("rearrange(x, 'b n d -> b d n')", "b n d", "b d n", None),
+            ("rearrange(x, 'a b c -> b (c a)')", "b n d", "n d*b", None),
+            ("rearrange(x, 'b (h d) -> h b d', h=h)", "b d", "h b d//h", ["h >= 1", "d % h == 0"]),
+            ("rearrange(x, 'b (h d) -> h b d', d=4)", "b 8", "2 b 4", None),
+            ("rearrange(x, '(a b c) -> a b c', a=2, c=3)", "12", "2 2 3", None),
+            ("rearrange(x, '... h w -> ... (h w)')", "*b h w", "*b h*w", None),
+            ("rearrange(x, 'b 1 () n -> 1 (n b)')", "b 1 1 n", "1 n*b", None),
+            ("rearrange(tensor=x, pattern='n d -> d n')", "n d", "d n", None),
+            ("rearrange(x, 'n d -> d n', n=2)", "2 d", "d 2", None),
+            ("repeat(x, 'n -> h n 2', h=3)", "n", "3 n 2", None),
+            ("repeat(x, 'n d -> (n r) d', r=2)", "n d", "n*2 d", None),
+            ("reduce(x, 'n d -> d', 'mean')", "n d", "d", None),
+            ("reduce(x, '... d -> 1 d', reduction='sum')", "*b d", "1 d", None),
+            ("reduce(x, 'n (w 2) -> n w', 'max')", "n w", "n w//2", ["w % 2 == 0"]),
+            ("einsum(x, x, 'n d, m d -> n m')", "n d", "n n", None),
+            ("einsum(x, 'n d -> ')", "n d", "", None),
+            ("torch.einsum('nd,md->nm', x, x)", "n d", "n n", None),
+            ("torch.einsum('...d,...d', [x, x])", "*b d", "*b", None),
+            ("torch.einsum('dc', x)", "n d", "d n", None),
+            ("torch.einsum('ii->i', x)", "n n", "n", None),
+        ]:
+            with self.subTest(call):
+                self.check(call, x, ret, inferred)
+
+    def test_rejected(self):
+        for call, x, ret, msg in [
+            ("rearrange(x, 'b n d -> b d n')", "b n d", "b n d", "expected n, got d"),
+            ("rearrange(x, 'b n -> n b')", "b n d", "n b", "parameter x (array[b, n]"),
+            ("rearrange(x, 'b (h d) -> b h d', h=3)", "b 8", "b 3 k", "(h d) % h == 0"),
+            ("rearrange(x, 'b (h d) -> b h d', h=0)", "b 8", "b 0 k", "h = 0 >= 1"),
+            ("rearrange(x, '(a b) -> a b', a=2, b=3)", "7", "2 3", "not provable"),
+            ("rearrange(x, 'n d -> d n', n=2)", "3 d", "d n", "expected n = 2, got 3"),
+            ("rearrange(x, 'b (h d) -> b h d')", "b d", "b h d", "all its axes but one"),
+            ("rearrange(x, 'n d -> n')", "n d", "n", "`d` is only on the left"),
+            ("rearrange(x, 'n -> n d')", "n", "n d", "`d` is only on the right"),
+            ("rearrange(x, 'n d -> d n', k=2)", "n d", "d n", "no axis `k`"),
+            ("rearrange(x, 'n n -> n')", "n n", "n", "`n` is there twice"),
+            ("rearrange(x, 'n d -> (n d')", "n d", "n*d", "unbalanced"),
+            ("rearrange(x, 'n 2 -> n 2')", "n 2", "n 2", "a number other than 1"),
+            ("rearrange(x, 'n d')", "n d", "n d", "one `->`"),
+            ("rearrange(x, 'n d -> ... n d')", "n d", "n d", "`...` is only on the right"),
+            ("rearrange(x, h)", "n d", "n d", "must be a string written out"),
+            ("rearrange([x, x], 'b n -> n b')", "n", "n 2", "list of arrays"),
+            ("repeat(x, 'n -> n k')", "n", "n k", "the new axis `k` needs a length"),
+            ("reduce(x, 'n d -> d', 'median')", "n d", "d", "`reduce` takes one of"),
+            ("einsum(x, x, 'n d, d m -> n m')", "n d", "n n", "expected d, got n"),
+            ("einsum(x, 'n d -> n k')", "n d", "n k", "`k` is only on the right"),
+            ("einsum(x, '(n d) -> n')", "n", "n", "only names and `...`"),
+            ("torch.einsum('nd,md->nm', x)", "n d", "n n", "missing argument `operand 2`"),
+            ("torch.einsum('nd->dn', x)", "n d", "n d", "expected n, got d"),
+        ]:
+            with self.subTest(call):
+                self.rejects(self.source(call, x, ret), msg)
+
+    def test_dividing_a_product(self):
+        """(d * h) // h is d, through any number of steps."""
+        src = """
+            from einops import rearrange
+
+            class Split(nn.Module):
+                def __init__(self, dim: int, h: int, d: int):
+                    super().__init__()
+                    self.h = h
+                    self.qkv = nn.Linear(dim, d * h * 3)
+
+                def forward(self, x: Float[Tensor, "b dim"]) -> Float[Tensor, "b h d"]:
+                    q, k, v = self.qkv(x).chunk(3, dim=-1)
+                    return rearrange(q + k + v, "b (h d) -> b h d", h=self.h)
+            """
+        self.accepts(
+            src, {"Split.__init__": ["dim >= 0", "h >= 0", "d >= 0"], "Split.forward": ["h >= 1"]}
+        )
+        self.rejects(src.replace("d * h * 3", "d * h * 4"), "(h d) % h == 0")
+        self.rejects(src.replace("d * h * 3", "(d * h + 1) * 3"), "expected d, got (d * h) + 1")
+        self.rejects(src.replace('"b h d"]', '"b d h"]'), "expected d, got h")

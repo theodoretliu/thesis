@@ -114,6 +114,14 @@ let fresh_dim ?(label = "") () =
   if label <> "" then Hashtbl.replace dim_labels name label;
   name
 
+(* what the dims and ints computed from others were defined as. names are
+   never reused, so a definition holds wherever its name is in scope *)
+let definitions : (string, Z3.Expr.expr) Hashtbl.t = Hashtbl.create 16
+
+let define (name : string) (e : Z3.Expr.expr) : unit =
+  Hashtbl.replace definitions name e;
+  add [ Z3.Boolean.mk_eq ctx (mk_int name) e ]
+
 let add_to_solver (e : Z3.Expr.expr) =
   (* a copy of a labeled dimension keeps its label *)
   let label =
@@ -123,7 +131,7 @@ let add_to_solver (e : Z3.Expr.expr) =
     else ""
   in
   let new_var_name = fresh_dim ~label () in
-  add [ Z3.Boolean.mk_eq ctx (mk_int new_var_name) e ];
+  define new_var_name e;
   new_var_name
 
 (* the unique integer value the solver's assertions force e to take, if any *)

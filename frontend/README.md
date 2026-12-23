@@ -159,6 +159,9 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
   supported too. See [docs/29-decoding.md](../docs/29-decoding.md).
 - `x += v` assigns an int, and writes into an array, which keeps its shape. So does `x.add_(v)`, or any other
   method of the stubs with a `_`. A call may be a statement.
+- `rearrange`, `repeat`, `reduce` and `einsum` of einops, and `torch.einsum`, with the pattern written out in the
+  call. It's checked as a signature: `rearrange(x, "b (h d) -> b h d", h=8)` needs a multiple of 8. See
+  [docs/31-einops.md](../docs/31-einops.md).
 - `torch.tensor` of nested lists of numbers, `[v] * n` or `[0 for _ in range(n)]`.
 - `x[mask] = v` sets `x` where a boolean array is true. A mask is a comparison, a `Bool[...]` parameter, a
   local assigned one, or `~`, `&`, `|` of those, and its dims must be `x`'s leading ones.

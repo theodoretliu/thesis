@@ -53,7 +53,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Union
 
-from . import ir
+from . import ir, patterns
 from .ir import Json
 from .shapes import Scope, ShapeError
 from .signatures import (
@@ -2724,6 +2724,8 @@ class Translator:
             t = self.from_data(args, keywords, e)
             if t is not None:
                 return t
+        if q in patterns.FUNCTIONS:
+            return self.pattern_call(q, e)
         if q is not None:
             callee = self.stubs.functions.get(q)
             if callee is None:
@@ -2764,6 +2766,47 @@ class Translator:
             callee = self.member(self.stubs.methods, f, "method")
             return self.stub_call(callee, [("receiver", self.term(f.value))] + args, keywords, e)
         raise FrontendError(f"unsupported call `{ast.unparse(e)}`", e)
+
+    def pattern_call(self, q: str, e: ast.Call) -> Json:
+        """A call of einops or einsum, checked against the signature that its
+        pattern spells out (see patterns.py)."""
+        args, keywords = list(e.args), keywords_of(e)
+        f = q.split(".")[-1]
+        if f != "einsum":
+            # both may be given by name
+            named = [keywords.pop(n) for n in ("tensor", "pattern")[len(args) :] if n in keywords]
+            args += named
+        if len(args) < 2:
+            raise FrontendError(f"`{f}` takes a pattern and what it applies to", e)
+        pattern = args.pop(patterns.FUNCTIONS[q])
+        if not (isinstance(pattern, ast.Constant) and isinstance(pattern.value, str)):
+            raise FrontendError(f"the pattern of `{f}` must be a string written out", pattern)
+        if f == "reduce":
+            how = args.pop() if len(args) == 2 else keywords.pop("reduction", None)
+            if not (isinstance(how, ast.Constant) and how.value in patterns.REDUCTIONS):
+                raise FrontendError(
+                    "`reduce` takes one of " + ", ".join(f"`{r!r}`" for r in patterns.REDUCTIONS), e
+                )
+        if q == "torch.einsum" and len(args) == 1 and isinstance(args[0], (ast.List, ast.Tuple)):
+            args = args[0].elts
+        if f == "einsum":
+            if keywords:
+                raise FrontendError(f"`einsum` has no parameter `{next(iter(keywords))}`", e)
+        elif len(args) != 1:
+            raise FrontendError(f"`{f}` takes one array", e)
+        elif isinstance(args[0], (ast.List, ast.Tuple)):
+            raise FrontendError(f"`{f}` of a list of arrays isn't supported yet", e)
+        try:
+            if q == "torch.einsum":
+                ov = patterns.torch_einsum(pattern.value)
+            elif f == "einsum":
+                ov = patterns.einops_einsum(pattern.value)
+            else:
+                ov = patterns.rearrangement(f, pattern.value, list(keywords))
+        except patterns.PatternError as err:
+            raise FrontendError(f"in the pattern `{pattern.value}`: {err}", pattern) from None
+        given = "".join(f", {k}" for k in keywords)
+        return self.stub_call(Callee(f"{q}({pattern.value!r}{given})", [ov]), args, keywords, e)
 
     def from_data(self, args: list[Arg], keywords: dict[str, Arg], e: ast.Call) -> Json | None:
         """torch.tensor([[1, 2], [3, 4]]), or of [0] * n: an array of its

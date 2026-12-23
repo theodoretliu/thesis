@@ -200,6 +200,18 @@ class Tensor:
     def split(self: Shaped[Tensor, "*A"], split_size: int, dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,split_size)"], Shaped[Tensor, "*setat(A,dim,split_size)"], Shaped[Tensor, "*setat(A,dim,split_size)"], Shaped[Tensor, "*setat(A,dim,A[dim]-3*split_size)"]]:
         assert split_size >= 1 and 3 * split_size < A[dim] and A[dim] <= 4 * split_size
 
+    # x.chunk(k, dim) is k equal pieces, where k divides x[dim]. where it doesn't,
+    # torch makes the last piece smaller or even gives fewer, which is left out
+    @overload
+    def chunk(self: Shaped[Tensor, "*A"], chunks: Literal[2], dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,A[dim]//2)"], Shaped[Tensor, "*setat(A,dim,A[dim]//2)"]]:
+        assert 2 * (A[dim] // 2) == A[dim]
+    @overload
+    def chunk(self: Shaped[Tensor, "*A"], chunks: Literal[3], dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,A[dim]//3)"], Shaped[Tensor, "*setat(A,dim,A[dim]//3)"], Shaped[Tensor, "*setat(A,dim,A[dim]//3)"]]:
+        assert 3 * (A[dim] // 3) == A[dim]
+    @overload
+    def chunk(self: Shaped[Tensor, "*A"], chunks: Literal[4], dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"]]:
+        assert 4 * (A[dim] // 4) == A[dim]
+
     # ---- masking: the mask broadcasts to self ----
     def masked_fill(self: Shaped[Tensor, "*A"], mask: Shaped[Tensor, "*#A"], value: float) -> Shaped[Tensor, "*A"]: ...
 
@@ -367,3 +379,13 @@ def unique(input: Shaped[Tensor, "n"]) -> Shaped[Tensor, "m"]:
     assert m <= n
 def nonzero(input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "k rank(A)"]:
     assert k <= prod(A)
+
+@overload
+def chunk(input: Shaped[Tensor, "*A"], chunks: Literal[2], dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,A[dim]//2)"], Shaped[Tensor, "*setat(A,dim,A[dim]//2)"]]:
+    assert 2 * (A[dim] // 2) == A[dim]
+@overload
+def chunk(input: Shaped[Tensor, "*A"], chunks: Literal[3], dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,A[dim]//3)"], Shaped[Tensor, "*setat(A,dim,A[dim]//3)"], Shaped[Tensor, "*setat(A,dim,A[dim]//3)"]]:
+    assert 3 * (A[dim] // 3) == A[dim]
+@overload
+def chunk(input: Shaped[Tensor, "*A"], chunks: Literal[4], dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"]]:
+    assert 4 * (A[dim] // 4) == A[dim]

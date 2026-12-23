@@ -547,6 +547,53 @@ let show_dim_error = function
 let prove_positive (e : Z3.Expr.expr) : bool =
   Z3utils.prove (Z3.Arithmetic.mk_gt Z3utils.ctx e (mk_int_numeral 0))
 
+(* e's factors, seeing through dims that were computed as products *)
+let rec factors (e : Z3.Expr.expr) : Z3.Expr.expr list =
+  if Z3.Arithmetic.is_mul e then List.concat_map factors (Z3.Expr.get_args e)
+  else
+    match
+      if Z3.Expr.is_const e then
+        Hashtbl.find_opt Z3utils.definitions (Z3.Expr.to_string e)
+      else None
+    with
+    | Some e' when Z3.Arithmetic.is_mul e' || Z3.Expr.is_const e' -> factors e'
+    | _ -> [ e ]
+
+let product (es : Z3.Expr.expr list) : Z3.Expr.expr =
+  match es with
+  | [] -> mk_int_numeral 1
+  | [ e ] -> e
+  | es -> Z3.Arithmetic.mk_mul Z3utils.ctx es
+
+(* the factors left of total and of rest once each factor of rest that
+   provably equals one of total's cancels it *)
+let cancel_factors (total : Z3.Expr.expr) (rest : Z3.Expr.expr) :
+    Z3.Expr.expr list * Z3.Expr.expr list =
+  let rec cancel ts unmatched = function
+    | [] -> (ts, unmatched)
+    | f :: fs -> (
+        match List.find_opt (Z3utils.prove_int_eq f) ts with
+        | Some g -> cancel (List.filter (fun t -> t != g) ts) unmatched fs
+        | None -> cancel ts (f :: unmatched) fs)
+  in
+  cancel (factors total) [] (factors rest)
+
+(* total // rest, for a positive rest, where rest's factors are some of
+   total's: (d * h) // h = d, which the solver can't always find. a number
+   left of rest must divide total's *)
+let cancelled (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
+    =
+  let ts, unmatched = cancel_factors total rest in
+  let value = Z3utils.determined_int in
+  if List.exists (fun u -> value u = None) unmatched then None
+  else
+    let numbers, others = List.partition (fun t -> value t <> None) ts in
+    let times = List.fold_left (fun a t -> a * Option.get (value t)) 1 in
+    let n = times numbers and k = times unmatched in
+    if k = 0 || n mod k <> 0 then None
+    else if n = k then Some (product others)
+    else Some (product (mk_int_numeral (n / k) :: others))
+
 (* translate an arithmetic dimension into a Z3 expression. positive decides
    whether a divisor is positive (an assert may infer it) *)
 let rec expr_of_dim ?(positive = prove_positive) (s : entry)
@@ -577,7 +624,11 @@ let rec expr_of_dim ?(positive = prove_positive) (s : entry)
       let* l = expr_of_dim s1 mapping in
       let* r = expr_of_dim s2 mapping in
       (* z3 integer division is floor division for positive divisors *)
-      if positive r then Ok (Z3.Arithmetic.mk_div Z3utils.ctx l r)
+      if positive r then
+        Ok
+          (match cancelled l r with
+          | Some q -> q
+          | None -> Z3.Arithmetic.mk_div Z3utils.ctx l r)
       else Error (Bad_divisor s2)
   | Min (s1, s2) ->
       binop
@@ -1511,29 +1562,6 @@ let rec mentions (x : string) (e : Z3.Expr.expr) : bool =
   (Z3.Expr.get_num_args e = 0 && Z3.Expr.to_string e = x)
   || List.exists (mentions x) (Z3.Expr.get_args e)
 
-let rec factors (e : Z3.Expr.expr) : Z3.Expr.expr list =
-  if Z3.Arithmetic.is_mul e then List.concat_map factors (Z3.Expr.get_args e)
-  else [ e ]
-
-let product (es : Z3.Expr.expr list) : Z3.Expr.expr =
-  match es with
-  | [] -> mk_int_numeral 1
-  | [ e ] -> e
-  | es -> Z3.Arithmetic.mk_mul Z3utils.ctx es
-
-(* the factors left of total and of rest once each factor of rest that
-   provably equals one of total's cancels it *)
-let cancel_factors (total : Z3.Expr.expr) (rest : Z3.Expr.expr) :
-    Z3.Expr.expr list * Z3.Expr.expr list =
-  let rec cancel ts unmatched = function
-    | [] -> (ts, unmatched)
-    | f :: fs -> (
-        match List.find_opt (Z3utils.prove_int_eq f) ts with
-        | Some g -> cancel (List.filter (fun t -> t != g) ts) unmatched fs
-        | None -> cancel ts (f :: unmatched) fs)
-  in
-  cancel (factors total) [] (factors rest)
-
 (* total / rest by cancelling factors, e.g. b * n * 12 / (b * 3 * 4) = n.
    nonlinear divisibility is often too hard for the solver, and these are the
    common cases. first each factor of rest that provably equals one of
@@ -1678,7 +1706,7 @@ let rec check_ret_type_with_mapping (rettyp : typ)
       match expr_of_dim e mapping with
       | Ok e ->
           let name = Z3utils.mk_string () in
-          Z3utils.add [ Z3.Boolean.mk_eq Z3utils.ctx (Z3utils.mk_int name) e ];
+          Z3utils.define name e;
           (* labeled by its value, e.g. d for x.size(-1) *)
           Hashtbl.replace Z3utils.dim_labels name (string_of_expr e);
           SymInt name
@@ -1939,9 +1967,13 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
             raise (TypeError "the size -1 can't be inferred here")
         end;
         (* a sign fact, like an inferred requires, may be inferred in turn;
-           a relation must be proved *)
+           a relation must be proved, other than a % b == 0 *)
         let inferable = function
           | Le (Int (0 | 1), Id _) | Lt (Int 0, Id _) -> true
+          | _ -> false
+        in
+        let divides = function
+          | Eq (Mul (b, Div (a, b')), a') -> a = a' && b = b'
           | _ -> false
         in
         (* and so may an inferred relation, e.g. t <= block_size *)
@@ -2004,7 +2036,7 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
               when (if inferable c then prove_or_infer else Z3utils.prove) e ->
                 ()
             | Ok e when lower_bound c && prove_or_infer e -> ()
-            | Ok _ when inferred && relates c -> ()
+            | Ok _ when (inferred || divides c) && relates c -> ()
             | Ok _ ->
                 raise
                   (TypeError
