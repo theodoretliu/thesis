@@ -57,12 +57,13 @@ methods check.
 | nanoGPT 3 | Causal attention: `x.size()`, `split`, attributes per case, `self.training`, inferred `t <= block_size` | done | [20-causal-attention.md](20-causal-attention.md) |
 | nanoGPT 4 | The model: `nn.ModuleDict`, int and list indexing, `Optional` and `#t` in return types, `device` and `dtype` | done | [21-the-model.md](21-the-model.md) |
 | nanoGPT 5 | Generation: loops over a `range` that grow a dim, run-time conditionals, `cat`, `topk`, masks | done | [22-generation.md](22-generation.md) |
-| Llama | Check Llama 3's `model.py` and decoding loop | in progress | [23-llama-goal.md](23-llama-goal.md) |
+| Llama | Check Llama 3's `model.py` and decoding loop | done | [23-llama-goal.md](23-llama-goal.md) |
 | Llama 1 | Shapes as values, `{expr}` dims, inferred divisibility, `expand` | done | [24-shapes-as-values.md](24-shapes-as-values.md) |
 | Llama 2 | `if` statements decided at run time, early returns, `raise` | done | [25-run-time-ifs.md](25-run-time-ifs.md) |
 | Llama 3 | Settings that may be `None`, constructor locals, `int(...)` of a float | done | [26-optional-settings.md](26-optional-settings.md) |
 | Llama 4 | The key/value cache: attributes that methods assign, inferred `start + n <= max_len` | done | [27-the-cache.md](27-the-cache.md) |
 | Llama 5 | The model: `nn.ModuleList` filled by `append`, modules that know their index, `enumerate` | done | [28-the-llama-model.md](28-the-llama-model.md) |
+| Llama 6 | Decoding: a first iteration unlike the others, `break`, writes in place, arrays from lists | done | [29-decoding.md](29-decoding.md) |
 
 ## Scorecard after steps 0–9
 

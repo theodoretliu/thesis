@@ -121,7 +121,8 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
   checked once for each value. See [Flags](#flags).
 - `if` on any other test. Each branch is checked given what the test says about ints, and so is what follows
   a branch that returns or raises. Otherwise the locals the branches assign are joined, as in `a if test else
-  b` below. If one leaves a local `None`, what follows is checked once after each branch.
+  b` below. If one leaves a local `None`, or with another number of dims, what follows is checked once after
+  each branch.
 - `raise`. `if n % k != 0: raise ...` is like `assert n % k == 0`.
 - `assert`: the rest of the body assumes it. Comparisons of ints with `+ - * //` are stated, and so is
   `a % b == 0`, as `b * (a // b) == a`. A call in one, like `x.size(1)`, is evaluated first. Anything else
@@ -153,12 +154,18 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
   `t if t <= k else k` columns. Any other test (a float's sign, a one-element tensor) says nothing.
 - `for i in range(n):` and `range(a, b)`. A local the body reassigns must keep its shape or grow by the
   same amount in each iteration, so `idx = torch.cat((idx, next), dim=1)` leaves `t + max(0, n)` columns.
+  The first iteration may be unlike the others, and an int that changes in another way is some int
+  afterwards. After a loop with a `break`, only what's the same at every way out is known. `continue` is
+  supported too. See [docs/29-decoding.md](../docs/29-decoding.md).
+- `x += v` assigns an int, and writes into an array, which keeps its shape. So does `x.add_(v)`, or any other
+  method of the stubs with a `_`. A call may be a statement.
+- `torch.tensor` of nested lists of numbers, `[v] * n` or `[0 for _ in range(n)]`.
 - `x[mask] = v` sets `x` where a boolean array is true. A mask is a comparison, a `Bool[...]` parameter, a
   local assigned one, or `~`, `&`, `|` of those, and its dims must be `x`'s leading ones.
 - `min` and `max` of two ints, and `@torch.no_grad()` and `@torch.inference_mode()` on a method.
 
 Anything else gets an explicit error, and the rest of the file is still checked. That covers `while` and
-`return` in a loop, augmented assignment (`x += y`), reading through a mask, lambdas, and module-level values.
+`return` in a loop, reading through a mask, lambdas, and module-level values.
 
 ## Optional parameters
 
@@ -430,7 +437,7 @@ item   [start, stop, step] ["Index", term] ["List", [term]] ["NewAxis"] ["Rest"]
                                                                  start, stop, step are terms or null
 stmt   ["Let", x, term] ["LetAnnot", x, typ, term] ["Unpack", [x], term] ["Return", term]
        ["Assume", constr] ["Assert", cond] ["Loop", [[x_before, x_after]], [stmt]] ["At", line, text, stmt]
-       ["Cond", cond, [stmt], [stmt], [name]] ["Raise"]
+       ["Cond", cond, [stmt], [stmt], [name]] ["Raise"] ["Break", [x_here]] ["Continue", [x_here]]
        ["For", x, start, stop, [[x_before, x_after]], [stmt]]
 
 program {"env": [{"name": f, "overloads": [sig]}],

@@ -342,10 +342,11 @@ class Bodies(unittest.TestCase):
         for src, msg in [
             ("while x: pass", "`while` isn't supported yet"),
             ("for i in x: pass", "`for` is only supported over a range, or over an nn.ModuleList"),
-            ("x += 1", "write `x = x \\+ 1`"),
+            ("x.y += 1", "must be assigned once in `__init__`"),
             ("a = b = x", "only assignments to a name"),
             ("a, b.c = x, x", "only assignments to a name"),
-            ("x.sum()", "an expression statement isn't supported"),
+            ("x < 1", "an expression statement isn't supported"),
+            ("x.frob_()", "no stub for the method `.frob_`"),
             ("return", "must return a value"),
             ("return y", "`y` isn't a local variable"),
             ("return x[(0, 1), ]", r"only slices, ints, lists of ints, None and ..."),
@@ -1622,7 +1623,7 @@ class Attributes(unittest.TestCase):
             ('t: Float[Tensor, "n"] = None', "pass", "class attributes with values"),
             ("", "self.w.bias = d", "only supported when `torch.nn.Linear` declares it"),
             ("", "self.w.weight = torch.zeros(n, n)", r"torch.nn.Linear.weight \(assigned\)"),
-            ("", "self.w.weight(n)", "an expression statement isn't supported"),
+            ("", "self.w.weight(n)", "`weight` isn't a module, so it can't be called"),
         ]:
             with self.subTest(init):
                 _, errors = program(
@@ -1694,7 +1695,6 @@ class Loops(unittest.TestCase):
             ([loop, "    return x"], "`return` inside a loop"),
             ([loop, "    y = x", "return y"], "`y` is assigned in a loop's body"),
             ([loop, "    pass", "return layer(x)"], "`layer` is assigned in a loop's body"),
-            ([loop, "    break", "return x"], "`break` isn't supported"),
             ([loop, "    pass", "else:", "    pass", "return x"], "`for ... else`"),
             (
                 ["for i in zip(x, x):", "    pass", "return x"],

@@ -243,6 +243,16 @@ def Cond(cond: Json, body: list[Json], orelse: list[Json], names: list[str]) -> 
     return ["Cond", cond, body, orelse, names]
 
 
+def Break(names: list[str]) -> Json:
+    """Leaves the enclosing loop. names is what each local the loop carries is
+    called here, in the order of the loop's."""
+    return ["Break", names]
+
+
+def Continue(names: list[str]) -> Json:
+    return ["Continue", names]
+
+
 def Raise() -> Json:
     return ["Raise"]
 

@@ -1218,6 +1218,9 @@ type inference = {
          and then the arithmetic on them that the signature states or the body
          computes, e.g. start + n or dim // heads *)
   known : (string, entry) Hashtbl.t; (* the names of the body's computed ints *)
+  mutable bounds : (entry * Z3.Expr.expr) list;
+      (* what the enclosing loops' variables are at most, e.g. n - 1 and n in
+         for i in range(n) *)
   mutable relations : (Z3.Expr.expr * constr) list;
       (* relations slices may need, e.g. t <= block_size (see slice_dim) *)
 }
@@ -1290,7 +1293,15 @@ let named (inf : inference) (e : Z3.Expr.expr) : (entry * Z3.Expr.expr) option =
 let relation ~(strict : bool) (a : Z3.Expr.expr) (b : Z3.Expr.expr) :
     (Z3.Expr.expr * constr) option =
   Option.bind !inference (fun inf ->
-      match (named inf a, named inf b) with
+      let at_most e =
+        List.find_opt
+          (fun (_, v) -> Z3utils.prove (Z3.Arithmetic.mk_le Z3utils.ctx e v))
+          inf.bounds
+      in
+      (* a loop's variable isn't a name that a caller knows, but its bound may
+         be: i <= n - 1 <= m *)
+      let below = match named inf a with None -> at_most a | x -> x in
+      match (below, named inf b) with
       (* a bound that isn't a sign fact has to be stated, e.g. k >= 2 *)
       | Some (Int _, _), _ | _, Some (Int _, _) -> None
       | Some (x, xe), Some (y, ye) when x <> y ->
@@ -2163,6 +2174,10 @@ type stmt =
        names, which both branches have, are whichever the branch that ran
        leaves. a branch that returns or raises doesn't get there *)
   | Raise (* raise: this point isn't passed *)
+  | Break of string list
+  | Continue of string list
+    (* nor is this one, in a loop: names are what its carried locals are called
+       here, in order *)
   | Loop of (string * string) list * stmt list
     (* a body that runs any number of times, e.g. for layer in self.layers.
        each pair names a local before the body and after it; the body must
@@ -2226,6 +2241,8 @@ let rec string_of_stmt = function
   | Assert c -> "assert " ^ string_of_cond c
   | Cond (c, _, _, _) -> "if " ^ string_of_cond c ^ ": ..."
   | Raise -> "raise"
+  | Break _ -> "break"
+  | Continue _ -> "continue"
   | Loop _ | For _ -> "for ..."
   | At (_, text, _) -> text
 
@@ -2380,6 +2397,64 @@ let rec same_value (before : arg) (after : arg) : bool =
       match (int_value before, int_value after) with
       | Some a, Some b -> Z3utils.prove_int_eq a b
       | _ -> false)
+
+(* a loop changes the int of this name by a different amount each time *)
+exception Irregular of string * string
+
+(* which of a value's dims and ints aren't what they were, in order. None if
+   it's another kind of value, or has another number of dims *)
+let rec differences (before : arg) (now : arg) : bool list option =
+  match (before, now) with
+  | Dimensions l1, Dimensions l2 | Sizes l1, Sizes l2 ->
+      let l1 = Z3utils.expand l1 and l2 = Z3utils.expand l2 in
+      let differs a b =
+        if Z3utils.is_list_var a || Z3utils.is_list_var b then
+          if a = b then Some false else None
+        else
+          Some
+            (not (Z3utils.prove_int_eq (Z3utils.mk_int a) (Z3utils.mk_int b)))
+      in
+      if List.length l1 <> List.length l2 then None
+      else
+        let ds = List.map2 differs l1 l2 in
+        if List.mem None ds then None else Some (List.map Option.get ds)
+  | Tuple l1, Tuple l2 when List.length l1 = List.length l2 ->
+      let ds = List.map2 differences l1 l2 in
+      if List.mem None ds then None else Some (List.concat_map Option.get ds)
+  | Maybe a, Maybe b -> differences a b
+  | (Int | SymInt _ | LiteralInt _), (Int | SymInt _ | LiteralInt _) ->
+      Some [ not (same_value before now) ]
+  | _ -> None
+
+(* the value, not knowing the dims and ints that differences marked *)
+let loosen (v : arg) (marks : bool list) : arg =
+  let marks = ref marks in
+  let marked () =
+    match !marks with
+    | m :: rest ->
+        marks := rest;
+        m
+    | [] -> false
+  in
+  let dim d = if marked () then Z3utils.fresh_dim ~label:"?" () else d in
+  let rec go = function
+    | Dimensions l -> Dimensions (List.map dim (Z3utils.expand l))
+    | Sizes l -> Sizes (List.map dim (Z3utils.expand l))
+    | Tuple l -> Tuple (List.map go l)
+    | Maybe v -> Maybe (go v)
+    | (Int | SymInt _ | LiteralInt _) as v -> if marked () then Int else v
+  in
+  go v
+
+(* whether a loop's body can break out of it, or skip to its next iteration *)
+let rec leaves (stmts : stmt list) : bool =
+  List.exists
+    (function
+      | Break _ -> true
+      | At (_, _, s) -> leaves [ s ]
+      | Cond (_, a, b, _) -> leaves a || leaves b
+      | _ -> false)
+    stmts
 
 (* a dimension equal to an int used as a shape entry *)
 let dim_of_int (v : arg) : string =
@@ -3113,6 +3188,42 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     | Some v -> v
     | None -> raise (TypeError ("unbound variable " ^ x))
   in
+  let splits = ref 0 and max_splits = 4 in
+  (* what the enclosing loop does with its carried locals at a break, and at a
+     continue *)
+  let on_break = ref (fun (_ : arg list) -> ()) in
+  let on_continue = ref (fun (_ : arg list) -> ()) in
+  let in_loop ~break ~continue f =
+    let saved = (!on_break, !on_continue) in
+    on_break := break;
+    on_continue := continue;
+    Fun.protect f ~finally:(fun () ->
+        on_break := fst saved;
+        on_continue := snd saved)
+  in
+  (* the carried locals after a loop that may break: what's the same at every
+     way out is known. gives what to call at each, and then the values *)
+  let exits here carried before =
+    let marks = ref (List.map (fun _ -> []) carried) in
+    let leave values =
+      marks :=
+        List.map2
+          (fun (((_, y), v), old) now ->
+            match differences v now with
+            | None ->
+                here (fun () ->
+                    raise
+                      (TypeError
+                         (Printf.sprintf
+                            "`%s` is %s before the loop, and %s where it's left"
+                            y (string_of_arg v) (string_of_arg now))))
+            | Some d when old = [] -> d
+            | Some d -> List.map2 ( || ) old d)
+          (List.combine (List.combine carried before) !marks)
+          values
+    in
+    (leave, fun () -> List.map2 loosen before !marks)
+  in
   (* kinds: the names annotations may use; mapping: their values. in a loop's
      body, or a branch, the walk may fall off the end, and gives the locals
      there. it's None if every path returns or raises *)
@@ -3151,7 +3262,15 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                   fd.sg.ensures);
             None
         | Raise -> None
-        | Cond (c, a, b, names) -> (
+        | Break names ->
+            !on_break
+              (List.map (fun x -> here (fun () -> local x locals)) names);
+            None
+        | Continue names ->
+            !on_continue
+              (List.map (fun x -> here (fun () -> local x locals)) names);
+            None
+        | Cond (c, body, orelse, names) -> (
             let c =
               with_relations (fun () -> here (fun () -> condition locals c))
             in
@@ -3162,8 +3281,34 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                 c
                 (fun () -> walk ~loop locals kinds mapping stmts)
             in
-            let a = branch c a in
-            let b = branch not_c b in
+            let a = branch c body in
+            let b = branch not_c orelse in
+            (* values that can't be joined, like arrays with different numbers
+               of dims: what follows is checked after each branch instead *)
+            let split c not_c body orelse =
+              incr splits;
+              Fun.protect ~finally:(fun () -> decr splits) @@ fun () ->
+              let a = branch c (body @ rest) in
+              let b = branch not_c (orelse @ rest) in
+              match (a, b) with
+              | Some (Some a), Some (Some b) ->
+                  let join _ v w =
+                    match (v, w) with
+                    | Some v, Some w when v = w -> Some v
+                    | Some v, Some w -> (
+                        try Some (attempt (fun () -> merge c v w))
+                        with TypeError _ -> None)
+                    | _ -> None
+                  in
+                  Some (StringMap.merge join a b)
+              | Some (Some l), _ ->
+                  Z3utils.add [ c ];
+                  Some l
+              | _, Some (Some l) ->
+                  Z3utils.add [ not_c ];
+                  Some l
+              | _ -> None
+            in
             let after l =
               List.fold_left
                 (fun acc x -> StringMap.add x (here (fun () -> local x l)) acc)
@@ -3171,15 +3316,26 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             in
             let continue l = walk ~loop l kinds mapping rest in
             match (a, b) with
-            | Some (Some a), Some (Some b) ->
-                continue
-                  (List.fold_left
-                     (fun acc x ->
-                       let v =
-                         here (fun () -> merge c (local x a) (local x b))
-                       in
-                       StringMap.add x v acc)
-                     locals names)
+            | Some (Some la), Some (Some lb) -> (
+                let join () =
+                  List.fold_left
+                    (fun acc x ->
+                      let v =
+                        here (fun () -> merge c (local x la) (local x lb))
+                      in
+                      StringMap.add x v acc)
+                    locals names
+                in
+                match attempt join with
+                | locals -> continue locals
+                | exception (TypeError why as err) -> (
+                    if rest = [] || !splits >= max_splits then raise err;
+                    try split c not_c body orelse
+                    with TypeError m ->
+                      raise
+                        (TypeError
+                           (m ^ "\n  checked after each branch, because " ^ why))
+                    ))
             (* past a branch that returns, the other one ran *)
             | Some (Some l), _ ->
                 Z3utils.add [ c ];
@@ -3246,23 +3402,43 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                what it assumes (asserts, unfoldings) holds only if it runs,
                so it's scoped *)
             let inferred = inferred_so_far () in
+            let before =
+              List.map
+                (fun (x, _) -> expand_arg (here (fun () -> local x locals)))
+                carried
+            in
+            let leave, left = exits here carried before in
+            let restored values =
+              List.iter2
+                (fun ((_, y), before) now ->
+                  if not (same_value before now) then
+                    here (fun () ->
+                        raise
+                          (TypeError
+                             (Printf.sprintf
+                                "`%s` doesn't keep its shape in the loop: %s \
+                                 before the body, %s after"
+                                y (string_of_arg before) (string_of_arg now)))))
+                (List.combine carried before)
+                values
+            in
             Z3utils.scoped (fun () ->
-                let after = walk ~loop:true locals kinds mapping body in
-                let after = Option.value ~default:locals after in
-                List.iter
-                  (fun (x, y) ->
-                    let before = here (fun () -> local x locals)
-                    and now = here (fun () -> local y after) in
-                    if not (same_value before now) then
-                      here (fun () ->
-                          raise
-                            (TypeError
-                               (Printf.sprintf
-                                  "`%s` doesn't keep its shape in the loop: %s \
-                                   before the body, %s after"
-                                  y (string_of_arg before) (string_of_arg now)))))
-                  carried);
+                in_loop ~break:leave ~continue:restored @@ fun () ->
+                match walk ~loop:true locals kinds mapping body with
+                | None -> ()
+                | Some after ->
+                    restored
+                      (List.map
+                         (fun (_, y) -> here (fun () -> local y after))
+                         carried));
             keep_inferred inferred;
+            let locals =
+              if leaves body then
+                List.fold_left2
+                  (fun l (x, _) v -> StringMap.add x v l)
+                  locals carried (left ())
+              else locals
+            in
             walk ~loop locals kinds mapping rest
         | For (x, start, stop, carried, body) ->
             let ctx = Z3utils.ctx and zero = mk_int_numeral 0 in
@@ -3292,10 +3468,28 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                       zero n
               | _ -> Z3utils.mk_int (Z3utils.fresh_dim ())
             in
+            (* in the body, x <= stop - 1 *)
+            let with_bounds f =
+              match (!naming, last) with
+              | Some inf, Some b -> (
+                  match named inf b with
+                  | None | Some (Int _, _) -> f ()
+                  | Some (n, v) ->
+                      let saved = inf.bounds in
+                      let less =
+                        Z3.Arithmetic.mk_sub ctx [ v; mk_int_numeral 1 ]
+                      in
+                      inf.bounds <- (Sub (n, Int 1), less) :: (n, v) :: saved;
+                      Fun.protect f ~finally:(fun () -> inf.bounds <- saved))
+              | _ -> f ()
+            in
             (* the body in iteration i, where the carried locals have values.
                None if there's no such iteration *)
-            let iteration i values f =
+            let iteration ?(leave = fun _ -> ()) ?(continue = fun _ -> ()) i
+                values f =
               Z3utils.scoped (fun () ->
+                  in_loop ~break:leave ~continue @@ fun () ->
+                  with_bounds @@ fun () ->
                   Z3utils.add
                     [
                       Z3.Arithmetic.mk_le ctx zero i;
@@ -3321,14 +3515,16 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                         (StringMap.add x var locals)
                         kinds mapping body
                     in
-                    let after = Option.value ~default:locals after in
                     Some
                       (f
-                         (List.map
-                            (fun (_, y) -> here (fun () -> local y after))
-                            carried)))
+                         (match after with
+                         | Some after ->
+                             List.map
+                               (fun (_, y) -> here (fun () -> local y after))
+                               carried
+                         (* there's no next iteration *)
+                         | None -> values)))
             in
-            let inferred = inferred_so_far () in
             let before =
               List.map
                 (fun (x, _) -> expand_arg (here (fun () -> local x locals)))
@@ -3349,58 +3545,145 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               in
               List.concat_map (fun (_, v) -> ints v) (StringMap.bindings locals)
             in
+            let is_int v = v = Int || int_value v <> None in
             let change what y before now =
               here (fun () ->
                   raise
-                    (TypeError
+                    ((if is_int before && is_int now then fun m ->
+                        Irregular (y, m)
+                      else fun m -> TypeError m)
                        (Printf.sprintf
                           "`%s` must keep its shape in the loop, or grow by \
                            the same amount in each iteration: it's %s before \
                            %s, %s after"
                           y (string_of_arg before) what (string_of_arg now))))
             in
-            (* the first iteration shows how each carried local changes *)
-            let grown =
-              iteration zero before (fun after ->
-                  List.map2
-                    (fun ((_, y), v) now ->
-                      match growth amounts v now with
-                      | Some f -> f
-                      | None -> change "the first iteration" y v now)
-                    (List.combine carried before)
-                    after)
+            let one = mk_int_numeral 1 in
+            let next i =
+              Z3.Expr.simplify (Z3.Arithmetic.mk_add ctx [ i; one ]) None
             in
-            (match !inference with
-            | Some inf -> inf.inferred <- inferred
-            | None -> ());
-            let locals =
-              match grown with
-              | None -> locals (* it never runs *)
-              | Some grown ->
-                  let at i = List.map (fun f -> f i) grown in
-                  (* checking iteration i, for any i, from the shapes it
-                     would start with, proves that they're right: iteration
-                     i + 1 starts with what it leaves *)
+            (* iteration i shows how each carried local changes. what's
+               inferred is kept only if checking any iteration doesn't cover
+               this one *)
+            let guess ?leave ~keep what i values =
+              let inferred = inferred_so_far () in
+              let grown =
+                iteration ?leave i values (fun after ->
+                    List.map2
+                      (fun ((_, y), v) now ->
+                        match growth amounts v now with
+                        | Some f -> f
+                        | None -> change what y v now)
+                      (List.combine carried values)
+                      after)
+              in
+              (match !inference with
+              | Some inf when not keep -> inf.inferred <- inferred
+              | _ -> keep_inferred inferred);
+              Option.map (fun fs i -> List.map (fun f -> f i) fs) grown
+            in
+            (* checking iteration i, for any i from from on, from the shapes
+               it would start with, proves that they're right: iteration i + 1
+               starts with what it leaves *)
+            let check ~leave from at =
+              let inferred = inferred_so_far () in
+              Z3utils.scoped (fun () ->
                   let i = Z3utils.mk_int (Z3utils.fresh_dim ~label:"i" ()) in
+                  Z3utils.add [ Z3.Arithmetic.mk_ge ctx i from ];
+                  let values = at i in
+                  let restored after =
+                    List.iter2
+                      (fun ((_, y), v) (next, now) ->
+                        if not (same_value next now) then
+                          change "an iteration" y v now)
+                      (List.combine carried values)
+                      (List.combine (at (next i)) after)
+                  in
                   ignore
-                    (Z3utils.scoped (fun () ->
-                         let values = at i in
-                         iteration i values (fun after ->
-                             let next =
-                               at
-                                 (Z3.Arithmetic.mk_add ctx
-                                    [ i; mk_int_numeral 1 ])
-                             in
-                             List.iter2
-                               (fun ((_, y), v) (next, now) ->
-                                 if not (same_value next now) then
-                                   change "an iteration" y v now)
-                               (List.combine carried values)
-                               (List.combine next after))));
-                  keep_inferred inferred;
-                  List.fold_left2
-                    (fun l (x, _) v -> StringMap.add x v l)
-                    locals carried (at count)
+                    (iteration ~leave ~continue:restored i values (fun after ->
+                         if after != values then restored after)));
+              keep_inferred inferred
+            in
+            let finish (leave, left) values =
+              if not (leaves body) then values
+              else (
+                leave values;
+                left ())
+            in
+            (* each iteration changes them alike *)
+            let regular before =
+              let ((leave, _) as exits) = exits here carried before in
+              match
+                guess ~leave ~keep:false "the first iteration" zero before
+              with
+              | None -> before (* it never runs *)
+              | Some at ->
+                  check ~leave zero at;
+                  finish exits (at count)
+            in
+            (* the first iteration is unlike the others, as when it sets a
+               position that the others advance by one *)
+            let peeled before =
+              let ((leave, _) as exits) = exits here carried before in
+              match
+                guess ~leave ~keep:true "the first iteration" zero before
+              with
+              | None -> before
+              | Some at ->
+                  let second = at one in
+                  let at =
+                    match
+                      guess ~leave ~keep:false "the second iteration" one second
+                    with
+                    | None -> fun _ -> second
+                    | Some at ->
+                        let at i =
+                          at
+                            (Z3.Expr.simplify
+                               (Z3.Arithmetic.mk_sub ctx [ i; one ])
+                               None)
+                        in
+                        check ~leave one at;
+                        at
+                  in
+                  let never = Z3.Arithmetic.mk_le ctx count zero in
+                  let after =
+                    if Z3utils.prove (Z3.Boolean.mk_not ctx never) then at count
+                    else
+                      here (fun () -> List.map2 (merge never) before (at count))
+                  in
+                  finish exits after
+            in
+            (* an int that changes some other way, like a count of what the
+               body found, is only known to be an int *)
+            let rec solve before =
+              let regular () = regular before and peeled () = peeled before in
+              try attempt regular
+              with (TypeError _ | Irregular _) as err when carried <> [] -> (
+                try attempt peeled with
+                | TypeError _ -> give_up err
+                | Irregular (y, _) -> (
+                    let unknown =
+                      List.map2
+                        (fun (_, y') v -> if y = y' then Int else v)
+                        carried before
+                    in
+                    if unknown = before then give_up err
+                    else
+                      try solve unknown
+                      with TypeError _ as later -> (
+                        match err with
+                        | TypeError _ -> raise err
+                        | _ -> raise later)))
+            and give_up = function
+              | Irregular (_, m) -> raise (TypeError m)
+              | err -> raise err
+            in
+            let after = solve before in
+            let locals =
+              List.fold_left2
+                (fun l (x, _) v -> StringMap.add x v l)
+                locals carried after
             in
             walk ~loop locals kinds mapping rest
         | LetAnnot (x, typ, t) ->
@@ -3490,6 +3773,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
           inferred = [];
           names;
           known = Hashtbl.create 16;
+          bounds = [];
           relations = [];
         }
       in

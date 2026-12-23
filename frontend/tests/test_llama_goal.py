@@ -2,7 +2,7 @@
 docs/23-llama-goal.md.
 
 test_goal is the spec: every annotated function and method in the file
-checks. It's an expected failure until the last milestone meets it.
+checks.
 test_progress is a ratchet over PASSING, so a function can't silently stop
 checking."""
 
@@ -30,6 +30,8 @@ PASSING = {
     "TransformerBlock.forward",
     "Transformer.__init__",
     "Transformer.forward",
+    "sample_top_p",
+    "generate",
 }
 
 
@@ -45,7 +47,6 @@ class LlamaGoal(unittest.TestCase):
         self.assertFalse(PASSING - now, "these used to check and no longer do")
         self.assertFalse(now - PASSING, "these check now: add them to PASSING")
 
-    @unittest.expectedFailure
     def test_goal(self):
         missing = sorted(set(targets(GOAL)) - passing(GOAL))
         self.assertEqual(missing, [], f"{len(missing)} of {len(targets(GOAL))} don't check yet")

@@ -1201,3 +1201,320 @@ class ModuleLists(Checks):
             """
         self.accepts(src)
         self.rejects(src.replace("zeros((t, 0))", "zeros((t, 1))"), "attend")
+
+
+class Decoding(Checks):
+    """Loops that stop early or start differently, writes in place, and arrays
+    made from lists (docs/29)."""
+
+    def test_break_and_continue(self):
+        self.accepts(
+            """
+            def good_break(x: Float[Tensor, "n d"], k: int, e: float) -> Float[Tensor, "n d"]:
+                for i in range(k):
+                    x = x * 2
+                    if x.sum() > e:
+                        break
+                    x = x + 1
+                return x
+
+            def good_break_grow(x: Float[Tensor, "n"], k: int, e: float) -> Float[Tensor, ""]:
+                for i in range(k):
+                    x = torch.cat((x, torch.zeros(1)))
+                    if x.sum() > e:
+                        break
+                return x.sum()
+
+            def good_continue(x: Float[Tensor, "n"], k: int, e: float) -> Float[Tensor, "n"]:
+                for i in range(k):
+                    if x.sum() > e:
+                        continue
+                    x = x + 1
+                return x
+            """,
+            {},
+        )
+        for src, message in [
+            (
+                """
+                def bad_break_grow(x: Float[Tensor, "n"], k: int, e: float) -> Float[Tensor, "n+k"]:
+                    assert k >= 0
+                    for i in range(k):
+                        x = torch.cat((x, torch.zeros(1)))
+                        if x.sum() > e:
+                            break
+                    return x
+                """,
+                "expected n + k, got ?",
+            ),
+            (
+                """
+                def bad_break_mid(x: Float[Tensor, "n d"], k: int, e: float) -> Float[Tensor, "n d"]:
+                    for i in range(k):
+                        y = x
+                        x = x.sum(dim=0)
+                        if x.sum() > e:
+                            break
+                        x = y
+                    return x
+                """,
+                "where it's left",
+            ),
+            (
+                """
+                def bad_break_mid2(x: Float[Tensor, "n d"], k: int, e: float) -> Float[Tensor, "n d"]:
+                    for i in range(k):
+                        y = x
+                        x = x.transpose(0, 1)
+                        if x.sum() > e:
+                            break
+                        x = y
+                    return x
+                """,
+                "expected n, got ?",
+            ),
+            (
+                """
+                def bad_all_break(x: Float[Tensor, "n"], k: int) -> Float[Tensor, "n"]:
+                    for i in range(k):
+                        x = x[:1]
+                        break
+                    return x
+                """,
+                "expected n, got ?",
+            ),
+            (
+                """
+                def bad_continue(x: Float[Tensor, "n d"], k: int, e: float) -> Float[Tensor, "n d"]:
+                    for i in range(k):
+                        y = x
+                        x = x.transpose(0, 1)
+                        if x.sum() > e:
+                            continue
+                        x = y
+                    return x
+                """,
+                "must keep its shape",
+            ),
+            (
+                """
+                def bad_continue_grow(x: Float[Tensor, "n"], k: int, e: float) -> Float[Tensor, "n+k"]:
+                    assert k >= 0
+                    for i in range(k):
+                        if x.sum() > e:
+                            continue
+                        x = torch.cat((x, torch.zeros(1)))
+                    return x
+                """,
+                "must keep its shape",
+            ),
+        ]:
+            with self.subTest(src):
+                self.rejects(src, message)
+
+    def test_a_first_iteration_unlike_the_others(self):
+        self.accepts(
+            """
+            def good_window(x: Float[Tensor, "n"], a: int) -> Float[Tensor, "n"]:
+                assert a >= 1
+                prev = 0
+                for cur in range(a, x.size(0)):
+                    w = x[prev:cur]
+                    assert_len = w[0]
+                    prev = cur
+                return x
+
+            def good_after(x: Float[Tensor, "n"], a: int) -> Float[Tensor, "n-1"]:
+                assert a >= 1
+                assert a < x.size(0)
+                prev = 0
+                for cur in range(a, x.size(0)):
+                    prev = cur
+                return torch.zeros(prev)
+            """,
+            {},
+        )
+        for src, message in [
+            (
+                """
+                def bad_window(x: Float[Tensor, "n"], a: int) -> Float[Tensor, "n"]:
+                    assert a >= 1
+                    prev = 0
+                    for cur in range(a, x.size(0)):
+                        w = x[prev:cur] + torch.zeros(7)
+                        prev = cur
+                    return x
+                """,
+                "A = [cur], B = [7]",
+            ),
+            (
+                """
+                def bad_after(x: Float[Tensor, "n"], a: int) -> Float[Tensor, "{a}"]:
+                    assert a >= 1
+                    prev = 0
+                    for cur in range(a, x.size(0)):
+                        prev = cur
+                    return torch.zeros(prev)
+                """,
+                "if (max(0, n",
+            ),
+            (
+                """
+                def bad_after_break(x: Float[Tensor, "n"], a: int, e: float) -> Float[Tensor, "n-1"]:
+                    assert a >= 1
+                    assert a < x.size(0)
+                    prev = 0
+                    for cur in range(a, x.size(0)):
+                        prev = cur
+                        if x[cur] > e:
+                            break
+                    return torch.zeros(prev)
+                """,
+                "expected n - 1, got ?",
+            ),
+            (
+                """
+                def bad_third(x: Float[Tensor, "n"], k: int) -> Float[Tensor, "n"]:
+                    m = 0
+                    for i in range(k):
+                        m = m + i + 1
+                    return torch.zeros(m)
+                """,
+                "expected n, got ?",
+            ),
+        ]:
+            with self.subTest(src):
+                self.rejects(src, message)
+
+    def test_in_place(self):
+        self.accepts(
+            """
+            def good_aug(x: Float[Tensor, "d"], y: Float[Tensor, "n d"], n: int) -> Float[Tensor, "n d"]:
+                y += x
+                k = 0
+                for i in range(3):
+                    k += 2
+                y[:, 0] += torch.zeros(y.size(0))
+                assert k == 6
+                y.add_(x).mul_(torch.ones(y.size(0), 1))
+                y.clamp_(0, 1)
+                y.zero_()
+                return y
+            """,
+            {"good_aug": ["d >= 1"]},
+        )
+        for src, message in [
+            (
+                """
+                def bad_aug(x: Float[Tensor, "d"], y: Float[Tensor, "n d"]) -> Float[Tensor, "n d"]:
+                    x += y
+                    return x
+                """,
+                "operator.inplace",
+            ),
+            (
+                """
+                def bad_inplace(x: Float[Tensor, "d"], y: Float[Tensor, "n d"]) -> Float[Tensor, "n d"]:
+                    x.add_(y)
+                    return y
+                """,
+                "operator.inplace",
+            ),
+            (
+                """
+                def bad_unsq(x: Float[Tensor, "d"]) -> Float[Tensor, "d"]:
+                    x.unsqueeze_(0)
+                    return x
+                """,
+                "operator.inplace",
+            ),
+        ]:
+            with self.subTest(src):
+                self.rejects(src, message)
+
+    def test_arrays_from_lists(self):
+        self.accepts(
+            """
+            def data(n: int) -> Float[Tensor, "2 3"]:
+                a = torch.tensor([[1, 2, 3], [4, 5, n]])
+                b = torch.tensor([False] * n)
+                c = torch.tensor([[0, 1]] * 3)
+                d = torch.tensor(3.0)
+                e = torch.tensor([0 for _ in range(n)])
+                return a + c.transpose(0, 1) + d + (b & b).sum() + e.sum()
+            """,
+            {"data": ["n >= 0"]},
+        )
+        for src, message in [
+            (
+                """
+                def bad_data(x: Float[Tensor, "2"]) -> Float[Tensor, "2"]:
+                    return torch.tensor([x, x])
+                """,
+                "torch.full",
+            ),
+            (
+                """
+                def bad_data2(x: Float[Tensor, "2"]) -> Float[Tensor, "2"]:
+                    return torch.tensor([[1, 2], [3]])
+                """,
+                "have different lengths",
+            ),
+            (
+                """
+                def bad_all(x: Float[Tensor, "2 3"]) -> Float[Tensor, "2 3"]:
+                    if all(x):
+                        x = x + 1
+                    return x
+                """,
+                "builtins.all",
+            ),
+        ]:
+            with self.subTest(src):
+                self.rejects(src, message)
+
+    def test_branches_with_different_numbers_of_dims(self):
+        self.accepts(
+            """
+            def good_rank(x: Float[Tensor, "n"], e: float) -> Float[Tensor, "n"]:
+                if x.sum() > e:
+                    y = x.reshape(-1, 1)
+                else:
+                    y = x
+                return y.reshape(-1)
+            """,
+            {},
+        )
+        for src, message in [
+            (
+                """
+                def bad_rank(x: Float[Tensor, "n"], e: float) -> Float[Tensor, "n"]:
+                    if x.sum() > e:
+                        y = x.reshape(-1, 1)
+                    else:
+                        y = x
+                    return y + x
+                """,
+                "checked after each branch, because",
+            ),
+        ]:
+            with self.subTest(src):
+                self.rejects(src, message)
+
+    def test_a_count(self):
+        """An int that changes irregularly is some int."""
+        src = """
+            def f(x: Float[Tensor, "n"], k: int) -> Float[Tensor, "n"]:
+                count = 0
+                last = 0
+                for i in range(k):
+                    w = torch.zeros(last)
+                    if x.sum() > i:
+                        count += 1
+                    last = i
+                y = x / count
+                return y
+            """
+        self.accepts(src)
+        self.rejects(src.replace("x / count", "x[count:]"), "expected n")
+        self.rejects(src.replace("x / count", "x[count] + x"), "may be out of range")

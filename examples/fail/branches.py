@@ -6,7 +6,7 @@ from torch import Tensor
 
 # expect-error: branches.py:18: in repeat_kv, `return x`: return value
 # expect-error: branches.py:28: in fit, `return x`: return value
-# expect-error: branches.py:33: in reduced, `if x.sum() > 0: ...`: the branches of a conditional have different shapes
+# expect-error: branches.py:35: in reduced, `return x`: return value (array[n, d], given array of shape [])
 # expect-error: branches.py:43: in unassigned: `y` may not be known here
 
 

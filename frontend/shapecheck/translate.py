@@ -427,6 +427,9 @@ MAX_FLAGS = 4
 # nn.Module's training, a flag of every module
 TRAINING = "self.training"
 
+# functions from nested lists of numbers to an array
+FROM_DATA = {"torch.tensor", "torch.as_tensor"}
+
 # functions from a number to an int, like int itself (see to_int)
 TO_INT = {"math.floor": "floor", "math.ceil": "ceil"}
 
@@ -568,6 +571,9 @@ class Translator:
         self.value_locals: dict[str, str] = {}  # locals that aren't shapes, e.g. a torch.device
         self.masks: set[str] = set()  # locals known to be boolean arrays
         self.after_loop: set[str] = set()  # names bound only inside a loop's body
+        # the breaks and continues of the innermost loop: the names to fill in,
+        # and what's known there
+        self.jumps: list[tuple[ast.stmt, list[str], State]] = []
         self.one_branch: set[str] = set()  # names that only one branch of an `if` binds
         self.branches = 0  # the run-time `if`s around the statement translated
         self.splits = 0  # those whose branches each go on to the end (see branch)
@@ -1517,7 +1523,16 @@ class Translator:
             if isinstance(s, ast.Raise):
                 out.append(ir.At(s.lineno, self.text(s), ir.Raise()))
                 return out, True
-            if isinstance(s, ast.Pass):
+            if isinstance(s, (ast.Break, ast.Continue)):
+                # the loop fills in names, once it knows what it carries
+                names: list[str] = []
+                self.jumps.append((s, names, self.state()))
+                jump = ir.Break if isinstance(s, ast.Break) else ir.Continue
+                out.append(ir.At(s.lineno, self.text(s), jump(names)))
+                return out, True
+            if isinstance(s, ast.Pass) or (
+                isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
+            ):
                 continue
             if isinstance(s, ast.Assert):
                 out += self.assertion(s)
@@ -1793,12 +1808,21 @@ class Translator:
             var = index
             terms = [renamed(t, INDEX, index) for t in items.inst.ints]
             self.module_locals[target] = Instance(items.inst.cls, terms)
+        outer, self.jumps = self.jumps, []
         body, returned = self.block(s.body)
+        jumps, self.jumps = self.jumps, outer
         body = first + body
-        if returned:
+        if any(isinstance(n, ast.Return) for x in s.body for n in ast.walk(x)):
             raise FrontendError("`return` inside a loop isn't supported", s)
         bound = {t.id for t in targets}
         carried = sorted(assigned & locals_before.keys() - bound)
+        if returned:
+            self.restore(jumps[-1][2] if jumps else self.state())
+        for node, names, state in jumps:
+            for name in carried:
+                if name not in state.locals:
+                    raise FrontendError(f"`{name}` must keep its shape in the loop", node)
+                names.append(state.locals[name])
         for name in carried:
             if name not in self.locals:
                 raise FrontendError(f"`{name}` must keep its shape in the loop", s)
@@ -2240,14 +2264,7 @@ class Translator:
             t = self.term(s.value)
             return ir.LetAnnot(self.assign(s.target.id), typ, t)
         if isinstance(s, ast.AugAssign):
-            # in place, x keeps its shape, which the stubs can't state yet
-            op = OP_TEXT.get(type(s.op), "?")
-            target, value = ast.unparse(s.target), ast.unparse(s.value)
-            raise FrontendError(
-                "augmented assignment isn't supported yet; write "
-                f"`{target} = {target} {op} {value}`",
-                s,
-            )
+            return self.augmented(s)
         if isinstance(s, ast.Expr) and self.in_init and self.self_name is not None:
             appended = append_to(s.value, self.self_name)
             if appended is not None and appended[0] in self.cls.appended:
@@ -2262,6 +2279,10 @@ class Translator:
                 name, value = buffer
                 target = ast.Attribute(ast.Name(self.self_name, ast.Load()), name, ast.Store())
                 return self.set_attribute(ast.copy_location(target, s), value)
+        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
+            # called for what it does. nothing a call can do changes the shape
+            # of an array that the caller has: see in_place
+            return ir.Let(f"({self.text(s)})", self.term(s.value))
         if isinstance(s, ast.Return):
             ret = self.sig["ret"]
             if (
@@ -2294,6 +2315,33 @@ class Translator:
             ast.Continue: "`continue`",
         }.get(type(s), "this statement")  # fmt: skip
         raise FrontendError(f"{kind} isn't supported yet: `{self.text(s)}`", s)
+
+    def augmented(self, s: ast.AugAssign) -> Json | None:
+        """x += v. An int is reassigned, but an array is written in place, so
+        x + v must have its shape."""
+        x = copy.copy(s.target)
+        x.ctx = ast.Load()
+        value = ast.copy_location(ast.BinOp(x, s.op, s.value), s)
+        if isinstance(s.target, ast.Subscript):
+            return self.set_slice(s.target, value, s)
+        if isinstance(s.target, ast.Attribute):
+            if self.in_init or self.instance(s.target.value) is None:
+                raise FrontendError(
+                    f"`{ast.unparse(s.target)}` must be assigned once in `__init__`", s
+                )
+            return self.set_attribute(s.target, value)
+        old = self.term(x)
+        t = self.in_place(old, value, s)
+        mask = self.is_mask(value)
+        name = self.assign(s.target.id)
+        if mask:
+            self.masks.add(s.target.id)
+        return ir.Let(name, t)
+
+    def in_place(self, old: Json, new: Arg, e: ast.AST) -> Json:
+        """An operation that writes new into old, whose shape can't change."""
+        callee = self.stubs.functions["operator.inplace"]
+        return self.stub_call(callee, [("old", old), new], {}, e)
 
     def assign(self, name: str) -> str:
         self.nones.discard(name)
@@ -2672,6 +2720,10 @@ class Translator:
         if isinstance(f, ast.Name) and not self.is_local(f.id) and f.id in self.functions:
             return self.user_call(f.id, self.functions[f.id], [], args, keywords, e)
         q = self.qualname(f)
+        if q in FROM_DATA and args and isinstance(args[0], (ast.List, ast.BinOp, ast.ListComp)):
+            t = self.from_data(args, keywords, e)
+            if t is not None:
+                return t
         if q is not None:
             callee = self.stubs.functions.get(q)
             if callee is None:
@@ -2697,9 +2749,69 @@ class Translator:
                 )
             raise FrontendError(f"unknown function `{f.id}`", e)
         if isinstance(f, ast.Attribute):
+            base = f.attr[:-1]
+            if (
+                f.attr.endswith("_")
+                and f.attr not in self.stubs.methods
+                and base in (self.stubs.methods)
+            ):
+                # x.div_(y) writes x.div(y) into x
+                x = self.term(f.value)
+                g = ast.copy_location(ast.Attribute(f.value, base, ast.Load()), f)
+                callee = self.member(self.stubs.methods, g, "method")
+                t = self.stub_call(callee, [("receiver", x)] + args, keywords, e)
+                return self.in_place(x, ("new", t), e)
             callee = self.member(self.stubs.methods, f, "method")
             return self.stub_call(callee, [("receiver", self.term(f.value))] + args, keywords, e)
         raise FrontendError(f"unsupported call `{ast.unparse(e)}`", e)
+
+    def from_data(self, args: list[Arg], keywords: dict[str, Arg], e: ast.Call) -> Json | None:
+        """torch.tensor([[1, 2], [3, 4]]), or of [0] * n: an array of its
+        lists' lengths, as full makes. None if the data isn't lists."""
+        numbers: list[ast.expr] = []
+
+        def dims(x: ast.expr) -> list[ast.expr]:
+            """x's shape, if x is a list, or else none for a number."""
+            if isinstance(x, ast.List) and not any(isinstance(y, ast.Starred) for y in x.elts):
+                inner = [dims(y) for y in x.elts]
+                if any(list(map(ast.dump, d)) != list(map(ast.dump, inner[0])) for d in inner):
+                    raise FrontendError(f"the lists in `{self.text(e)}` have different lengths", x)
+                n = ast.copy_location(ast.Constant(len(x.elts)), x)
+                return [n, *(inner[0] if inner else [])]
+            if isinstance(x, ast.BinOp) and isinstance(x.op, ast.Mult):
+                for xs, n in [(x.left, x.right), (x.right, x.left)]:
+                    if isinstance(xs, ast.List):
+                        k, *inner = dims(xs)
+                        if k.value != 1:
+                            n = ast.copy_location(ast.BinOp(k, ast.Mult(), n), x)
+                        return [n, *inner]
+            if isinstance(x, ast.ListComp):
+                gen = x.generators[0]
+                r = gen.iter
+                if (
+                    len(x.generators) == 1
+                    and not gen.ifs
+                    and isinstance(r, ast.Call)
+                    and self.is_builtin(r.func, "range")
+                    and len(r.args) == 1
+                    and isinstance(x.elt, (ast.Constant, ast.List))
+                ):
+                    return [r.args[0], *dims(x.elt)]
+                raise FrontendError(f"unsupported data for an array: `{self.text(x)}`", x)
+            numbers.append(x)
+            return []
+
+        shape = dims(args[0])
+        if not shape:
+            return None
+        # each must be a number, and then so is their sum
+        numbers = [x for x in numbers if not isinstance(x, ast.Constant)]
+        fill: ast.expr = ast.copy_location(ast.Constant(0), e)
+        for x in numbers:
+            fill = ast.copy_location(ast.BinOp(fill, ast.Add(), x), x)
+        size = ast.copy_location(ast.Tuple(shape, ast.Load()), e)
+        callee = self.stubs.functions["torch.full"]
+        return self.stub_call(callee, [size, fill, *args[1:]], keywords, e)
 
     def to_int(self, how: str, e: ast.Call) -> Json:
         """int(x), math.floor(x) or math.ceil(x). For a quotient of ints it's
@@ -3193,6 +3305,10 @@ def fields_of(
                 target, value = s.targets[0], inlined(s.value, env)
             elif isinstance(s, ast.AnnAssign) and s.value is not None:
                 target, value = s.target, inlined(s.value, env)
+            elif isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Name):
+                x = ast.copy_location(ast.Name(s.target.id, ast.Load()), s)
+                target = s.target
+                value = inlined(ast.copy_location(ast.BinOp(x, s.op, s.value), s), env)
             elif isinstance(s, ast.Expr) and buffer_of(s.value, self_name) is not None:
                 target = s.value
                 name, value = buffer_of(s.value, self_name)
