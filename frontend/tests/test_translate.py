@@ -341,7 +341,7 @@ class Bodies(unittest.TestCase):
     def test_errors(self):
         for src, msg in [
             ("if x: pass", "`if` isn't supported yet"),
-            ("for i in x: pass", "`for` is only supported over an nn.ModuleList"),
+            ("for i in x: pass", "`for` is only supported over a range, or over an nn.ModuleList"),
             ("x += 1", "write `x = x \\+ 1`"),
             ("a = b = x", "only assignments to a name"),
             ("a, b.c = x, x", "only assignments to a name"),
@@ -625,7 +625,7 @@ class C(nn.Module):
         return x
 """
         )
-        self.assertRegex(errors[0], "decorated methods aren't supported")
+        self.assertRegex(errors[0], "the decorator `@staticmethod` isn't supported")
         self.assertRegex(errors[1], "parameter n has the name of one of the instance's dims")
 
     def test_other_classes_are_skipped(self):
@@ -1022,7 +1022,6 @@ class Optionals(unittest.TestCase):
                 "if x.sum() > 0:\n        return x\n    return x",
                 "`if` isn't supported yet, except on whether",
             ),
-            ("return x if x.sum() else x", "a conditional expression isn't supported yet"),
             ("return x if z is None else x", "`z` isn't a local variable"),
         ]:
             with self.subTest(src):
@@ -1713,8 +1712,8 @@ class Loops(unittest.TestCase):
             ([loop, "    break", "return x"], "`break` isn't supported"),
             ([loop, "    pass", "else:", "    pass", "return x"], "`for ... else`"),
             (
-                ["for i in range(3):", "    pass", "return x"],
-                "only supported over an nn.ModuleList",
+                ["for i in zip(x, x):", "    pass", "return x"],
+                "only supported over a range",
             ),
             (["return self.layers(x)"], "`self.layers` isn't a module"),
             (["return torch.relu(self.layers)"], "`self.layers` is an nn.ModuleList"),

@@ -2,7 +2,7 @@
 docs/17-nanogpt-goal.md.
 
 test_goal is the spec: every annotated function and method in the file
-checks. It's an expected failure until the last milestone meets it.
+checks. It was an expected failure until milestone 5 met it.
 test_progress is a ratchet over PASSING, so a function can't silently stop
 checking."""
 
@@ -13,7 +13,7 @@ from tests.test_goal import passing, targets
 
 GOAL = Path(__file__).resolve().parents[2] / "examples" / "goal" / "gpt.py"
 
-# the functions and methods that check so far
+# the functions and methods that check: all of them
 PASSING = {
     "LayerNorm.__init__",
     "LayerNorm.forward",
@@ -23,6 +23,7 @@ PASSING = {
     "MLP.forward",
     "Block.__init__",
     "Block.forward",
+    "GPT.generate",
     "GPT.__init__",
     "GPT.forward",
 }
@@ -40,7 +41,6 @@ class NanoGPTGoal(unittest.TestCase):
         self.assertFalse(PASSING - now, "these used to check and no longer do")
         self.assertFalse(now - PASSING, "these check now: add them to PASSING")
 
-    @unittest.expectedFailure
     def test_goal(self):
         missing = sorted(set(targets(GOAL)) - passing(GOAL))
         self.assertEqual(missing, [], f"{len(missing)} of {len(targets(GOAL))} don't check yet")

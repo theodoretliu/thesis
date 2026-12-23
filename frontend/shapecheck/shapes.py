@@ -15,7 +15,8 @@ The mapping onto the checker's entries:
 Stubs may also use list functions that jaxtyping doesn't have, since library
 signatures need them: *drop(A,i), *keep(A,i), *permute(A,i,j), *swap(A,i,j),
 *setat(A,i,d), *insertat(A,i,d), *broadcast(A,B), and prod(A), rank(A),
-A[i] inside arithmetic.
+A[i], min(m,n) and max(m,n) inside arithmetic. In a parameter, *setat(A,i,n)
+for a new n is A with any dim at i, which n is bound to.
 """
 
 from __future__ import annotations
@@ -86,7 +87,7 @@ def parse_token(tok: str, scope: Scope, binding: bool) -> Json:
     if re.match(r"\*[a-z]+\(", tok):
         if not scope.stub:
             raise ShapeError(f"list functions like {tok!r} are only available in stubs")
-        return list_function(tok[1:], scope)
+        return list_function(tok[1:], scope, binding)
     mods = ""
     while tok and tok[0] in "*#?":
         mods += tok[0]
@@ -178,6 +179,16 @@ def arith(node: ast.expr, scope: Scope) -> Json:
     ):
         make = ir.Prod if node.func.id == "prod" else ir.Rank
         return make(node.args[0].id)
+    if (
+        scope.stub
+        and isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("min", "max")
+        and len(node.args) == 2
+        and not node.keywords
+    ):
+        a, b = node.args
+        return ir.binop(node.func.id.capitalize(), arith(a, scope), arith(b, scope))
     if scope.stub and isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
         return ir.Index(node.value.id, index(node.slice))
     raise ShapeError(f"unsupported dim expression `{ast.unparse(node)}`")
@@ -202,7 +213,7 @@ def index(node: ast.expr) -> ir.Idx:
     raise ShapeError(f"expected an index (a name or an int), got `{ast.unparse(node)}`")
 
 
-def list_function(src: str, scope: Scope) -> Json:
+def list_function(src: str, scope: Scope, binding: bool) -> Json:
     try:
         node = ast.parse(src, mode="eval").body
     except SyntaxError:
@@ -235,6 +246,8 @@ def list_function(src: str, scope: Scope) -> Json:
         return ["Swap", a, index(args[1]), index(args[2])]
     if len(args) != 3:
         raise ShapeError(f"*{f} takes a spread, an index and a dim, got *{src}")
+    if binding and isinstance(args[2], ast.Name) and args[2].id not in scope.int_params:
+        scope.dims.add(args[2].id)
     if f == "setat":
         return ["SetAt", a, [index(args[1])], arith(args[2], scope)]
     return ["InsertAt", a, index(args[1]), arith(args[2], scope)]

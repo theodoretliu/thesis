@@ -8,6 +8,8 @@ type entry =
   | Sub of entry * entry
   | Mul of entry * entry
   | Div of entry * entry (* floor division; divisor must be provably positive *)
+  | Min of entry * entry
+  | Max of entry * entry
   | Spread of string
   | Drop of string * (string, int) either list
   | Keep of string * (string, int) either list
@@ -98,6 +100,8 @@ let rec string_of_entry (e : entry) : string =
   | Sub (a, b) -> arith a ^ " - " ^ arith b
   | Mul (a, b) -> arith a ^ " * " ^ arith b
   | Div (a, b) -> arith a ^ " // " ^ arith b
+  | Min (a, b) -> "min(" ^ string_of_entry a ^ ", " ^ string_of_entry b ^ ")"
+  | Max (a, b) -> "max(" ^ string_of_entry a ^ ", " ^ string_of_entry b ^ ")"
   | Spread a -> "*" ^ a
   | Drop (a, l) -> "Drop(" ^ a ^ ", [" ^ idxs l ^ "])"
   | Keep (a, l) -> "Keep(" ^ a ^ ", [" ^ idxs l ^ "])"
@@ -141,6 +145,30 @@ let rec string_of_expr (e : Z3.Expr.expr) : string =
       | Z3enums.OP_MUL -> infix "*"
       | Z3enums.OP_IDIV -> infix "//"
       | Z3enums.OP_UMINUS -> "-" ^ operand (List.hd args)
+      | Z3enums.OP_LE -> infix "<="
+      | Z3enums.OP_LT -> infix "<"
+      | Z3enums.OP_GE -> infix ">="
+      | Z3enums.OP_GT -> infix ">"
+      | Z3enums.OP_EQ -> infix "=="
+      | Z3enums.OP_ITE -> (
+          match args with
+          | [ c; a; b ] -> (
+              let min_max =
+                match Z3.Expr.get_args c with
+                | [ x; y ] when Z3.Arithmetic.is_le c ->
+                    if Z3.Expr.equal x a && Z3.Expr.equal y b then Some "min"
+                    else if Z3.Expr.equal x b && Z3.Expr.equal y a then
+                      Some "max"
+                    else None
+                | _ -> None
+              in
+              match min_max with
+              | Some f ->
+                  f ^ "(" ^ string_of_expr a ^ ", " ^ string_of_expr b ^ ")"
+              | None ->
+                  string_of_expr a ^ " if " ^ string_of_expr c ^ " else "
+                  ^ string_of_expr b)
+          | _ -> Z3.Expr.to_string e)
       | _ -> Z3.Expr.to_string e)
 
 let string_of_dim (v : string) : string =
@@ -223,7 +251,12 @@ let rec check_arith_signature
           raise (KindError ("Index to " ^ string_of_entry e ^ " is not an int"))
       | _ -> ()
       end
-  | Add (e1, e2) | Sub (e1, e2) | Mul (e1, e2) | Div (e1, e2) ->
+  | Add (e1, e2)
+  | Sub (e1, e2)
+  | Mul (e1, e2)
+  | Div (e1, e2)
+  | Min (e1, e2)
+  | Max (e1, e2) ->
       check_arith_signature (vars, _spread_vars, param_var_mapping) e1;
       check_arith_signature (vars, _spread_vars, param_var_mapping) e2
   | Spread _ | Drop _ | Keep _ | Broadcast _ | Broadcasted _ | Permute _
@@ -258,7 +291,7 @@ let rec check_entry_signature
         else (StringSet.add x vars, spread_vars, param_var_mapping)
       else if StringSet.mem x vars then (vars, spread_vars, param_var_mapping)
       else raise (KindError "Attempt to intro new variable in bad context")
-  | Add _ | Sub _ | Mul _ | Div _ | Prod _ | Rank _ | Index _ ->
+  | Add _ | Sub _ | Mul _ | Div _ | Min _ | Max _ | Prod _ | Rank _ | Index _ ->
       check_arith_signature orig e;
       orig
   | Spread x ->
@@ -280,7 +313,7 @@ let rec check_entry_signature
              ("A broadcastable dim " ^ string_of_entry e
             ^ " can only be in a parameter's shape"))
       else check_entry_signature orig (Id x) true
-  | Drop _ | Keep _ | Permute _ | Swap _ | SetAt _ | InsertAt _ ->
+  | Drop _ | Keep _ | Permute _ | Swap _ | SetAt _ | InsertAt _ -> (
       (* list functions of a bound spread, indexed by literals or int params *)
       let arr, indices, inserted =
         match e with
@@ -305,9 +338,20 @@ let rec check_entry_signature
       then
         raise
           (KindError ("Indices to " ^ string_of_entry e ^ " are not integers"))
-      else (
-        Option.iter (check_arith_signature orig) inserted;
-        orig)
+      else
+        match inserted with
+        | Some (Id x)
+          when can_intro
+               && not
+                    (StringSet.mem x vars
+                    || StringSet.mem x spread_vars
+                    || StringMap.mem x param_var_mapping) ->
+            (* in a parameter's shape, a new dim is bound to the one there:
+               cat's second array is SetAt(A, [dim], n) for some n *)
+            (StringSet.add x vars, spread_vars, param_var_mapping)
+        | _ ->
+            Option.iter (check_arith_signature orig) inserted;
+            orig)
   | Int i ->
       if i < 0 then raise (KindError "Negative dimension literal") else orig
   | Broadcast s ->
@@ -521,6 +565,20 @@ let rec expr_of_dim ?(positive = prove_positive) (s : entry)
       (* z3 integer division is floor division for positive divisors *)
       if positive r then Ok (Z3.Arithmetic.mk_div Z3utils.ctx l r)
       else Error (Bad_divisor s2)
+  | Min (s1, s2) ->
+      binop
+        (fun l r ->
+          Z3.Boolean.mk_ite Z3utils.ctx
+            (Z3.Arithmetic.mk_le Z3utils.ctx l r)
+            l r)
+        s1 s2
+  | Max (s1, s2) ->
+      binop
+        (fun l r ->
+          Z3.Boolean.mk_ite Z3utils.ctx
+            (Z3.Arithmetic.mk_le Z3utils.ctx l r)
+            r l)
+        s1 s2
   | Prod a -> (
       let factor x =
         if Z3utils.is_list_var x then Z3utils.prod_of_list x
@@ -898,8 +956,8 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
   let splits_fitting_first () =
     let splits = Utils.all_splits s2 in
     let single = function
-      | Id _ | Int _ | Add _ | Sub _ | Mul _ | Div _ | Prod _ | Rank _ | Index _
-      | BroadcastDim _ ->
+      | Id _ | Int _ | Add _ | Sub _ | Mul _ | Div _ | Min _ | Max _ | Prod _
+      | Rank _ | Index _ | BroadcastDim _ ->
           true
       | _ -> false
     in
@@ -916,8 +974,8 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
     else splits
   in
   match s1 with
-  | Id _ | Int _ | Add _ | Sub _ | Mul _ | Div _ | Prod _ | Rank _ | Index _
-  | BroadcastDim _
+  | Id _ | Int _ | Add _ | Sub _ | Mul _ | Div _ | Min _ | Max _ | Prod _
+  | Rank _ | Index _ | BroadcastDim _
     when match s2 with h :: _ -> Z3utils.is_list_var h | [] -> false ->
       let h = List.hd s2 in
       let unknown () =
@@ -995,7 +1053,7 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
               else expected_got (fun () -> with_value x exp) h
           end
       end
-  | Add _ | Sub _ | Mul _ | Div _ | Prod _ | Rank _ | Index _ ->
+  | Add _ | Sub _ | Mul _ | Div _ | Min _ | Max _ | Prod _ | Rank _ | Index _ ->
       begin match s2 with
       | [] -> too_few ()
       | h :: t -> (
@@ -1047,6 +1105,28 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
                   ^ string_of_dims s2)
           end
       end
+  | (SetAt (v, [ i ], Id x) | InsertAt (v, i, Id x))
+    when not (StringMap.mem x var_mapping || StringMap.mem x param_mapping) -> (
+      (* x isn't bound yet: it's the dim at that index *)
+      let insert = match s1 with InsertAt _ -> true | _ -> false in
+      let items = Z3utils.expand (StringMap.find v spread_mapping) in
+      let s2 = Z3utils.expand s2 in
+      match
+        Option.bind
+          (resolve_index ~insert items
+             (List.hd (get_concrete_indices [ i ] param_mapping)))
+          (List.nth_opt s2)
+      with
+      | Some h when not (Z3utils.is_list_var h) ->
+          check_and_update_individual_mapping s1 s2
+            ( StringMap.add x (Z3utils.mk_int h) var_mapping,
+              spread_mapping,
+              param_mapping )
+            restfunargstyps restargtyps restentries
+      | _ ->
+          fail_here (fun () ->
+              string_of_entry s1 ^ " doesn't match " ^ string_of_dims s2
+              ^ ", where " ^ explain_spreads s1 mapping))
   | Drop _ | Keep _ | Broadcasted _ | Permute _ | Swap _ | SetAt _ | InsertAt _
     ->
       begin match derived_dims s1 mapping with
@@ -1428,8 +1508,8 @@ let rec check_ret_type_with_mapping (rettyp : typ)
         | [] -> []
         | h :: t ->
             begin match h with
-            | Id _ | Add _ | Sub _ | Mul _ | Div _ | Prod _ | Rank _ | Index _
-              ->
+            | Id _ | Add _ | Sub _ | Mul _ | Div _ | Min _ | Max _ | Prod _
+            | Rank _ | Index _ ->
                 let bound_name =
                   match expr_of_dim h mapping with
                   | Ok e ->
@@ -1643,12 +1723,29 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
           | Lt ((Id _ as a), (Id _ as b)) -> names true a b
           | _ -> false
         in
+        (* a bound on a name that's 0 or 1 at this call is a sign fact too,
+           e.g. multinomial's num_samples <= d for num_samples = 1 *)
+        let lower_bound c =
+          let is ks a =
+            match expr_of_dim a mapping with
+            | Ok a -> (
+                match Z3utils.determined_int a with
+                | Some k -> List.mem k ks
+                | None -> false)
+            | Error _ -> false
+          in
+          match c with
+          | Le (a, Id _) -> is [ 0; 1 ] a
+          | Lt (a, Id _) -> is [ 0 ] a
+          | _ -> false
+        in
         List.iter
           (fun (c, inferred) ->
             match constr_expr c mapping with
             | Ok e
               when (if inferable c then prove_or_infer else Z3utils.prove) e ->
                 ()
+            | Ok e when lower_bound c && prove_or_infer e -> ()
             | Ok _ when inferred && relates c -> ()
             | Ok _ ->
                 raise
@@ -1760,7 +1857,21 @@ type term =
   | Slice of term * term item list
     (* x[start:stop:step, i, [j], ...]: each item takes one of x's leading
        dims *)
+  | If of cond * term * term
+    (* a if c else b, where c is only known when it runs. each branch is
+       checked given what its test says *)
 [@@deriving show]
+
+(* a test on values known when the body runs. a comparison of ints is a fact
+   about them; anything else, like a float's sign, is some unknown bool *)
+and cond =
+  | Cmp of comparison * term * term
+  | Not of cond
+  | And of cond list
+  | Or of cond list
+  | Unknown of term list (* a test of these values, which tells nothing *)
+
+and comparison = CmpLt | CmpLe | CmpEq
 
 (* an item of an index, x[...] *)
 and 'a item =
@@ -1782,6 +1893,10 @@ type stmt =
        each pair names a local before the body and after it; the body must
        leave it with the shape (or int value) it had before, the loop's
        invariant. afterwards the locals are as before the loop *)
+  | For of string * term * term * (string * string) list * stmt list
+    (* for x in range(start, stop). a local the body reassigns may also grow
+       by the same amount each iteration, e.g. a sequence one token is
+       appended to: after n iterations, a dim t is t + n *)
   | At of int * string * stmt (* a statement with its source line and text *)
 [@@deriving show]
 
@@ -1807,6 +1922,18 @@ let rec string_of_term = function
             "[" ^ String.concat ", " (List.map string_of_term is) ^ "]"
       in
       string_of_term t ^ "[" ^ String.concat ", " (List.map item items) ^ "]"
+  | If (c, a, b) ->
+      string_of_term a ^ " if " ^ string_of_cond c ^ " else " ^ string_of_term b
+
+and string_of_cond = function
+  | Cmp (op, a, b) ->
+      let op = match op with CmpLt -> "<" | CmpLe -> "<=" | CmpEq -> "==" in
+      string_of_term a ^ " " ^ op ^ " " ^ string_of_term b
+  | Not c -> "not (" ^ string_of_cond c ^ ")"
+  | And cs -> "(" ^ String.concat " and " (List.map string_of_cond cs) ^ ")"
+  | Or cs -> "(" ^ String.concat " or " (List.map string_of_cond cs) ^ ")"
+  | Unknown ts ->
+      "<test of " ^ String.concat ", " (List.map string_of_term ts) ^ ">"
 
 let rec string_of_stmt = function
   | Let (x, t) -> x ^ " = " ^ string_of_term t
@@ -1815,17 +1942,130 @@ let rec string_of_stmt = function
   | Return t -> "return " ^ string_of_term t
   | Unpack (xs, t) -> String.concat ", " xs ^ " = " ^ string_of_term t
   | Assume c -> "assert " ^ show_constr c
-  | Loop _ -> "for ..."
+  | Loop _ | For _ -> "for ..."
   | At (_, text, _) -> text
+
+(* an int's value as a solver term, if it's known *)
+let int_value : arg -> Z3.Expr.expr option = function
+  | LiteralInt i -> Some (mk_int_numeral i)
+  | SymInt v -> Some (Z3utils.mk_int v)
+  | _ -> None
+
+(* assert again, for good, the facts inferred since inferred was saved: f ran
+   in a scope that's gone, but what it inferred is a requires, which holds
+   everywhere *)
+let keep_inferred (saved : constr list) : unit =
+  match !inference with
+  | None -> ()
+  | Some inf ->
+      List.iter
+        (fun c ->
+          if not (List.mem c saved) then
+            match
+              List.find_opt
+                (fun (_, c') -> c' = c)
+                (inf.candidates @ inf.relations)
+            with
+            | Some (fact, _) -> Z3.Solver.add Z3utils.solver [ fact ]
+            | None -> ())
+        inf.inferred
+
+let inferred_so_far () : constr list =
+  match !inference with Some inf -> inf.inferred | None -> []
+
+let satisfiable () : bool =
+  Z3.Solver.check Z3utils.solver [] <> Z3.Solver.UNSATISFIABLE
+
+(* a value with its list variables' unfoldings written out *)
+let rec expand_arg : arg -> arg = function
+  | Dimensions l -> Dimensions (Z3utils.expand l)
+  | Tuple l -> Tuple (List.map expand_arg l)
+  | Maybe v -> Maybe (expand_arg v)
+  | v -> v
+
+(* run f where c holds, e.g. a branch of a conditional. None if c can't hold,
+   so f never runs. what f asserted is about the values it made, or holds
+   because it ran, so it's kept as an implication: if c, then it *)
+let given (c : Z3.Expr.expr) (f : unit -> arg) : arg option =
+  let solver = Z3utils.solver in
+  let level = Z3.Solver.get_num_scopes solver in
+  let unfoldings = !Z3utils.unfoldings and inferred = inferred_so_far () in
+  let leave () =
+    Z3.Solver.pop solver (Z3.Solver.get_num_scopes solver - level);
+    Z3utils.unfoldings := unfoldings
+  in
+  Z3.Solver.push solver;
+  Z3.Solver.add solver [ c ];
+  if not (satisfiable ()) then (
+    leave ();
+    None)
+  else
+    let before = List.length (Z3.Solver.get_assertions solver) in
+    match expand_arg (f ()) with
+    | exception e ->
+        leave ();
+        raise e
+    | v ->
+        let _, added = Utils.take_n (Z3.Solver.get_assertions solver) before in
+        leave ();
+        Z3.Solver.add solver
+          (List.map (Z3.Boolean.mk_implies Z3utils.ctx c) added);
+        keep_inferred inferred;
+        Some v
+
+(* a if c else b: dims and ints that aren't equal are whichever c picks *)
+let rec merge (c : Z3.Expr.expr) (a : arg) (b : arg) : arg =
+  let pick x y = Z3.Boolean.mk_ite Z3utils.ctx c x y in
+  let mismatch () =
+    raise
+      (TypeError
+         ("the branches of a conditional have different shapes: "
+        ^ string_of_arg a ^ " and " ^ string_of_arg b))
+  in
+  match (a, b) with
+  | Dimensions l1, Dimensions l2 ->
+      let l1 = Z3utils.expand l1 and l2 = Z3utils.expand l2 in
+      if List.length l1 <> List.length l2 then mismatch ();
+      Dimensions
+        (List.map2
+           (fun x y ->
+             if x = y then x
+             else if Z3utils.is_list_var x || Z3utils.is_list_var y then
+               mismatch ()
+             else
+               let ex = Z3utils.mk_int x and ey = Z3utils.mk_int y in
+               if Z3utils.prove_int_eq ex ey then x
+               else
+                 let d = Z3utils.add_to_solver (pick ex ey) in
+                 Hashtbl.replace Z3utils.dim_labels d
+                   (if string_of_dim x = string_of_dim y then string_of_dim x
+                    else string_of_expr (pick ex ey));
+                 d)
+           l1 l2)
+  | Tuple [], Tuple [] -> a
+  | (Maybe a | a), Tuple [] | Tuple [], (Maybe a | a) -> Maybe a
+  | Tuple l1, Tuple l2 when List.length l1 = List.length l2 ->
+      Tuple (List.map2 (merge c) l1 l2)
+  | Maybe a, Maybe b | Maybe a, b | a, Maybe b -> Maybe (merge c a b)
+  (* an int broadcasts like a 0-d array, so either is a 0-d array *)
+  | Dimensions [], (Int | SymInt _ | LiteralInt _)
+  | (Int | SymInt _ | LiteralInt _), Dimensions [] ->
+      Dimensions []
+  | (Int | SymInt _ | LiteralInt _), (Int | SymInt _ | LiteralInt _) -> (
+      match (int_value a, int_value b) with
+      | Some x, Some y when Z3utils.prove_int_eq x y -> a
+      | Some x, Some y ->
+          let v = Z3utils.mk_string () in
+          Z3.Solver.add Z3utils.solver
+            [ Z3.Boolean.mk_eq Z3utils.ctx (Z3utils.mk_int v) (pick x y) ];
+          Hashtbl.replace Z3utils.dim_labels v (string_of_expr (pick x y));
+          SymInt v
+      | _ -> Int)
+  | _ -> mismatch ()
 
 (* whether after is provably the same shape or int as before: a loop
    invariant. an int with no known value is still one afterwards *)
 let rec same_value (before : arg) (after : arg) : bool =
-  let int_expr = function
-    | LiteralInt i -> Some (mk_int_numeral i)
-    | SymInt v -> Some (Z3utils.mk_int v)
-    | _ -> None
-  in
   match (before, after) with
   | Dimensions l1, Dimensions l2 ->
       let l1 = Z3utils.expand l1 and l2 = Z3utils.expand l2 in
@@ -1843,7 +2083,7 @@ let rec same_value (before : arg) (after : arg) : bool =
       List.length a = List.length b && List.for_all2 same_value a b
   | Maybe a, Maybe b -> same_value a b
   | _ -> (
-      match (int_expr before, int_expr after) with
+      match (int_value before, int_value after) with
       | Some a, Some b -> Z3utils.prove_int_eq a b
       | _ -> false)
 
@@ -1890,6 +2130,67 @@ let define_int ?(label = "") (e : Z3.Expr.expr) : string =
     [ Z3.Boolean.mk_eq Z3utils.ctx (Z3utils.mk_int name) e ];
   if label <> "" then Hashtbl.replace Z3utils.dim_labels name label;
   name
+
+(* a loop's carried value at the start of iteration i, given its value before
+   the loop and after one iteration: dims and ints that changed grow by the
+   same amount each time, a constant or one of amounts (terms from before the
+   loop). it's a guess, which checking iteration i proves *)
+let rec growth (amounts : Z3.Expr.expr list) (before : arg) (after : arg) :
+    (Z3.Expr.expr -> arg) option =
+  let ctx = Z3utils.ctx in
+  let grows x y =
+    let step = Z3.Arithmetic.mk_sub ctx [ y; x ] in
+    let amount =
+      match Z3utils.determined_int step with
+      | Some k -> Some (mk_int_numeral k)
+      | None -> List.find_opt (Z3utils.prove_int_eq step) amounts
+    in
+    Option.map
+      (fun k i ->
+        Z3.Expr.simplify
+          (Z3.Arithmetic.mk_add ctx [ x; Z3.Arithmetic.mk_mul ctx [ i; k ] ])
+          None)
+      amount
+  in
+  let all fs =
+    if List.for_all Option.is_some fs then Some (List.map Option.get fs)
+    else None
+  in
+  match (before, after) with
+  | _ when same_value before after -> Some (fun _ -> before)
+  | Dimensions l1, Dimensions l2 ->
+      let l1 = Z3utils.expand l1 and l2 = Z3utils.expand l2 in
+      if List.length l1 <> List.length l2 then None
+      else
+        let dim x y =
+          if x = y then Some (fun _ -> x)
+          else if Z3utils.is_list_var x || Z3utils.is_list_var y then None
+          else
+            Option.map
+              (fun f i ->
+                let e = f i in
+                let d = Z3utils.add_to_solver e in
+                if not (Hashtbl.mem Z3utils.dim_labels d) then
+                  Hashtbl.replace Z3utils.dim_labels d (string_of_expr e);
+                d)
+              (grows (Z3utils.mk_int x) (Z3utils.mk_int y))
+        in
+        Option.map
+          (fun fs i -> Dimensions (List.map (fun f -> f i) fs))
+          (all (List.map2 dim l1 l2))
+  | Tuple l1, Tuple l2 when List.length l1 = List.length l2 ->
+      Option.map
+        (fun fs i -> Tuple (List.map (fun f -> f i) fs))
+        (all (List.map2 (growth amounts) l1 l2))
+  | _ -> (
+      match (int_value before, int_value after) with
+      | Some x, Some y ->
+          Option.map
+            (fun f i ->
+              let e = f i in
+              SymInt (define_int ~label:(string_of_expr e) e))
+            (grows x y)
+      | _ -> None)
 
 let rec has_ite (e : Z3.Expr.expr) : bool =
   Z3.Boolean.is_ite e || List.exists has_ite (Z3.Expr.get_args e)
@@ -2102,8 +2403,8 @@ let rigid_entry
             ];
         ];
       ([ d ], mapping)
-  | Id _ | Int _ | Add _ | Sub _ | Mul _ | Div _ | Prod _ | Rank _ | Index _
-    -> (
+  | Id _ | Int _ | Add _ | Sub _ | Mul _ | Div _ | Min _ | Max _ | Prod _
+  | Rank _ | Index _ -> (
       match expr_of_dim e mapping with
       | Ok v ->
           (* a caller's dimension equals v, so v is a natural number here *)
@@ -2214,6 +2515,16 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     | Shape ts -> Dimensions (dims_of_shape (List.map (eval locals) ts))
     | Scalar -> Dimensions []
     | Tup ts -> Tuple (List.map (eval locals) ts)
+    | If (c, a, b) -> (
+        let c = condition locals c in
+        let a = given c (fun () -> eval locals a) in
+        let b =
+          given (Z3.Boolean.mk_not Z3utils.ctx c) (fun () -> eval locals b)
+        in
+        match (a, b) with
+        | Some a, Some b -> merge c a b
+        | Some v, None | None, Some v -> v
+        | None, None -> raise (TypeError "this code can't be reached"))
     | Slice (t, items) -> (
         let opt = Option.map (eval locals) in
         let items =
@@ -2235,6 +2546,41 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
           | Some (Overloads sgs) -> check_overload_sigs sgs args
           | None -> raise (TypeError "unknown function")
         with TypeError m -> raise (TypeError (f ^ ": " ^ m)))
+  (* a test, as a solver term *)
+  and condition locals (c : cond) : Z3.Expr.expr =
+    let ctx = Z3utils.ctx in
+    let unknown () = Z3.Boolean.mk_const_s ctx (Z3utils.mk_string ()) in
+    (* a comparison of arrays is an array, which is only a bool if it has one
+       element *)
+    let testable v =
+      match v with
+      | Dimensions l when not (all_ones (Z3utils.expand l)) ->
+          raise
+            (TypeError
+               ("a condition must be a single value, and this tests "
+              ^ string_of_arg v))
+      | _ -> ()
+    in
+    match c with
+    | Not c -> Z3.Boolean.mk_not ctx (condition locals c)
+    | And cs -> Z3.Boolean.mk_and ctx (List.map (condition locals) cs)
+    | Or cs -> Z3.Boolean.mk_or ctx (List.map (condition locals) cs)
+    | Unknown ts ->
+        List.iter (fun t -> testable (eval locals t)) ts;
+        unknown ()
+    | Cmp (op, a, b) -> (
+        let a = eval locals a in
+        let b = eval locals b in
+        match (int_value a, int_value b) with
+        | Some a, Some b -> (
+            match op with
+            | CmpLt -> Z3.Arithmetic.mk_lt ctx a b
+            | CmpLe -> Z3.Arithmetic.mk_le ctx a b
+            | CmpEq -> Z3.Boolean.mk_eq ctx a b)
+        | _ ->
+            testable a;
+            testable b;
+            unknown ())
   in
   let constr_value mapping c =
     match constr_expr c mapping with
@@ -2242,6 +2588,11 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     | Error (Unknown_param x) when List.mem x fd.sg.exists ->
         raise (TypeError ("the return value doesn't determine " ^ x))
     | Error err -> raise (TypeError (show_dim_error err))
+  in
+  let local x locals =
+    match StringMap.find_opt x locals with
+    | Some v -> v
+    | None -> raise (TypeError ("unbound variable " ^ x))
   in
   (* kinds: the names annotations may use; mapping: their values. in a loop's
      body, the walk falls off the end, and gives the locals there *)
@@ -2324,20 +2675,13 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                every iteration: it starts from those shapes and restores them.
                what it assumes (asserts, unfoldings) holds only if it runs,
                so it's scoped *)
-            let inferred =
-              match !inference with Some inf -> inf.inferred | None -> []
-            in
+            let inferred = inferred_so_far () in
             Z3utils.scoped (fun () ->
                 let after = walk ~loop:true locals kinds mapping body in
                 List.iter
                   (fun (x, y) ->
-                    let find x l =
-                      match StringMap.find_opt x l with
-                      | Some v -> v
-                      | None -> raise (TypeError ("unbound variable " ^ x))
-                    in
-                    let before = here (fun () -> find x locals)
-                    and now = here (fun () -> find y after) in
+                    let before = here (fun () -> local x locals)
+                    and now = here (fun () -> local y after) in
                     if not (same_value before now) then
                       here (fun () ->
                           raise
@@ -2347,22 +2691,145 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                                    before the body, %s after"
                                   y (string_of_arg before) (string_of_arg now)))))
                   carried);
-            (* what the body inferred is a requires, which holds after it
-               too; the scope took it out of the solver *)
+            keep_inferred inferred;
+            walk ~loop locals kinds mapping rest
+        | For (x, start, stop, carried, body) ->
+            let ctx = Z3utils.ctx and zero = mk_int_numeral 0 in
+            let bound t =
+              with_relations (fun () ->
+                  here (fun () ->
+                      match eval locals t with
+                      | (LiteralInt _ | SymInt _ | Int) as v -> int_value v
+                      | v ->
+                          raise
+                            (TypeError
+                               ("range takes ints, got " ^ string_of_arg v))))
+            in
+            let first = bound start in
+            let last = bound stop in
+            (* the number of iterations *)
+            let count =
+              match (first, last) with
+              | Some a, Some b ->
+                  let n =
+                    Z3.Expr.simplify (Z3.Arithmetic.mk_sub ctx [ b; a ]) None
+                  in
+                  if Z3utils.prove (Z3.Arithmetic.mk_ge ctx n zero) then n
+                  else
+                    Z3.Boolean.mk_ite ctx
+                      (Z3.Arithmetic.mk_le ctx n zero)
+                      zero n
+              | _ -> Z3utils.mk_int (Z3utils.fresh_dim ())
+            in
+            (* the body in iteration i, where the carried locals have values.
+               None if there's no such iteration *)
+            let iteration i values f =
+              Z3utils.scoped (fun () ->
+                  Z3.Solver.add Z3utils.solver
+                    [
+                      Z3.Arithmetic.mk_le ctx zero i;
+                      Z3.Arithmetic.mk_lt ctx i count;
+                    ];
+                  if not (satisfiable ()) then None
+                  else
+                    let var =
+                      match first with
+                      | Some a ->
+                          SymInt
+                            (define_int ~label:x
+                               (Z3.Arithmetic.mk_add ctx [ a; i ]))
+                      | None -> Int
+                    in
+                    let locals =
+                      List.fold_left2
+                        (fun l (x, _) v -> StringMap.add x v l)
+                        locals carried values
+                    in
+                    let after =
+                      walk ~loop:true
+                        (StringMap.add x var locals)
+                        kinds mapping body
+                    in
+                    Some
+                      (f
+                         (List.map
+                            (fun (_, y) -> here (fun () -> local y after))
+                            carried)))
+            in
+            let inferred = inferred_so_far () in
+            let before =
+              List.map
+                (fun (x, _) -> expand_arg (here (fun () -> local x locals)))
+                carried
+            in
+            let amounts =
+              let rec ints v =
+                match v with
+                | Dimensions l ->
+                    List.filter_map
+                      (fun d ->
+                        if Z3utils.is_list_var d then None
+                        else Some (Z3utils.mk_int d))
+                      l
+                | Tuple l -> List.concat_map ints l
+                | Maybe v -> ints v
+                | v -> Option.to_list (int_value v)
+              in
+              List.concat_map (fun (_, v) -> ints v) (StringMap.bindings locals)
+            in
+            let change what y before now =
+              here (fun () ->
+                  raise
+                    (TypeError
+                       (Printf.sprintf
+                          "`%s` must keep its shape in the loop, or grow by \
+                           the same amount in each iteration: it's %s before \
+                           %s, %s after"
+                          y (string_of_arg before) what (string_of_arg now))))
+            in
+            (* the first iteration shows how each carried local changes *)
+            let grown =
+              iteration zero before (fun after ->
+                  List.map2
+                    (fun ((_, y), v) now ->
+                      match growth amounts v now with
+                      | Some f -> f
+                      | None -> change "the first iteration" y v now)
+                    (List.combine carried before)
+                    after)
+            in
             (match !inference with
-            | Some inf ->
-                List.iter
-                  (fun c ->
-                    if not (List.mem c inferred) then
-                      match
-                        List.find_opt
-                          (fun (_, c') -> c' = c)
-                          (inf.candidates @ inf.relations)
-                      with
-                      | Some (fact, _) -> Z3.Solver.add Z3utils.solver [ fact ]
-                      | None -> ())
-                  inf.inferred
+            | Some inf -> inf.inferred <- inferred
             | None -> ());
+            let locals =
+              match grown with
+              | None -> locals (* it never runs *)
+              | Some grown ->
+                  let at i = List.map (fun f -> f i) grown in
+                  (* checking iteration i, for any i, from the shapes it
+                     would start with, proves that they're right: iteration
+                     i + 1 starts with what it leaves *)
+                  let i = Z3utils.mk_int (Z3utils.fresh_dim ~label:"i" ()) in
+                  ignore
+                    (Z3utils.scoped (fun () ->
+                         let values = at i in
+                         iteration i values (fun after ->
+                             let next =
+                               at
+                                 (Z3.Arithmetic.mk_add ctx
+                                    [ i; mk_int_numeral 1 ])
+                             in
+                             List.iter2
+                               (fun ((_, y), v) (next, now) ->
+                                 if not (same_value next now) then
+                                   change "an iteration" y v now)
+                               (List.combine carried values)
+                               (List.combine next after))));
+                  keep_inferred inferred;
+                  List.fold_left2
+                    (fun l (x, _) v -> StringMap.add x v l)
+                    locals carried (at count)
+            in
             walk ~loop locals kinds mapping rest
         | LetAnnot (x, typ, t) ->
             let kinds =

@@ -37,6 +37,8 @@ let rec entry (j : Yojson.Safe.t) : entry =
   | `List [ `String "Sub"; a; b ] -> Sub (entry a, entry b)
   | `List [ `String "Mul"; a; b ] -> Mul (entry a, entry b)
   | `List [ `String "Div"; a; b ] -> Div (entry a, entry b)
+  | `List [ `String "Min"; a; b ] -> Min (entry a, entry b)
+  | `List [ `String "Max"; a; b ] -> Max (entry a, entry b)
   | `List [ `String "Spread"; a ] -> Spread (string a)
   | `List [ `String "Broadcast"; a ] -> Broadcast (string a)
   | `List [ `String "BroadcastDim"; x ] -> BroadcastDim (string x)
@@ -122,7 +124,23 @@ let rec term (j : Yojson.Safe.t) : term =
               j
       in
       Slice (term t, list item items)
+  | `List [ `String "If"; c; a; b ] -> If (cond c, term a, term b)
   | j -> bad "a term" j
+
+and cond (j : Yojson.Safe.t) : cond =
+  match j with
+  | `List [ `String "Lt"; a; b ] -> Cmp (CmpLt, term a, term b)
+  | `List [ `String "Le"; a; b ] -> Cmp (CmpLe, term a, term b)
+  | `List [ `String "Eq"; a; b ] -> Cmp (CmpEq, term a, term b)
+  | `List [ `String "Not"; c ] -> Not (cond c)
+  | `List [ `String "And"; cs ] -> And (list cond cs)
+  | `List [ `String "Or"; cs ] -> Or (list cond cs)
+  | `List [ `String "Unknown"; ts ] -> Unknown (list term ts)
+  | j -> bad "a condition" j
+
+let carried_local : Yojson.Safe.t -> string * string = function
+  | `List [ a; b ] -> (string a, string b)
+  | j -> bad "a pair [local before, local after]" j
 
 let rec stmt (j : Yojson.Safe.t) : stmt =
   match j with
@@ -132,11 +150,14 @@ let rec stmt (j : Yojson.Safe.t) : stmt =
   | `List [ `String "Unpack"; xs; t ] -> Unpack (list string xs, term t)
   | `List [ `String "Assume"; c ] -> Assume (constr c)
   | `List [ `String "Loop"; carried; body ] ->
-      let pair = function
-        | `List [ a; b ] -> (string a, string b)
-        | j -> bad "a pair [local before, local after]" j
-      in
-      Loop (list pair carried, list stmt body)
+      Loop (list carried_local carried, list stmt body)
+  | `List [ `String "For"; x; start; stop; carried; body ] ->
+      For
+        ( string x,
+          term start,
+          term stop,
+          list carried_local carried,
+          list stmt body )
   | `List [ `String "At"; line; text; s ] -> At (int line, string text, stmt s)
   | j -> bad "a statement" j
 

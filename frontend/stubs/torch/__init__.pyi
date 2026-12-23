@@ -4,7 +4,8 @@
 #   - a shape may name an int parameter, e.g. "*drop(A,dim)" for sum's dim
 #   - list functions: *drop(A,i), *keep(A,i), *permute(A,i,j), *swap(A,i,j),
 #     *setat(A,i,d), *insertat(A,i,d), *broadcast(A,B), and prod(A), rank(A),
-#     A[i] (one dim) in arithmetic
+#     A[i] (one dim), min(m,n) and max(m,n) in arithmetic. in a parameter,
+#     *setat(A,i,n) binds a new n to the dim there
 #   - Dim["expr"] is an int equal to a dim expression
 #   - Shape["*S"] is a tuple of ints used as a shape; *size: Shape["*S"]
 #     collects int arguments, so zeros(n, d) and zeros((n, d)) both work. one
@@ -20,7 +21,7 @@
 
 from typing import Literal, Optional, overload
 
-from jaxtyping import Shaped
+from jaxtyping import Float, Int, Shaped
 from shapecheck.stubs import Dim, Shape
 
 # ---- values that aren't shapes ----
@@ -220,6 +221,47 @@ def flatten(input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "prod(A)"]: ...
 def flatten(input: Shaped[Tensor, "b *A"], start_dim: Literal[1]) -> Shaped[Tensor, "b prod(A)"]: ...
 def unsqueeze(input: Shaped[Tensor, "*A"], dim: int) -> Shaped[Tensor, "*insertat(A,dim,1)"]: ...
 def transpose(input: Shaped[Tensor, "*A"], dim0: int, dim1: int) -> Shaped[Tensor, "*swap(A,dim0,dim1)"]: ...
+
+# ---- joining: one overload per number of arrays ----
+
+# the arrays only differ in the dim joined: *setat(A,dim,n) for a new n is A
+# with any size there
+@overload
+def cat(tensors: tuple[Shaped[Tensor, "*A"]], dim: int = 0) -> Shaped[Tensor, "*setat(A,dim,A[dim])"]: ...
+@overload
+def cat(tensors: tuple[Shaped[Tensor, "*A"], Shaped[Tensor, "*setat(A,dim,n)"]], dim: int = 0) -> Shaped[Tensor, "*setat(A,dim,A[dim]+n)"]: ...
+@overload
+def cat(tensors: tuple[Shaped[Tensor, "*A"], Shaped[Tensor, "*setat(A,dim,n)"], Shaped[Tensor, "*setat(A,dim,m)"]], dim: int = 0) -> Shaped[Tensor, "*setat(A,dim,A[dim]+n+m)"]: ...
+@overload
+def cat(tensors: tuple[Shaped[Tensor, "*A"], Shaped[Tensor, "*setat(A,dim,n)"], Shaped[Tensor, "*setat(A,dim,m)"], Shaped[Tensor, "*setat(A,dim,p)"]], dim: int = 0) -> Shaped[Tensor, "*setat(A,dim,A[dim]+n+m+p)"]: ...
+# a new dim, one entry per array, which all have the same shape
+@overload
+def stack(tensors: tuple[Shaped[Tensor, "*A"]], dim: int = 0) -> Shaped[Tensor, "*insertat(A,dim,1)"]: ...
+@overload
+def stack(tensors: tuple[Shaped[Tensor, "*A"], Shaped[Tensor, "*A"]], dim: int = 0) -> Shaped[Tensor, "*insertat(A,dim,2)"]: ...
+@overload
+def stack(tensors: tuple[Shaped[Tensor, "*A"], Shaped[Tensor, "*A"], Shaped[Tensor, "*A"]], dim: int = 0) -> Shaped[Tensor, "*insertat(A,dim,3)"]: ...
+@overload
+def stack(tensors: tuple[Shaped[Tensor, "*A"], Shaped[Tensor, "*A"], Shaped[Tensor, "*A"], Shaped[Tensor, "*A"]], dim: int = 0) -> Shaped[Tensor, "*insertat(A,dim,4)"]: ...
+
+# ---- sampling ----
+
+# the k largest values along dim, and their indices
+def topk(input: Shaped[Tensor, "*A"], k: int, dim: int = -1, largest: bool = True, sorted: bool = True) -> tuple[Shaped[Tensor, "*setat(A,dim,k)"], Shaped[Tensor, "*setat(A,dim,k)"]]:
+    assert 0 <= k and k <= A[dim]
+# without replacement, there must be enough entries to draw
+@overload
+def multinomial(input: Float[Tensor, "d"], num_samples: int, replacement: Literal[False] = False) -> Int[Tensor, "num_samples"]:
+    assert 1 <= num_samples and num_samples <= d
+@overload
+def multinomial(input: Float[Tensor, "b d"], num_samples: int, replacement: Literal[False] = False) -> Int[Tensor, "b num_samples"]:
+    assert 1 <= num_samples and num_samples <= d
+@overload
+def multinomial(input: Float[Tensor, "d"], num_samples: int, replacement: Literal[True]) -> Int[Tensor, "num_samples"]:
+    assert 1 <= num_samples and 1 <= d
+@overload
+def multinomial(input: Float[Tensor, "b d"], num_samples: int, replacement: Literal[True]) -> Int[Tensor, "b num_samples"]:
+    assert 1 <= num_samples and 1 <= d
 
 # ---- products ----
 

@@ -1487,3 +1487,104 @@ let () =
       match check_signature (sg ([ ("x", TypeOptional (arr [])) ], arr [])) with
       | () -> false
       | exception KindError _ -> true)
+
+(* ---- loops over a range, and conditionals ---- *)
+
+let () =
+  let check ?(name = "f") params ret body =
+    check_fundef
+      (( "append",
+         Sig
+           (sg
+              ( [ ("X", arr [ Id "t"; Spread "R" ]); ("k", TypeInt) ],
+                arr [ Add (Id "t", Id "k"); Spread "R" ] )) )
+      :: ( "cat",
+           Sig
+             (sg
+                ( [
+                    ("dim", TypeInt);
+                    ("X", arr [ Spread "A" ]);
+                    ("Y", arr [ SetAt ("A", [ Left "dim" ], Id "n") ]);
+                  ],
+                  arr
+                    [
+                      SetAt
+                        ( "A",
+                          [ Left "dim" ],
+                          Add (Index ("A", Left "dim"), Id "n") );
+                    ] )) )
+      :: env)
+      (def name params ret body)
+  in
+  let ok name params ret body =
+    expect name (fun () ->
+        match check params ret body with
+        | () -> true
+        | exception TypeError m ->
+            print_endline ("  unexpected error: " ^ m);
+            false)
+  and bad name params ret body msg =
+    expect name (fun () ->
+        match check params ret body with
+        | () -> false
+        | exception TypeError m ->
+            contains m msg
+            ||
+            (print_endline ("  wrong error: " ^ m);
+             false))
+  in
+  let x = ("x", arr [ Id "t"; Id "d" ]) and n = ("n", TypeInt) in
+  let grow k =
+    [
+      For
+        ( "i",
+          Lit 0,
+          var "n",
+          [ ("x", "x") ],
+          [ Let ("x", call "append" [ var "x"; k ]) ] );
+      Return (var "x");
+    ]
+  in
+  let t_plus e = arr [ Add (Id "t", e); Id "d" ] in
+  ok "a dim grows by one each iteration" [ x; n ]
+    (t_plus (Max (Int 0, Id "n")))
+    (grow (Lit 1));
+  bad "the range may be empty" [ x; n ] (t_plus (Id "n")) (grow (Lit 1))
+    "expected t + n";
+  ok "it grows by an int from before the loop"
+    [ x; n; ("k", TypeInt) ]
+    (t_plus (Mul (Max (Int 0, Id "n"), Id "k")))
+    (Assume (Le (Int 0, Id "k")) :: grow (var "k"));
+  bad "not by one that changes" [ x; n ] (t_plus (Id "n"))
+    (grow (var "i"))
+    "must keep its shape in the loop, or grow by the same amount";
+  ok "SetAt binds a new dim in a parameter"
+    [ x; ("y", arr [ Id "t"; Id "e" ]) ]
+    (arr [ Id "t"; Add (Id "d", Id "e") ])
+    [ Return (call "cat" [ Lit 1; var "x"; var "y" ]) ];
+  bad "and the other dims must match"
+    [ x; ("y", arr [ Id "s"; Id "e" ]) ]
+    (arr [ Id "t"; Add (Id "d", Id "e") ])
+    [ Return (call "cat" [ Lit 1; var "x"; var "y" ]) ]
+    "expected SetAt(A, [dim], n)";
+  let le a b = Cmp (CmpLe, a, b) in
+  let crop c =
+    [
+      Assume (Le (Int 0, Id "n"));
+      Return
+        (If (c, Slice (var "x", [ Range (None, Some (var "n"), None) ]), var "x"));
+    ]
+  in
+  ok "a branch may use its test, and the result is whichever ran"
+    [ ("x", arr [ Id "t" ]); ("t'", IntExpr (Id "t")); n ]
+    (arr [ Min (Id "n", Id "t") ])
+    (crop (le (var "n") (var "t'")));
+  bad "an unknown test tells it nothing"
+    [ ("x", arr [ Id "t" ]); ("p", arr []); n ]
+    (arr [ Min (Id "n", Id "t") ])
+    (crop (Unknown [ var "p" ]))
+    "expected min(n, t)";
+  bad "a test of an array isn't one bool" [ x; n ]
+    (arr [ Id "t"; Id "d" ])
+    [ Return (If (Unknown [ var "x" ], var "x", var "x")) ]
+    "a condition must be a single value"

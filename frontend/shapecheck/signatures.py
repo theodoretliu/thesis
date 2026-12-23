@@ -22,7 +22,8 @@ None parameter isn't in that signature at all. Stubs may have them too.
 Stubs follow the checker's own conventions: a shape may name an int
 parameter (sum's `dim`), Dim["..."] is an int equal to a dim expression,
 Shape["*S"] is a tuple of ints used as a shape, and asserts in the body are
-preconditions, or postconditions when they mention an existential.
+preconditions, or postconditions when they mention an existential. A tuple
+parameter takes a tuple or list of as many arrays, as cat's does.
 """
 
 from __future__ import annotations
@@ -77,6 +78,9 @@ class Param:
     config: Any = None  # a config class: passed as its ints and flags, named by field
     # a kind of value that isn't a shape, e.g. torch.device: bound, not passed
     value: str | None = None
+    # stubs: a parameter that takes a tuple or list of this many arrays, like
+    # cat's, passed as that many arguments
+    items: int | None = None
 
 
 @dataclass
@@ -190,6 +194,13 @@ def typ_of_ast(ann: ast.expr, scope: Scope, binding: bool, what: str) -> tuple[J
             raise FrontendError(f"can't parse Dim[{arg.value!r}] on {what}", ann) from None
         return ir.IntExpr(arith(node, scope)), False
     raise FrontendError(f"unsupported annotation `{ast.unparse(ann)}` on {what}", ann)
+
+
+def tuple_elements(ann: ast.expr | None) -> list[ast.expr] | None:
+    """The types in tuple[T, U, ...], if the annotation is one."""
+    if isinstance(ann, ast.Subscript) and last_name(ann.value) in ("tuple", "Tuple"):
+        return list(ann.slice.elts) if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+    return None
 
 
 def is_none(node: ast.expr) -> bool:
@@ -429,6 +440,14 @@ def build_signature(
         if arg.arg in nones:
             # None here: not a parameter of this signature, so its shape binds nothing
             params.append(Param(arg.arg, arg.arg, kind, default_value, False, optional))
+            continue
+        elts = tuple_elements(ann) if stub else None
+        if elts is not None:
+            # tensors: tuple[T, U] is an array parameter for each
+            params.append(Param(arg.arg, arg.arg, kind, default_value, False, items=len(elts)))
+            for i, elt in enumerate(elts):
+                typ, _ = typ_of(elt, scope, True, what)
+                ir_params.append([f"{arg.arg}[{i}]", typ])
             continue
         try:
             typ, shape = typ_of(ann, scope, True, what)

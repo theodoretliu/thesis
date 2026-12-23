@@ -2,10 +2,12 @@
 
 Every top-level function with an annotation is checked, and so is every
 annotated method of an nn.Module subclass. A body must be straight-line code:
-assignments (plain, annotated, unpacking a tuple, or into a slice), asserts,
-and a return. The exceptions are `if`s on whether a local is None or on a
-flag, decided in each case, and loops over an nn.ModuleList, whose body is
-checked once.
+assignments (plain, annotated, unpacking a tuple, into a slice, or through a
+mask), asserts, and a return. The exceptions are `if`s on whether a local is
+None or on a flag, decided in each case, loops over an nn.ModuleList, whose
+body is checked once, and loops over a range, whose body may also grow a dim
+by the same amount each time. `a if n > k else b` may test values only known
+at run time.
 Calls resolve to user functions (in any order, through their signatures) or
 stubs; operators desugar to the stub module `operator` (x @ w is
 operator.matmul), methods and properties to the stub classes (x.sum(-1) is
@@ -386,6 +388,10 @@ MODULE_DICT_FORM = "`nn.ModuleDict(dict(name=Module(...), ...))`"
 # evaluated without one
 DICT_SELF = "(dict)"
 DATACLASS = "dataclasses.dataclass"
+# decorators that don't change what a function returns
+DECORATORS = {
+    "torch.no_grad", "torch.enable_grad", "torch.inference_mode", "jaxtyping.jaxtyped",
+}  # fmt: skip
 
 
 @dataclass
@@ -452,6 +458,10 @@ class Unstated(Exception):
     """Part of an assert the checker can't state, so it's dropped."""
 
 
+class NotStatic(FrontendError):
+    """A test whose value isn't known in each variant and case."""
+
+
 class NeedFlag(Exception):
     """A flag the case being translated has no value for: the body is
     translated again for each value."""
@@ -485,6 +495,7 @@ class Translator:
         self.configs: dict[str, ConfigClass] = {}  # user config classes
         self.nones: set[str] = set()  # locals that are None here
         self.value_locals: dict[str, str] = {}  # locals that aren't shapes, e.g. a torch.device
+        self.masks: set[str] = set()  # locals known to be boolean arrays
         self.after_loop: set[str] = set()  # names bound only inside a loop's body
         self.owners: dict[str, str] = {}  # a checker function's Python function
         self.cls: ModuleClass | None = None  # the class of the method translated
@@ -789,10 +800,15 @@ class Translator:
         self.classes[node.name] = cls
         for m in methods:
             key = f"{node.name}.{m.name}"
-            if m.decorator_list:
+            unknown = [d for d in m.decorator_list if not self.is_transparent(d)]
+            if unknown:
                 if annotated(m):
                     self.errors.append(
-                        Error(m.lineno, key, "decorated methods aren't supported yet")
+                        Error(
+                            m.lineno,
+                            key,
+                            f"the decorator `@{ast.unparse(unknown[0])}` isn't supported yet",
+                        )
                     )
                 continue
             # an __init__ with nothing to annotate is checked too
@@ -807,6 +823,11 @@ class Translator:
             else:
                 self.functions.pop(key, None)
                 self.unannotated.add(key)
+
+    def is_transparent(self, d: ast.expr) -> bool:
+        """Whether a decorator is one that doesn't change what a function
+        returns, like @torch.no_grad()."""
+        return self.qualname(d.func if isinstance(d, ast.Call) else d) in DECORATORS
 
     def instance_dims(self, cls: ModuleClass, init: ast.FunctionDef | None) -> None:
         """cls's instance dims: the int parameters of __init__, and the int
@@ -1252,6 +1273,7 @@ class Translator:
         }
         self.nones = set(v.nones)
         self.value_locals = {}
+        self.masks = {a.arg for a in all_args(f.node) if is_bool_array(a.annotation)}
         self.after_loop = set()
         self.sig = case.sig
         self.case = case.flags
@@ -1331,6 +1353,8 @@ class Translator:
             and f.id == name
             and not self.is_local(name)
             and name not in self.functions
+            and name not in self.unannotated
+            and name not in self.aliases
         )
 
     def printed(self, e: ast.Call) -> list[Json]:
@@ -1352,15 +1376,17 @@ class Translator:
         return out
 
     def loop(self, s: ast.For) -> Json:
-        """for layer in self.layers:, over an nn.ModuleList. The body is
-        translated once, with layer as the list's instance, and each local it
-        reassigns must keep its shape: that's the loop's invariant, so one
-        check covers any number of iterations."""
-        inst = self.list_instance(s.iter)
-        if inst is None:
+        """for layer in self.layers:, over an nn.ModuleList, or for i in
+        range(n):. The body is translated once, with layer as the list's
+        instance, and each local it reassigns must keep its shape: that's the
+        loop's invariant, so one check covers any number of iterations. In a
+        loop over a range, it may also grow by the same amount in each."""
+        bounds = self.range_bounds(s.iter)
+        inst = None if bounds else self.list_instance(s.iter)
+        if inst is None and bounds is None:
             raise FrontendError(
-                "`for` is only supported over an nn.ModuleList attribute, e.g. "
-                f"`for layer in self.layers:`: `{self.text(s)}`",
+                "`for` is only supported over a range, or over an nn.ModuleList attribute, "
+                f"e.g. `for layer in self.layers:`: `{self.text(s)}`",
                 s,
             )
         if s.orelse:
@@ -1372,6 +1398,7 @@ class Translator:
         configs_before = dict(self.config_locals)
         nones_before = set(self.nones)
         values_before = dict(self.value_locals)
+        masks_before = set(self.masks)
         assigned = {
             n.id
             for stmt in s.body
@@ -1382,9 +1409,12 @@ class Translator:
         if modules:
             raise FrontendError(f"the loop can't reassign the module `{modules[0]}`", s)
         target = s.target.id
-        self.assign(target)
-        del self.locals[target]
-        self.module_locals[target] = inst
+        # a mask the body reassigns may not be one from the second iteration
+        self.masks -= assigned
+        var = self.assign(target)
+        if inst is not None:
+            del self.locals[target]
+            self.module_locals[target] = inst
         body, returned = self.block(s.body)
         if returned:
             raise FrontendError("`return` inside a loop isn't supported", s)
@@ -1398,13 +1428,71 @@ class Translator:
         # hold anything, so they're dropped
         self.locals, self.module_locals, self.nones = locals_before, modules_before, nones_before
         self.config_locals, self.value_locals = configs_before, values_before
+        self.masks = masks_before - assigned
         for name in (assigned | {target}) - set(carried):
             self.locals.pop(name, None)
             self.module_locals.pop(name, None)
             self.nones.discard(name)
             self.value_locals.pop(name, None)
             self.after_loop.add(name)
+        if bounds is not None:
+            return ir.For(var, *bounds, pairs, body)
         return ir.Loop(pairs, body)
+
+    def range_bounds(self, e: ast.expr) -> tuple[Json, Json] | None:
+        """The terms for a and b in range(a, b), or 0 and n in range(n)."""
+        if not (isinstance(e, ast.Call) and self.is_builtin(e.func, "range")):
+            return None
+        if e.keywords or not 1 <= len(e.args) <= 2:
+            raise FrontendError(
+                f"only `range(n)` and `range(a, b)` are supported: `{self.text(e)}`", e
+            )
+        terms = [self.term(a) for a in e.args]
+        return (ir.Lit(0), terms[0]) if len(terms) == 1 else (terms[0], terms[1])
+
+    def condition(self, test: ast.expr) -> bool | Json:
+        """A conditional's test: its value, if it's known in each variant and
+        case (see static_test), or else its IR. A comparison of ints is a fact
+        its branches may use, and any other test is Unknown."""
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            c = self.condition(test.operand)
+            return (not c) if isinstance(c, bool) else ir.Not(c)
+        if isinstance(test, ast.BoolOp):
+            stop = isinstance(test.op, ast.Or)
+            out = []
+            for v in test.values:
+                c = self.condition(v)
+                if c is stop:
+                    # what's after it isn't evaluated, and it decides the test
+                    # unless an earlier operand does, the same way
+                    if not out:
+                        return stop
+                    out.append(ir.Or([]) if not stop else ir.And([]))
+                    break
+                if not isinstance(c, bool):
+                    out.append(c)
+            if not out:
+                return not stop
+            return out[0] if len(out) == 1 else ir.Or(out) if stop else ir.And(out)
+        try:
+            return self.static_test(test, test, "a test")
+        except NotStatic:
+            pass
+        if isinstance(test, ast.Compare) and all(type(op) in COMPARISONS for op in test.ops):
+            terms = [self.term(x) for x in [test.left, *test.comparators]]
+            cs = []
+            for op, a, b in zip(test.ops, terms, terms[1:]):
+                if isinstance(op, (ast.Gt, ast.GtE)):
+                    a, b = b, a
+                if isinstance(op, (ast.Lt, ast.Gt)):
+                    cs.append(ir.Compare("Lt", a, b))
+                elif isinstance(op, (ast.LtE, ast.GtE)):
+                    cs.append(ir.Compare("Le", a, b))
+                else:
+                    c = ir.Compare("Eq", a, b)
+                    cs.append(c if isinstance(op, ast.Eq) else ir.Not(c))
+            return cs[0] if len(cs) == 1 else ir.And(cs)
+        return ir.Unknown([self.term(test)])
 
     def static_test(self, test: ast.expr, node: ast.AST, what: str) -> bool:
         """The value of a test that's known in each variant and case: on
@@ -1438,7 +1526,7 @@ class Translator:
         value = self.flag_value(test)
         if value is not None:
             return value
-        raise FrontendError(
+        raise NotStatic(
             f"{what} isn't supported yet, except on whether variables are None "
             "(`x is None`, `x is not None`) and on flags (a bool parameter of `__init__`, "
             f"or an attribute it sets to one or to `hasattr(...)`): `{self.text(node)}`",
@@ -1609,7 +1697,9 @@ class Translator:
         if isinstance(e, ast.Name):
             return e.id in self.nones
         if isinstance(e, ast.IfExp):
-            taken = self.static_test(e.test, e, "a conditional expression")
+            taken = self.condition(e.test)
+            if not isinstance(taken, bool):
+                return False
             return self.static_none(e.body if taken else e.orelse)
         if isinstance(e, ast.Attribute):
             base = self.field_of(e)
@@ -1735,7 +1825,11 @@ class Translator:
                 self.value_locals[target.id] = kind
                 return None
             t = self.term(s.value)
-            return ir.Let(self.assign(target.id), t)
+            mask = self.is_mask(s.value)
+            name = self.assign(target.id)
+            if mask:
+                self.masks.add(target.id)
+            return ir.Let(name, t)
         if isinstance(s, ast.AnnAssign):
             if (
                 isinstance(s.target, ast.Attribute)
@@ -1799,6 +1893,7 @@ class Translator:
 
     def assign(self, name: str) -> str:
         self.nones.discard(name)
+        self.masks.discard(name)
         self.value_locals.pop(name, None)
         self.after_loop.discard(name)
         self.module_locals.pop(name, None)
@@ -1950,8 +2045,10 @@ class Translator:
         if isinstance(e, ast.Attribute):
             return self.attribute(e)
         if isinstance(e, ast.IfExp):
-            test = self.static_test(e.test, e, "a conditional expression")
-            return self.term(e.body if test else e.orelse)
+            test = self.condition(e.test)
+            if isinstance(test, bool):
+                return self.term(e.body if test else e.orelse)
+            return ir.If(test, self.term(e.body), self.term(e.orelse))
         if isinstance(e, ast.Tuple):
             if any(isinstance(x, ast.Starred) for x in e.elts):
                 raise FrontendError("starred items in tuples aren't supported", e)
@@ -1992,14 +2089,37 @@ class Translator:
 
     def set_slice(self, target: ast.Subscript, value: ast.expr, s: ast.stmt) -> Json:
         """x[a:b] = value, which assigns into x in place: the value must
-        broadcast to the slice, and x keeps its shape."""
+        broadcast to the slice, and x keeps its shape. x[mask] = value sets
+        x where a boolean array is true, which must have x's leading dims."""
         if not (isinstance(target.value, ast.Name) and target.value.id in self.locals):
             raise FrontendError("only slices of local variables can be assigned", target)
+        if self.is_mask(target.slice):
+            callee = self.stubs.functions.get("operator.setmask")
+            if callee is None:
+                raise FrontendError("no stub for mask assignment (operator.setmask)", s)
+            t = self.stub_call(callee, [target.slice, target.value, value], {}, s)
+            return ir.Let(f"({self.text(target)})", t)
         callee = self.stubs.functions.get("operator.setitem")
         if callee is None:
             raise FrontendError("no stub for slice assignment (operator.setitem)", s)
         t = self.stub_call(callee, [("target", self.subscript(target)), value], {}, s)
         return ir.Let(f"({self.text(target)})", t)
+
+    def is_mask(self, e: ast.expr) -> bool:
+        """Whether e is a boolean array: a comparison, a parameter annotated
+        Bool[...], a local assigned one, or ~, & or | of those. The checker
+        doesn't know dtypes, and x[i] means something else for ints."""
+        if isinstance(e, ast.Compare):
+            return len(e.ops) == 1 and type(e.ops[0]) in COMPARISONS
+        if isinstance(e, ast.UnaryOp):
+            return isinstance(e.op, ast.Invert) and self.is_mask(e.operand)
+        if isinstance(e, ast.BinOp):
+            return (
+                isinstance(e.op, (ast.BitAnd, ast.BitOr, ast.BitXor))
+                and self.is_mask(e.left)
+                and self.is_mask(e.right)
+            )
+        return isinstance(e, ast.Name) and e.id in self.masks
 
     def qualname(self, e: ast.expr) -> str | None:
         """The qualified name an expression like F.relu or torch.nn.functional
@@ -2044,6 +2164,10 @@ class Translator:
             if callee is None:
                 raise FrontendError(f"no stub for `{q}`", e)
             return self.stub_call(callee, args, keywords, e)
+        if isinstance(f, ast.Name) and self.is_builtin(f, f.id):
+            callee = self.stubs.functions.get(f"builtins.{f.id}")
+            if callee is not None:
+                return self.stub_call(callee, args, keywords, e)
         if self.is_builtin(f, "float"):
             # float("-inf"), float(1): a float, which broadcasts like a 0-d array
             if not (len(e.args) == 1 and not e.keywords and isinstance(e.args[0], ast.Constant)):
@@ -2211,7 +2335,13 @@ class Translator:
             ov, own = callee.overloads[i], nones_of(i, terms)
             sigs.append(ov.variants[frozenset(own)] if own else ov.sig)
         self.env[key] = sigs
-        passed = [t for t in bound[0][1] if t is not NONE and t is not OPAQUE]
+        i, terms = bound[0]
+        passed: list[Json] = []
+        for p, t in zip(callee.overloads[i].params, terms):
+            if p.items is not None:
+                passed += t  # one argument for each array
+            elif t is not NONE and t is not OPAQUE:
+                passed.append(t)
         return ir.Call(key, list(prefix) + passed)
 
     def bind(
@@ -2271,6 +2401,13 @@ class Translator:
             and not self.is_shape(a)
         ):
             raise BindError(f"`{p.name}` takes a tuple of ints")
+        if p.items is not None:
+            # overloads differ in how many arrays they take
+            if isinstance(a, tuple) or not isinstance(a, (ast.Tuple, ast.List)):
+                raise BindError(f"`{p.name}` takes a tuple or list of arrays, written out")
+            if len(a.elts) != p.items or any(isinstance(x, ast.Starred) for x in a.elts):
+                raise BindError(f"`{p.name}` takes {p.items}, and {len(a.elts)} are given")
+            return lambda: [self.term(x) for x in a.elts]
         if isinstance(a, ast.Tuple) and not p.shape:
             raise BindError("a tuple isn't expected here")
         return lambda: self.arg_term(a, p)
@@ -2466,10 +2603,19 @@ def is_super_init(s: ast.stmt) -> bool:
     )
 
 
-def annotated(fn: ast.FunctionDef) -> bool:
+def all_args(fn: ast.FunctionDef) -> list[ast.arg]:
     a = fn.args
     args = a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg]
-    return fn.returns is not None or any(x is not None and x.annotation is not None for x in args)
+    return [x for x in args if x is not None]
+
+
+def annotated(fn: ast.FunctionDef) -> bool:
+    return fn.returns is not None or any(x.annotation is not None for x in all_args(fn))
+
+
+def is_bool_array(ann: ast.expr | None) -> bool:
+    """Whether an annotation is Bool[...]."""
+    return isinstance(ann, ast.Subscript) and last(ann.value) == "Bool"
 
 
 def is_docstring(s: ast.stmt) -> bool:

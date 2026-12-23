@@ -4,7 +4,7 @@
 
 from typing import overload
 
-from jaxtyping import Shaped
+from jaxtyping import Bool, Shaped
 from shapecheck.stubs import Dim
 from torch import Tensor
 
@@ -166,3 +166,8 @@ def invert(a: int) -> Dim["-a-1"]: ...
 def setitem(target: Shaped[Tensor, "*A"], value: Shaped[Tensor, "*#A"]) -> None: ...
 @overload
 def setitem(target: Shaped[Tensor, "*A"], value: int) -> None: ...
+
+# x[mask] = v sets x where a boolean array is true. the mask has x's leading
+# dims exactly: it doesn't broadcast. only a single value is supported, since
+# an array would need as many entries as the mask has true ones
+def setmask(mask: Bool[Tensor, "*A"], target: Shaped[Tensor, "*A *B"], value: float) -> None: ...

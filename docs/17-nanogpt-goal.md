@@ -24,16 +24,13 @@ uvx --python 3.12 --with torch --with numpy --with jaxtyping --with beartype \
 
 **The spec** is `frontend/tests/test_gpt_goal.py`:
 
-- `test_goal` checks that all 11 annotated methods check. It's an expected failure until milestone 5.
+- `test_goal` checks that all 11 annotated methods check. It was an expected failure until milestone 5.
 - `test_progress` is a ratchet over `PASSING`. It fails if a method stops checking, or if one starts
   checking and isn't recorded.
 
-**Progress:** 10 of 11. Milestone 1 is done ([18-configs.md](18-configs.md)): `MLP` and `Block` check.
-Milestone 2 is done ([19-flags.md](19-flags.md)): `LayerNorm` and `CausalSelfAttention.__init__` check.
-Milestone 3 is done ([20-causal-attention.md](20-causal-attention.md)): `CausalSelfAttention.forward`
-checks, and it and `Block.forward` infer `t <= block_size`. Milestone 4 is done
-([21-the-model.md](21-the-model.md)): `GPT.__init__` and `GPT.forward` check, and `forward` proves
-`t <= block_size` from its assert.
+**Progress:** done, 11 of 11. Each milestone has a doc: configs ([18-configs.md](18-configs.md)), flags
+([19-flags.md](19-flags.md)), causal attention ([20-causal-attention.md](20-causal-attention.md)), the model
+([21-the-model.md](21-the-model.md)) and generation ([22-generation.md](22-generation.md)).
 
 ## What's missing
 
@@ -115,7 +112,7 @@ doc, as the Transformer's did.
 | 2. Flags (done) | N4 in `__init__`, N5, and `nn.Parameter`, `x.shape`, `F.layer_norm`, `hasattr`, `print` | `LayerNorm`, `CausalSelfAttention.__init__` (3) |
 | 3. Causal attention (done) | N2, N3, N4 in bodies, N9's `float`, N12, and `F.scaled_dot_product_attention`, `Tensor.split` | `CausalSelfAttention.forward` (1) |
 | 4. The model (done) | N6, N7, N8, N9, N11, and `nn.ModuleDict`, `arange`'s keywords, `cross_entropy`'s `ignore_index` | `GPT.__init__`, `GPT.forward` (2) |
-| 5. Generation | N10, N13, and `topk`, `multinomial`, `cat`, `min` | `GPT.generate` (1) |
+| 5. Generation (done) | N10, N13, and `topk`, `multinomial`, `cat`, `min` | `GPT.generate` (1) |
 
 Milestone 1 made a config's `int` fields instance dims, and its flags parameters of `__init__` only
 ([18-configs.md](18-configs.md)). Milestone 2 checks flags per case (decision 5), with one signature for

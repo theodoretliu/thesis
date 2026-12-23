@@ -140,8 +140,17 @@ Bodies must be straight-line code, apart from `if`s that are decided statically 
   with as many entries, so `x[:, [-1], :]` is the last position with its dim. Both must be in range. Only
   one list is supported, and not with ints, since torch's advanced indexing would move the dims.
 
+- `a if test else b`, where the test isn't known until the code runs. Each branch is checked given what the
+  test says about ints, and the result is whichever ran: `x if x.size(1) <= k else x[:, -k:]` has
+  `t if t <= k else k` columns. Any other test (a float's sign, a one-element tensor) says nothing.
+- `for i in range(n):` and `range(a, b)`. A local the body reassigns must keep its shape or grow by the
+  same amount in each iteration, so `idx = torch.cat((idx, next), dim=1)` leaves `t + max(0, n)` columns.
+- `x[mask] = v` sets `x` where a boolean array is true. A mask is a comparison, a `Bool[...]` parameter, a
+  local assigned one, or `~`, `&`, `|` of those, and its dims must be `x`'s leading ones.
+- `min` and `max` of two ints, and `@torch.no_grad()` and `@torch.inference_mode()` on a method.
+
 Anything else gets an explicit error, and the rest of the file is still checked. That covers other control
-flow, augmented assignment (`x += y`), indexing with `None`, `...` or a mask, `x.shape` as a value,
+flow, augmented assignment (`x += y`), indexing with `None` or `...`, reading through a mask, `x.shape` as a value,
 lambdas, and module-level values.
 
 ## Optional parameters
@@ -334,8 +343,11 @@ same syntax as user code, plus what library signatures need and jaxtyping can't 
 - A shape may name an int parameter: `def sum(self: Shaped[Tensor, "*A"], dim: int) -> Shaped[Tensor,
   "*drop(A,dim)"]`.
 - List functions: `*drop(A,i)`, `*keep(A,i)`, `*permute(A,i,j)`, `*swap(A,i,j)`, `*setat(A,i,d)`,
-  `*insertat(A,i,d)`, `*broadcast(A,B)`. Inside arithmetic, `prod(A)`, `rank(A)`, and `A[i]` (one dim, e.g.
-  `-> Dim["A[dim]"]` for `x.size(dim)`).
+  `*insertat(A,i,d)`, `*broadcast(A,B)`. Inside arithmetic, `prod(A)`, `rank(A)`, `min(m,n)`, `max(m,n)`, and
+  `A[i]` (one dim, e.g. `-> Dim["A[dim]"]` for `x.size(dim)`). In a parameter, `*setat(A,i,n)` for a new `n`
+  is `A` with any dim at `i`, which `n` is bound to.
+- A parameter `tensors: tuple[T, U]` takes a tuple or list of as many arrays, written out in the call.
+  `torch.cat` and `torch.stack` have an overload per count, 1 to 4.
 - `Dim["expr"]` is an int equal to a dim expression, e.g. `-> Dim["rank(A)"]` for `x.dim()`.
 - `Shape["*S"]` is a tuple of ints used as a shape. As `*size: Shape["*S"]` it collects int arguments, so
   `torch.zeros(n, d)` and `torch.zeros((n, d))` both work. One entry may be `-1` if an equation the stub
@@ -384,7 +396,7 @@ The JSON mirrors the OCaml types in `checker/src/typing.ml`. Each value is a lis
 constructor's name. `checker/bin/ir_json.ml` decodes it.
 
 ```
-entry  ["Id", n] ["Int", i] ["Add"|"Sub"|"Mul"|"Div", e, e] ["Spread", A] ["Broadcast", A]
+entry  ["Id", n] ["Int", i] ["Add"|"Sub"|"Mul"|"Div"|"Min"|"Max", e, e] ["Spread", A] ["Broadcast", A]
        ["BroadcastDim", n] ["Broadcasted", [A, ...]] ["Drop"|"Keep"|"Permute", A, [idx]]
        ["Swap", A, idx, idx] ["SetAt", A, [idx], e] ["InsertAt", A, idx, e] ["Prod", A] ["Rank", A]
        ["Index", A, idx]
@@ -395,10 +407,12 @@ constr ["Eq"|"Le"|"Lt", entry, entry]
 sig    {"params": [[name, typ]], "ret": typ, "requires": [constr], "exists": [name], "ensures": [constr],
         "invariant": [constr], "instances": [{"init": f, "ints": [[init_param, param]]}]}
 term   ["Var", x] ["Lit", i] ["Call", f, [term]] ["Shape", [term]] ["Scalar"] ["Tuple", [term]]
-       ["Slice", term, [item]]
+       ["Slice", term, [item]] ["If", cond, term, term]
+cond   ["Lt"|"Le"|"Eq", term, term] ["Not", cond] ["And"|"Or", [cond]] ["Unknown", [term]]
 item   [start, stop, step] ["Index", term] ["List", [term]]   start, stop, step are terms or null
 stmt   ["Let", x, term] ["LetAnnot", x, typ, term] ["Unpack", [x], term] ["Return", term]
        ["Assume", constr] ["Loop", [[x_before, x_after]], [stmt]] ["At", line, text, stmt]
+       ["For", x, start, stop, [[x_before, x_after]], [stmt]]
 
 program {"env": [{"name": f, "overloads": [sig]}],
          "functions": [{"name": f, "sig": sig, "body": [stmt] | null, "group": f}]}
@@ -411,7 +425,9 @@ the CLI adds the constructor `init`'s requires and ensures, renamed to those par
 A method has one instance, for `self`, and each module parameter adds one. `Assume` is an assert: the
 rest of the body assumes the constraint, whose names are the body's int locals. `Loop` is a body that
 runs any number of times: each pair names a local before and after the body, which must keep its shape.
-Afterwards the locals are as before the loop.
+Afterwards the locals are as before the loop. `For` is a loop over `range(start, stop)`, whose pairs may also
+grow by the same amount in each iteration. `If` is a conditional whose test is only known at run time:
+`Unknown` is a test of the terms' values that says nothing about them.
 
 A declared attribute `a` of a class `C` is two functions in `env`: `C.a` takes the instance dims and
 returns the declared type, and `C.a (assigned)` takes the instance dims and the value, of the declared

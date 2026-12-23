@@ -25,7 +25,7 @@ def Int(i: int) -> Json:
 
 
 def binop(op: str, a: Json, b: Json) -> Json:
-    assert op in ("Add", "Sub", "Mul", "Div")
+    assert op in ("Add", "Sub", "Mul", "Div", "Min", "Max")
     return [op, a, b]
 
 
@@ -150,6 +150,34 @@ def ListItem(ints: list[Json]) -> Json:
     return ["List", ints]
 
 
+def If(cond: Json, a: Json, b: Json) -> Json:
+    """a if cond else b, where cond is only known at run time: a Compare, or
+    Not, And, Or or Unknown of conditions."""
+    return ["If", cond, a, b]
+
+
+def Compare(op: str, a: Json, b: Json) -> Json:
+    assert op in ("Lt", "Le", "Eq")
+    return [op, a, b]
+
+
+def Not(c: Json) -> Json:
+    return ["Not", c]
+
+
+def And(cs: list[Json]) -> Json:
+    return ["And", cs]
+
+
+def Or(cs: list[Json]) -> Json:
+    return ["Or", cs]
+
+
+def Unknown(terms: list[Json]) -> Json:
+    """A test of these values that says nothing about shapes."""
+    return ["Unknown", terms]
+
+
 def Let(x: str, t: Json) -> Json:
     return ["Let", x, t]
 
@@ -176,6 +204,12 @@ def Loop(carried: list[list[str]], body: list[Json]) -> Json:
     """A body that runs any number of times. carried pairs each local the body
     reassigns, before it and after it: it must keep its shape."""
     return ["Loop", carried, body]
+
+
+def For(x: str, start: Json, stop: Json, carried: list[list[str]], body: list[Json]) -> Json:
+    """for x in range(start, stop). carried is as for Loop, but a local may also
+    grow by the same amount in each iteration."""
+    return ["For", x, start, stop, carried, body]
 
 
 def At(line: int, text: str, stmt: Json) -> Json:

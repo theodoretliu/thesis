@@ -36,6 +36,8 @@ let rename_constr (ints : (string * string) list) (c : constr) : constr option =
     | Sub (a, b) -> both (fun a b -> Sub (a, b)) entry a b
     | Mul (a, b) -> both (fun a b -> Mul (a, b)) entry a b
     | Div (a, b) -> both (fun a b -> Div (a, b)) entry a b
+    | Min (a, b) -> both (fun a b -> Min (a, b)) entry a b
+    | Max (a, b) -> both (fun a b -> Max (a, b)) entry a b
     | _ -> None
   in
   match c with
@@ -167,7 +169,13 @@ let check_all ({ env; items } : Ir_json.program) : result list =
       (* several cases of a group may infer the same fact in a round *)
       let add known cs =
         List.fold_left
-          (fun acc c -> if List.mem c acc then acc else acc @ [ c ])
+          (fun acc c ->
+            match c with
+            | _ when List.mem c acc -> acc
+            (* n >= 1 replaces n >= 0 *)
+            | Le (Int 0, x) when List.mem (Le (Int 1, x)) acc -> acc
+            | Le (Int 1, x) -> List.filter (( <> ) (Le (Int 0, x))) acc @ [ c ]
+            | _ -> acc @ [ c ])
           known cs
       in
       let inferred =
