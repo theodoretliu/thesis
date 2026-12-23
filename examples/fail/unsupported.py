@@ -3,17 +3,17 @@ from jaxtyping import Float
 from torch import Tensor
 
 # the frontend rejects what it can't translate, and still checks the rest
-# expect-error: unsupported.py:14: in branch: `if` isn't supported yet
+# expect-error: unsupported.py:14: in repeated: `while` isn't supported yet
 # expect-error: unsupported.py:24: in untyped_call: `helper` has no annotations
 # expect-error: unsupported.py:28: in unknown: no stub for `torch.frobnicate`
 # expect-error: unsupported.py:32: in evens: only a comprehension with one `for` and no `if`
 # expect-error: unsupported.py:36: in mismatched, `return x * y`: operator.mul: No overload matches
 
 
-def branch(x: Float[Tensor, "n"]) -> Float[Tensor, "n"]:
-    if x.sum() > 0:
-        return x
-    return -x
+def repeated(x: Float[Tensor, "n"]) -> Float[Tensor, "n"]:
+    while x.sum() > 0:
+        x = x - 1
+    return x
 
 
 def helper(x):

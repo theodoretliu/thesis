@@ -2129,6 +2129,11 @@ type stmt =
   | Assume of constr
     (* assert c: the rest of the body may assume c. its names are int locals *)
   | Assert of cond (* the same, for a test that isn't a constr *)
+  | Cond of cond * stmt list * stmt list * string list
+    (* if c: ... else: ... for a test only known at run time. afterwards the
+       names, which both branches have, are whichever the branch that ran
+       leaves. a branch that returns or raises doesn't get there *)
+  | Raise (* raise: this point isn't passed *)
   | Loop of (string * string) list * stmt list
     (* a body that runs any number of times, e.g. for layer in self.layers.
        each pair names a local before the body and after it; the body must
@@ -2189,6 +2194,8 @@ let rec string_of_stmt = function
   | Unpack (xs, t) -> String.concat ", " xs ^ " = " ^ string_of_term t
   | Assume c -> "assert " ^ show_constr c
   | Assert c -> "assert " ^ string_of_cond c
+  | Cond (c, _, _, _) -> "if " ^ string_of_cond c ^ ": ..."
+  | Raise -> "raise"
   | Loop _ | For _ -> "for ..."
   | At (_, text, _) -> text
 
@@ -2233,8 +2240,9 @@ let rec expand_arg : arg -> arg = function
 
 (* run f where c holds, e.g. a branch of a conditional. None if c can't hold,
    so f never runs. what f asserted is about the values it made, or holds
-   because it ran, so it's kept as an implication: if c, then it *)
-let given (c : Z3.Expr.expr) (f : unit -> arg) : arg option =
+   because it ran, so it's kept as an implication: if c, then it. expand
+   writes out the unfoldings in f's result, which don't outlive it *)
+let given ~(expand : 'a -> 'a) (c : Z3.Expr.expr) (f : unit -> 'a) : 'a option =
   let solver = Z3utils.solver in
   let level = Z3.Solver.get_num_scopes solver in
   let unfoldings = !Z3utils.unfoldings and inferred = inferred_so_far () in
@@ -2249,7 +2257,7 @@ let given (c : Z3.Expr.expr) (f : unit -> arg) : arg option =
     None)
   else
     let before = List.length (Z3.Solver.get_assertions solver) in
-    match expand_arg (f ()) with
+    match expand (f ()) with
     | exception e ->
         leave ();
         raise e
@@ -2924,6 +2932,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     | Tup ts -> Tuple (List.map (eval locals) ts)
     | If (c, a, b) -> (
         let c = condition locals c in
+        let given = given ~expand:expand_arg in
         let a = given c (fun () -> eval locals a) in
         let b =
           given (Z3.Boolean.mk_not Z3utils.ctx c) (fun () -> eval locals b)
@@ -3033,11 +3042,10 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     | None -> raise (TypeError ("unbound variable " ^ x))
   in
   (* kinds: the names annotations may use; mapping: their values. in a loop's
-     body, the walk falls off the end, and gives the locals there *)
+     body, or a branch, the walk may fall off the end, and gives the locals
+     there. it's None if every path returns or raises *)
   let rec walk ?at ?(loop = false) locals kinds mapping = function
-    | [] ->
-        if not loop then in_fn "" (fun () -> raise (TypeError "missing return"));
-        locals
+    | [] -> Some locals
     | At (line, text, stmt) :: rest ->
         walk ~at:(line, text) ~loop locals kinds mapping (stmt :: rest)
     | stmt :: rest -> (
@@ -3069,7 +3077,48 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                                ("Postcondition not provable: "
                               ^ string_of_constr c mapping))))
                   fd.sg.ensures);
-            locals
+            None
+        | Raise -> None
+        | Cond (c, a, b, names) -> (
+            let c =
+              with_relations (fun () -> here (fun () -> condition locals c))
+            in
+            let not_c = Z3.Boolean.mk_not Z3utils.ctx c in
+            let branch c stmts =
+              given
+                ~expand:(Option.map (StringMap.map expand_arg))
+                c
+                (fun () -> walk ~loop locals kinds mapping stmts)
+            in
+            let a = branch c a in
+            let b = branch not_c b in
+            let after l =
+              List.fold_left
+                (fun acc x -> StringMap.add x (here (fun () -> local x l)) acc)
+                locals names
+            in
+            let continue l = walk ~loop l kinds mapping rest in
+            match (a, b) with
+            | Some (Some a), Some (Some b) ->
+                continue
+                  (List.fold_left
+                     (fun acc x ->
+                       let v =
+                         here (fun () -> merge c (local x a) (local x b))
+                       in
+                       StringMap.add x v acc)
+                     locals names)
+            (* past a branch that returns, the other one ran *)
+            | Some (Some l), _ ->
+                Z3.Solver.add Z3utils.solver [ c ];
+                continue (after l)
+            | _, Some (Some l) ->
+                Z3.Solver.add Z3utils.solver [ not_c ];
+                continue (after l)
+            | _ ->
+                if rest <> [] then
+                  here (fun () -> raise (TypeError "statements after return"));
+                None)
         | Let (x, t) ->
             let v = with_relations (fun () -> here (fun () -> eval locals t)) in
             walk ~loop (StringMap.add x v locals) kinds mapping rest
@@ -3127,6 +3176,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             let inferred = inferred_so_far () in
             Z3utils.scoped (fun () ->
                 let after = walk ~loop:true locals kinds mapping body in
+                let after = Option.value ~default:locals after in
                 List.iter
                   (fun (x, y) ->
                     let before = here (fun () -> local x locals)
@@ -3199,6 +3249,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                         (StringMap.add x var locals)
                         kinds mapping body
                     in
+                    let after = Option.value ~default:locals after in
                     Some
                       (f
                          (List.map
@@ -3390,11 +3441,14 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
           inference := None;
           pending_sizes := StringSet.empty)
         (fun () ->
-          ignore
-            (walk
-               (StringMap.of_seq (List.to_seq args))
-               (check_args_signature fd.sg.params)
-               mapping fd.body));
+          let after =
+            walk
+              (StringMap.of_seq (List.to_seq args))
+              (check_args_signature fd.sg.params)
+              mapping fd.body
+          in
+          if after <> None then
+            in_fn "" (fun () -> raise (TypeError "missing return")));
       List.rev inf.inferred)
 
 let check_fundef (env : (string * callee) list) (fd : fundef) : unit =

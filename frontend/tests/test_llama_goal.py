@@ -21,6 +21,7 @@ PASSING = {
     "precompute_freqs_cis",
     "reshape_for_broadcast",
     "apply_rotary_emb",
+    "repeat_kv",
 }
 
 

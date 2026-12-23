@@ -150,6 +150,20 @@ class Instance:
 
 
 @dataclass
+class State:
+    """What's known about a body's locals at some point (see Translator)."""
+
+    locals: dict[str, str]
+    module_locals: dict[str, Instance]
+    config_locals: dict[str, Config]
+    nones: set[str]
+    value_locals: dict[str, str]
+    masks: set[str]
+    after_loop: set[str]
+    one_branch: set[str]
+
+
+@dataclass
 class ConfigClass:
     """A @dataclass of settings, e.g. GPTConfig. Its int fields are dims,
     its bool fields are flags, and its float fields don't affect shapes."""
@@ -357,11 +371,11 @@ def last(node: ast.expr | None) -> str | None:
 
 OPERATORS = {
     ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.Div: "truediv",
-    ast.FloorDiv: "floordiv", ast.MatMult: "matmul", ast.Pow: "pow",
+    ast.FloorDiv: "floordiv", ast.Mod: "mod", ast.MatMult: "matmul", ast.Pow: "pow",
     ast.BitAnd: "and_", ast.BitOr: "or_", ast.BitXor: "xor",
 }  # fmt: skip
 OP_TEXT = {
-    ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.FloorDiv: "//",
+    ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.FloorDiv: "//", ast.Mod: "%",
     ast.MatMult: "@", ast.Pow: "**", ast.Mod: "%", ast.BitAnd: "&", ast.BitOr: "|",
     ast.BitXor: "^",
 }  # fmt: skip
@@ -384,6 +398,9 @@ MAX_FLAGS = 4
 
 # nn.Module's training, a flag of every module
 TRAINING = "self.training"
+
+# run-time `if`s that may double the code after them, one inside another
+MAX_SPLITS = 4
 
 # IR calls that a dim expression can state
 ENTRY_OPS = {
@@ -508,6 +525,9 @@ class Translator:
         self.value_locals: dict[str, str] = {}  # locals that aren't shapes, e.g. a torch.device
         self.masks: set[str] = set()  # locals known to be boolean arrays
         self.after_loop: set[str] = set()  # names bound only inside a loop's body
+        self.one_branch: set[str] = set()  # names that only one branch of an `if` binds
+        self.branches = 0  # the run-time `if`s around the statement translated
+        self.splits = 0  # those whose branches each go on to the end (see branch)
         self.owners: dict[str, str] = {}  # a checker function's Python function
         self.cls: ModuleClass | None = None  # the class of the method translated
         self.self_name: str | None = None  # its name for self
@@ -1335,6 +1355,8 @@ class Translator:
         self.value_locals = {}
         self.masks = {a.arg for a in all_args(f.node) if is_bool_array(a.annotation)}
         self.after_loop = set()
+        self.one_branch = set()
+        self.branches = self.splits = 0
         self.sig = case.sig
         self.case = case.flags
         # fields may depend on the flags, so they're computed again per case
@@ -1360,7 +1382,10 @@ class Translator:
         local is None is decided here, so only the branch taken is
         translated."""
         out: list[Json] = []
-        for s in stmts:
+        for i, s in enumerate(stmts):
+            if isinstance(s, ast.Raise):
+                out.append(ir.At(s.lineno, self.text(s), ir.Raise()))
+                return out, True
             if isinstance(s, ast.Pass):
                 continue
             if isinstance(s, ast.Assert):
@@ -1372,8 +1397,19 @@ class Translator:
                 out.append(ir.At(s.lineno, self.text(s), self.loop(s)))
                 continue
             if isinstance(s, ast.If):
-                taken = s.body if self.static_test(s.test, s, "`if`") else s.orelse
-                inner, returned = self.block(taken)
+                if len(s.body) == 1 and isinstance(s.body[0], ast.Raise) and not s.orelse:
+                    # if n % k != 0: raise ...: like an assert
+                    test = ast.copy_location(negated(s.test), s.test)
+                    out += self.assertion(ast.copy_location(ast.Assert(test), s))
+                    continue
+                test = self.condition(s.test)
+                if not isinstance(test, bool):
+                    inner, returned, done = self.branch(s, test, stmts[i + 1 :])
+                    out += inner
+                    if returned or done:
+                        return out, returned
+                    continue
+                inner, returned = self.block(s.body if test else s.orelse)
                 out += inner
                 if returned:
                     return out, True
@@ -1402,6 +1438,125 @@ class Translator:
             if isinstance(s, ast.Return):
                 return out, True
         return out, False
+
+    def branch(self, s: ast.If, test: Json, rest: list[ast.stmt]) -> tuple[list[Json], bool, bool]:
+        """An `if` whose test isn't known until the code runs: both branches
+        are checked. Gives its IR, whether every path returns, and whether the
+        IR covers rest, the statements after it, too.
+
+        Usually the branches join after it: a local that either assigns is
+        whichever value the branch that ran leaves. But if they leave
+        different kinds of value, like a mask in one and None in the other,
+        what follows is translated once after each branch, since None selects
+        what's called."""
+        before = self.state()
+        self.branches += 1
+        try:
+            body, body_returns = self.block(s.body)
+            after_body = self.state()
+            self.restore(before)
+            orelse, orelse_returns = self.block(s.orelse)
+            after_orelse = self.state()
+            names: list[str] = []
+            if body_returns != orelse_returns:
+                # what follows runs after the other branch only
+                self.restore(after_orelse if body_returns else after_body)
+                names = sorted(set(self.locals.values()))
+            elif not body_returns:
+                assigned = assigned_names(s.body) | assigned_names(s.orelse)
+                differ = [
+                    n
+                    for n in assigned
+                    if kind(after_body, n) != kind(after_orelse, n)
+                    and None not in (kind(after_body, n), kind(after_orelse, n))
+                ]
+                if rest and differ:
+                    return self.split(s, test, (body, after_body), (orelse, after_orelse), rest)
+                names = self.join(assigned, after_body, after_orelse)
+        finally:
+            self.branches -= 1
+        node = ir.Cond(test, body, orelse, names)
+        return [ir.At(s.lineno, self.text(s), node)], body_returns and orelse_returns, False
+
+    def split(
+        self,
+        s: ast.If,
+        test: Json,
+        body: tuple[list[Json], State],
+        orelse: tuple[list[Json], State],
+        rest: list[ast.stmt],
+    ) -> tuple[list[Json], bool, bool]:
+        """A run-time `if` with the statements after it in each branch."""
+        if self.splits >= MAX_SPLITS:
+            raise FrontendError(
+                f"more than {MAX_SPLITS} `if`s leave a variable None, or another kind of value, "
+                "in only one branch",
+                s,
+            )
+        self.splits += 1
+        paths = []
+        for stmts, state in [body, orelse]:
+            self.restore(state)
+            after, returned = self.block(rest)
+            paths.append((stmts + after, returned, self.state()))
+        self.splits -= 1
+        (body_ir, body_returns, after_body), (orelse_ir, orelse_returns, after_orelse) = paths
+        names = []
+        if body_returns != orelse_returns:
+            self.restore(after_orelse if body_returns else after_body)
+            names = sorted(set(self.locals.values()))
+        elif not body_returns:
+            assigned = assigned_names([s, *rest])
+            names = self.join(assigned, after_body, after_orelse)
+        node = ir.Cond(test, body_ir, orelse_ir, names)
+        return [ir.At(s.lineno, self.text(s), node)], body_returns and orelse_returns, True
+
+    def state(self) -> State:
+        """What's known about the locals at this point of the body."""
+        return State(
+            dict(self.locals),
+            dict(self.module_locals),
+            dict(self.config_locals),
+            set(self.nones),
+            dict(self.value_locals),
+            set(self.masks),
+            set(self.after_loop),
+            set(self.one_branch),
+        )
+
+    def restore(self, s: State) -> None:
+        self.locals, self.module_locals = dict(s.locals), dict(s.module_locals)
+        self.config_locals, self.nones = dict(s.config_locals), set(s.nones)
+        self.value_locals, self.masks = dict(s.value_locals), set(s.masks)
+        self.after_loop, self.one_branch = set(s.after_loop), set(s.one_branch)
+        # a term may depend on what was known, e.g. on whether a local is None
+        self.terms = {}
+
+    def join(self, assigned: set[str], a: State, b: State) -> list[str]:
+        """The state after a run-time `if` whose branches leave a and b, and
+        the IR names of the locals to join. A name that they leave with
+        different kinds of value can't be used afterwards."""
+        self.restore(a)
+        names = []
+        for n in sorted(assigned):
+            if kind(a, n) != kind(b, n):
+                self.forget(n)
+                self.one_branch.add(n)
+            elif n in a.locals:
+                names.append(a.locals[n])
+                if n not in b.masks:
+                    self.masks.discard(n)
+        self.one_branch |= b.one_branch
+        self.after_loop |= b.after_loop
+        return names
+
+    def forget(self, name: str) -> None:
+        self.locals.pop(name, None)
+        self.module_locals.pop(name, None)
+        self.config_locals.pop(name, None)
+        self.nones.discard(name)
+        self.value_locals.pop(name, None)
+        self.masks.discard(name)
 
     def is_print(self, e: ast.expr) -> bool:
         return isinstance(e, ast.Call) and self.is_builtin(e.func, "print")
@@ -1459,12 +1614,7 @@ class Translator:
         nones_before = set(self.nones)
         values_before = dict(self.value_locals)
         masks_before = set(self.masks)
-        assigned = {
-            n.id
-            for stmt in s.body
-            for n in ast.walk(stmt)
-            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-        }
+        assigned = assigned_names(s.body)
         modules = sorted(assigned & (modules_before.keys() | configs_before.keys()))
         if modules:
             raise FrontendError(f"the loop can't reassign the module `{modules[0]}`", s)
@@ -1812,7 +1962,7 @@ class Translator:
         out = [ir.At(s.lineno, text, ir.Let(x, t)) for x, t in lets]
         out += [ir.At(s.lineno, text, ir.Assume(c)) for c in cs]
         out += [ir.At(s.lineno, text, ir.Assert(c)) for c in others]
-        if self.in_init:
+        if self.in_init and not self.branches:
             assert self.cls is not None
             self.sig["ensures"] += [c for c in cs if about_ints(c, self.cls.ints)]
         return out
@@ -1968,6 +2118,7 @@ class Translator:
         self.masks.discard(name)
         self.value_locals.pop(name, None)
         self.after_loop.discard(name)
+        self.one_branch.discard(name)
         self.module_locals.pop(name, None)
         self.config_locals.pop(name, None)
         if self.in_init and self.cls is not None and name in self.locals:
@@ -2082,6 +2233,12 @@ class Translator:
                 return ir.Scalar()
             if self.in_instance:
                 raise FrontendError(f"`{e.id}` isn't an int or float parameter of `__init__`", e)
+            if e.id in self.one_branch:
+                raise FrontendError(
+                    f"`{e.id}` may not be known here: the branches of an `if` before it don't "
+                    "both assign it a value, or assign it different kinds of value",
+                    e,
+                )
             if e.id in self.after_loop:
                 raise FrontendError(
                     f"`{e.id}` is assigned in a loop's body, which may not run, so it isn't "
@@ -2652,6 +2809,47 @@ def buffer_of(e: ast.expr, self_name: str) -> tuple[str, ast.expr] | None:
     ):
         return e.args[0].value, e.args[1]
     return None
+
+
+def assigned_names(stmts: Sequence[ast.stmt]) -> set[str]:
+    """The names that statements assign, at any depth."""
+    return {
+        n.id
+        for s in stmts
+        for n in ast.walk(s)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+    }
+
+
+def kind(s: State, name: str) -> str | None:
+    """What kind of value a local holds in a state, or None if it's not
+    known: locals of the same kind can be joined after an `if`."""
+    if name in s.locals:
+        return "a shape"
+    if name in s.nones:
+        return "None"
+    if name in s.module_locals or name in s.config_locals:
+        return f"a module, {name}"
+    return s.value_locals.get(name)
+
+
+NEGATIONS = {
+    ast.Eq: ast.NotEq, ast.NotEq: ast.Eq, ast.Lt: ast.GtE, ast.GtE: ast.Lt,
+    ast.Gt: ast.LtE, ast.LtE: ast.Gt, ast.Is: ast.IsNot, ast.IsNot: ast.Is,
+}  # fmt: skip
+
+
+def negated(test: ast.expr) -> ast.expr:
+    """not test, as a test that states as much as it can."""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return test.operand
+    if isinstance(test, ast.BoolOp):
+        op = ast.And() if isinstance(test.op, ast.Or) else ast.Or()
+        return ast.copy_location(ast.BoolOp(op, [negated(v) for v in test.values]), test)
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and type(test.ops[0]) in NEGATIONS:
+        op = NEGATIONS[type(test.ops[0])]()
+        return ast.copy_location(ast.Compare(test.left, [op], test.comparators), test)
+    return ast.copy_location(ast.UnaryOp(ast.Not(), test), test)
 
 
 def is_zero(e: ast.expr) -> bool:

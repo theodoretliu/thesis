@@ -506,3 +506,212 @@ class ShapeValues(Checks):
             """,
             "d % 2 == 0 (d = 5)",
         )
+
+
+class RunTimeIfs(Checks):
+    """`if` statements whose tests aren't known until the code runs (docs/25)."""
+
+    def test_early_return(self):
+        # the test holds in the branch, and its negation after it
+        self.accepts(
+            """
+            def repeat(x: Float[Tensor, "n d"], k: int) -> Float[Tensor, "n {k}*d"]:
+                if k == 1:
+                    return x
+                return torch.cat([x] * 1 if False else (x, torch.zeros(x.size(0), (k - 1) * x.size(1))), dim=1)
+            """.replace("[x] * 1 if False else ", ""),
+            {"repeat": ["k >= 1"]},
+        )
+        self.rejects(
+            """
+            def repeat(x: Float[Tensor, "n d"], k: int) -> Float[Tensor, "n {k}*d"]:
+                if k == 2:
+                    return x
+                return torch.zeros(x.size(0), k * x.size(1))
+            """,
+            "return value",
+            "expected k * d",
+        )
+
+    def test_join(self):
+        self.accepts(
+            """
+            def crop(x: Float[Tensor, "n d"], k: int) -> Float[Tensor, "min(n,{k}) d"]:
+                assert k >= 1
+                if x.size(0) > k:
+                    x = x[:k]
+                return x
+
+            def pad(x: Float[Tensor, "n d"], k: int) -> Float[Tensor, "{k} d"]:
+                assert k >= x.shape[0]
+                n = x.shape[0]
+                if n < k:
+                    missing = k - n
+                    x = torch.cat((x, torch.zeros(missing, x.size(1))), dim=0)
+                return x
+            """.replace("min(n,{k}) d", "m d")
+        )
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "n d"], k: int) -> Float[Tensor, "n d"]:
+                if x.size(0) > k:
+                    x = x[1:]
+                return x
+            """,
+            "expected n",
+        )
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "n d"]) -> Float[Tensor, "n d"]:
+                if x.sum() > 0:
+                    x = x.sum(dim=1)
+                return x
+            """,
+            "the branches of a conditional have different shapes",
+        )
+
+    def test_elif(self):
+        src = """
+            def pick(x: Float[Tensor, "n d"], how: int) -> Float[Tensor, "n"]:
+                if how == 0:
+                    y = x.sum(dim=1)
+                elif how == 1:
+                    y = x.mean(dim=1)
+                else:
+                    y = x.sum(dim=-1)
+                return y
+            """
+        self.accepts(src)
+        self.rejects(src.replace("dim=-1", "dim=0"), "n if how == 1 else d")
+
+    def test_a_name_from_one_branch(self):
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "n"]) -> Float[Tensor, "n"]:
+                if x.sum() > 0:
+                    y = x
+                return y
+            """,
+            "`y` may not be known here",
+        )
+
+    def test_none_in_one_branch(self):
+        src = """
+            def add(x: Float[Tensor, "n"], y: Optional[Float[Tensor, "n"]] = None) -> Float[Tensor, "n"]:
+                return x if y is None else x + y
+
+            def f(x: Float[Tensor, "n"], k: int) -> Float[Tensor, "n"]:
+                bias = None
+                if k > 1:
+                    bias = torch.ones(x.size(0))
+                y = add(x, bias)
+                if bias is not None:
+                    y = y * bias
+                return y
+            """
+        self.accepts(src)
+        self.rejects(
+            src.replace("torch.ones(x.size(0))", "torch.ones(k)"), "add: Could not type check"
+        )
+
+    def test_raise(self):
+        # like an assert, also for an instance's dims
+        self.accepts(
+            """
+            class Heads(nn.Module):
+                def __init__(self, d: int, h: int):
+                    super().__init__()
+                    if d % h != 0:
+                        raise ValueError(f"{d} dims don't divide into {h} heads")
+                    self.h = h
+
+                def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n h d//h"]:
+                    return x.view(x.size(0), self.h, -1)
+
+            def f(x: Float[Tensor, "n"], y: Float[Tensor, "m"]) -> Float[Tensor, "n"]:
+                if x.size(0) != y.size(0):
+                    print("sizes", x.size(0), y.size(0))
+                    raise ValueError("sizes differ")
+                else:
+                    z = x + y
+                return z
+            """,
+            {"Heads.__init__": ["h >= 1"], "Heads.forward": ["n >= 1"]},
+        )
+
+    def test_asserts_in_a_branch_are_not_ensures(self):
+        # d is even only if d > 10
+        self.rejects(
+            """
+            class Pairs(nn.Module):
+                def __init__(self, d: int):
+                    super().__init__()
+                    if d > 10:
+                        assert d % 2 == 0
+                    self.d = d
+
+            class Uses(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.pairs = Pairs(7)
+
+                def forward(self, x: Float[Tensor, "n 7"]) -> Float[Tensor, "n 3 2"]:
+                    return x.reshape(x.size(0), 3, 2)
+            """
+        )
+
+    def test_missing_return(self):
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "n"]) -> Float[Tensor, "n"]:
+                if x.sum() > 0:
+                    return x
+            """,
+            "missing return",
+        )
+
+    def test_in_a_loop(self):
+        self.accepts(
+            """
+            def f(x: Float[Tensor, "n"], k: int) -> Float[Tensor, "n"]:
+                for i in range(k):
+                    if i % 2 == 0:
+                        x = x + i
+                    else:
+                        x = -x
+                return x
+            """
+        )
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "n"], k: int) -> Float[Tensor, "n"]:
+                for i in range(k):
+                    if i > 3:
+                        return x
+                return x
+            """,
+            "return",
+        )
+
+    def test_remainders(self):
+        # d % 2 == 0 is a fact in the branch, so the pairs fill d
+        self.accepts(
+            """
+            def pairs(x: Float[Tensor, "n d"]) -> Float[Tensor, "n (d+1)//2 2"]:
+                n, d = x.shape
+                if d % 2 == 0:
+                    return x.view(n, d // 2, 2)
+                return torch.cat((x, torch.zeros(n, 1)), dim=1).view(n, (d + 1) // 2, 2)
+            """
+        )
+
+    def test_unreachable_branch(self):
+        # a branch that can't run isn't checked, like the code it guards
+        self.accepts(
+            """
+            def f(x: Float[Tensor, "n"]) -> Float[Tensor, "n"]:
+                if x.size(0) < 0:
+                    x = x + torch.ones(3, 4)
+                return x
+            """
+        )

@@ -70,7 +70,7 @@ columns, which the solver knows is at least 1 when `t` is.
   `Optional` result is.
 - A branch that can't run, given what's known, isn't checked.
 
-`if` statements on such tests aren't supported yet.
+`if` statements on such tests came later ([25-run-time-ifs.md](25-run-time-ifs.md)).
 
 ## Other changes
 

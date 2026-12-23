@@ -108,8 +108,7 @@ A caller may infer a callee's inferred relation in turn, or prove it from an ass
 like a kernel fitting the image, must be proved. See [docs/13-free-functions.md](../docs/13-free-functions.md)
 and [docs/20-causal-attention.md](../docs/20-causal-attention.md).
 
-Bodies must be straight-line code, apart from `if`s that are decided statically and loops over an
-`nn.ModuleList`:
+Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
 
 - `y = expr` and `y: Float[Tensor, "..."] = expr`. The annotation is checked, and it can bind new names.
 - `a, b = expr`, unpacking a tuple. `B, T, C = x.size()` unpacks a tensor's dims, and `q, k, v =
@@ -120,6 +119,10 @@ Bodies must be straight-line code, apart from `if`s that are decided statically 
 - `if` on whether variables are `None` (`if mask is not None:`), which is known statically. See
   [Optional parameters](#optional-parameters). And `if` on a flag (`if not self.flash:`), which is
   checked once for each value. See [Flags](#flags).
+- `if` on any other test. Each branch is checked given what the test says about ints, and so is what follows
+  a branch that returns or raises. Otherwise the locals the branches assign are joined, as in `a if test else
+  b` below. If one leaves a local `None`, what follows is checked once after each branch.
+- `raise`. `if n % k != 0: raise ...` is like `assert n % k == 0`.
 - `assert`: the rest of the body assumes it. Comparisons of ints with `+ - * //` are stated, and so is
   `a % b == 0`, as `b * (a // b) == a`. A call in one, like `x.size(1)`, is evaluated first. Anything else
   in an assert that the checker can test, like `x.shape == (n, d)` or `n != m`, is assumed too, and what it
@@ -132,7 +135,7 @@ Bodies must be straight-line code, apart from `if`s that are decided statically 
 - `pass` is skipped.
 - `device = x.device` binds a value that isn't a shape, which can be passed where the stubs expect one
   (`torch.arange(0, t, dtype=torch.long, device=device)`). See [Stubs](#stubs).
-- Expressions: local variables, int/bool/float literals, `float` of a constant (`float("-inf")`), calls, `+ - * / // ** @ & | ^`, unary `-` and
+- Expressions: local variables, int/bool/float literals, `float` of a constant (`float("-inf")`), calls, `+ - * / // % ** @ & | ^`, unary `-` and
   `~`, comparisons, methods (`x.sum(-1)`, `x.size(-1)`), properties (`x.mT`), tuples, and tuples of ints
   as shapes (`x.reshape((n, d))`). One entry of a shape may be `-1` where the stub determines it, as in
   `x.reshape(-1, d)`.
@@ -154,8 +157,8 @@ Bodies must be straight-line code, apart from `if`s that are decided statically 
   local assigned one, or `~`, `&`, `|` of those, and its dims must be `x`'s leading ones.
 - `min` and `max` of two ints, and `@torch.no_grad()` and `@torch.inference_mode()` on a method.
 
-Anything else gets an explicit error, and the rest of the file is still checked. That covers other control
-flow, augmented assignment (`x += y`), reading through a mask, lambdas, and module-level values.
+Anything else gets an explicit error, and the rest of the file is still checked. That covers `while` and
+`return` in a loop, augmented assignment (`x += y`), reading through a mask, lambdas, and module-level values.
 
 ## Optional parameters
 
@@ -419,6 +422,7 @@ item   [start, stop, step] ["Index", term] ["List", [term]] ["NewAxis"] ["Rest"]
                                                                  start, stop, step are terms or null
 stmt   ["Let", x, term] ["LetAnnot", x, typ, term] ["Unpack", [x], term] ["Return", term]
        ["Assume", constr] ["Assert", cond] ["Loop", [[x_before, x_after]], [stmt]] ["At", line, text, stmt]
+       ["Cond", cond, [stmt], [stmt], [name]] ["Raise"]
        ["For", x, start, stop, [[x_before, x_after]], [stmt]]
 
 program {"env": [{"name": f, "overloads": [sig]}],
@@ -435,7 +439,8 @@ isn't a constraint on ints. `Loop` is a body that
 runs any number of times: each pair names a local before and after the body, which must keep its shape.
 Afterwards the locals are as before the loop. `For` is a loop over `range(start, stop)`, whose pairs may also
 grow by the same amount in each iteration. `If` is a conditional whose test is only known at run time:
-`Unknown` is a test of the terms' values that says nothing about them.
+`Cond` is the statement: afterwards its names are whichever the branch that ran leaves, and a branch that returns
+or raises doesn't get there. `Unknown` is a test of the terms' values that says nothing about them.
 
 A declared attribute `a` of a class `C` is two functions in `env`: `C.a` takes the instance dims and
 returns the declared type, and `C.a (assigned)` takes the instance dims and the value, of the declared

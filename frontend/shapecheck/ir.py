@@ -231,6 +231,16 @@ def Assert(cond: Json) -> Json:
     return ["Assert", cond]
 
 
+def Cond(cond: Json, body: list[Json], orelse: list[Json], names: list[str]) -> Json:
+    """if cond: ... else: ..., for a test only known at run time. Afterwards
+    the names are whichever the branch that ran leaves."""
+    return ["Cond", cond, body, orelse, names]
+
+
+def Raise() -> Json:
+    return ["Raise"]
+
+
 def Loop(carried: list[list[str]], body: list[Json]) -> Json:
     """A body that runs any number of times. carried pairs each local the body
     reassigns, before it and after it: it must keep its shape."""

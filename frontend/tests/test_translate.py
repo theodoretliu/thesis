@@ -340,7 +340,7 @@ class Bodies(unittest.TestCase):
 
     def test_errors(self):
         for src, msg in [
-            ("if x: pass", "`if` isn't supported yet"),
+            ("while x: pass", "`while` isn't supported yet"),
             ("for i in x: pass", "`for` is only supported over a range, or over an nn.ModuleList"),
             ("x += 1", "write `x = x \\+ 1`"),
             ("a = b = x", "only assignments to a name"),
@@ -359,7 +359,7 @@ class Bodies(unittest.TestCase):
             ("return x.sum(0, 1, 2, 3)", "too many positional arguments"),
             ("return torch.softmax(x)", "missing argument `dim`"),
             ("return torch.reshape(x, 3)", "`shape` takes a tuple of ints"),
-            ("return x % 2", "unsupported expression"),
+            ("return lambda: x", "unsupported expression"),
         ]:
             with self.subTest(src):
                 _, errors = program(
@@ -1017,10 +1017,6 @@ class Optionals(unittest.TestCase):
             ("return mask", "`mask` is None here"),
             ("return g(x, None)", "`y` can't be None"),
             ("return attend(x, dropout=x)", "`dropout` takes a `torch.nn.Dropout` module"),
-            (
-                "if x.sum() > 0:\n        return x\n    return x",
-                "`if` isn't supported yet, except on whether",
-            ),
             ("return x if z is None else x", "`z` isn't a local variable"),
         ]:
             with self.subTest(src):
@@ -1203,7 +1199,7 @@ class Flags(unittest.TestCase):
     def test_errors(self):
         for src, msg in [
             ("bias = False", "`__init__` can't reassign `bias`: it's a flag"),
-            ("if self.w:\n            pass", "`if` isn't supported yet, except on whether"),
+            ("if self.w is self.w:\n            pass", "unsupported expression"),
             ("if self.inner.on:\n            pass", "`self.inner.on` is a flag of another module"),
             ("if self.twice:\n            pass", "`self.twice` must be assigned once"),
             (
@@ -1501,7 +1497,6 @@ class Asserts(unittest.TestCase):
         for test in [
             "x is not None",
             "isinstance(x, Tensor)",
-            "a % 2 == 1",
         ]:
             with self.subTest(test):
                 self.assertEqual(

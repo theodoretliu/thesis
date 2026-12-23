@@ -59,6 +59,7 @@ methods check.
 | nanoGPT 5 | Generation: loops over a `range` that grow a dim, run-time conditionals, `cat`, `topk`, masks | done | [22-generation.md](22-generation.md) |
 | Llama | Check Llama 3's `model.py` and decoding loop | in progress | [23-llama-goal.md](23-llama-goal.md) |
 | Llama 1 | Shapes as values, `{expr}` dims, inferred divisibility, `expand` | done | [24-shapes-as-values.md](24-shapes-as-values.md) |
+| Llama 2 | `if` statements decided at run time, early returns, `raise` | done | [25-run-time-ifs.md](25-run-time-ifs.md) |
 
 ## Scorecard after steps 0–9
 
@@ -78,8 +79,7 @@ methods check.
 Step 8 adds the body checker (`check_fundef`) and closes the smaller variadic gaps (unfolding, the
 empty-list axiom, 1s broadcasting against list variables).
 
-Not attempted: general list unification, general control flow in bodies (`None` tests, flags, and loops
-over an `nn.ModuleList` or a `range`), and dtypes. Classes (`nn.Module`) came
+Not attempted: general list unification, `while` loops, and dtypes. Classes (`nn.Module`) came
 with the Transformer goal ([14-modules.md](14-modules.md)). [09-future-work.md](09-future-work.md) lists all remaining work in order,
 including the design for checking the bodies of variadic functions.
 
