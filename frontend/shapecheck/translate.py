@@ -72,6 +72,7 @@ from .signatures import (
     setting_type,
     typ_of,
 )
+from .specialise import Generic, Raises, Specialiser
 
 # ---- stubs ----
 
@@ -120,6 +121,9 @@ class ModuleClass:
     # stub classes: the instance dims that an instance has as int attributes
     # of the same name, e.g. out_channels
     readable: set[str] = field(default_factory=set)
+    # user classes: what __init__'s Callable parameters take and return, e.g.
+    # downsample's (see contract)
+    functions: dict[str, ast.expr] = field(default_factory=dict)
     # an nn.ModuleDict attribute's entries, as a class of their own (see
     # dict_class)
     module_dict: bool = False
@@ -777,6 +781,11 @@ class Translator:
         # a call to a function that makes a module, and the constructor call it
         # comes to (see made). the first keeps the node, and so its id
         self.made_calls: dict[int, tuple[ast.Call, ast.Call]] = {}
+        # each class or method of the source, and what it's checked as: itself,
+        # or its specialisations (see specialise.py)
+        self.origins: dict[str, list[str]] = {}
+        self.specialised: dict[str, str] = {}  # a specialisation's class
+        self.functions_of: dict[str, dict[str, ast.expr]] = {}
         # the attributes that the file assigns, of any object
         self.assigned_attributes: set[str] = set()
 
@@ -803,7 +812,7 @@ class Translator:
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and self.is_dataclass(node):
                 self.config_def(node)
-        for node in tree.body:
+        for node in self.specialise(tree):
             if isinstance(node, ast.FunctionDef):
                 unknown = [d for d in node.decorator_list if not self.is_transparent(d)]
                 if annotated(node) and unknown:
@@ -864,6 +873,69 @@ class Translator:
             "env": [{"name": k, "overloads": v} for k, v in self.env.items()],
             "functions": functions,
         }
+
+    def note_once(self, line: int, message: str) -> None:
+        if not any((n.line, n.message) == (line, message) for n in self.notes):
+            self.notes.append(Error(line, None, message))
+
+    def specialise(self, tree: ast.Module) -> list[ast.stmt]:
+        """The program, where each class whose constructor takes more than
+        numbers is replaced by its specialisations."""
+        sp = Specialiser(self, tree)
+        out: list[ast.stmt] = []
+
+        def rewritten(fn: ast.FunctionDef, name: str) -> ast.FunctionDef:
+            try:
+                return sp.rewrite(fn)
+            except Raises as r:
+                message = f"this always raises {r.what} (on line {r.stmt.lineno})"
+                self.errors.append(Error(fn.lineno, name, message))
+            except FrontendError as err:
+                self.errors.append(Error(err.line or fn.lineno, name, err.message))
+            return fn
+
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and sp.generics:
+                node = rewritten(node, node.name)
+            elif isinstance(node, ast.ClassDef) and node.name in sp.generics:
+                out += self.specialisations(sp, sp.generics[node.name])
+                continue
+            elif isinstance(node, ast.ClassDef) and node.name in sp.classes and sp.generics:
+                node = copy.copy(node)
+                node.body = [
+                    rewritten(m, f"{node.name}.{m.name}") if isinstance(m, ast.FunctionDef) else m
+                    for m in node.body
+                ]
+            out.append(node)
+        return out
+
+    def specialisations(self, sp: Specialiser, g: Generic) -> list[ast.stmt]:
+        name = g.node.name
+        methods = [m for m in g.methods.values() if annotated(m) or m is g.init]
+        for m in methods:
+            self.origins[f"{name}.{m.name}"] = []
+        try:
+            sp.run(g, g.node)
+        except FrontendError as err:
+            self.errors.append(Error(err.line or g.init.lineno, f"{name}.__init__", err.message))
+            return []
+        if not g.leaves:
+            message = "this always raises an exception"
+            self.errors.append(Error(g.init.lineno, f"{name}.__init__", message))
+        for r in g.raising():
+            self.note_once(
+                r.raises.stmt.lineno,
+                f"{r.name}.__init__ always raises {r.raises.what} here, so there's nothing to "
+                "check",
+            )
+        for leaf in g.leaves:
+            self.specialised[leaf.name] = name
+            for m in methods:
+                # a method that __init__ calls is checked as a part of it
+                part = "__init__" if m.name in g.inlined else m.name
+                self.origins[f"{name}.{m.name}"].append(f"{leaf.name}.{part}")
+        self.functions_of = {**self.functions_of, **{x.name: x.functions for x in g.leaves}}
+        return list(sp.class_defs(g))
 
     def cases(self, f: Function, v: Variant, reported: set[tuple[int, str]]) -> list[Case]:
         """v's body for each case of the flags it tests. A flag is found when
@@ -1292,7 +1364,7 @@ class Translator:
             return
         methods = [m for m in node.body if isinstance(m, ast.FunctionDef)]
         init = next((m for m in reversed(methods) if m.name == "__init__"), None)
-        cls = ModuleClass(node.name, [], user=True)
+        cls = ModuleClass(node.name, [], user=True, functions=self.functions_of.get(node.name, {}))
         self.instance_dims(cls, init)
         if init is not None:
             cls.self_name = init.args.args[0].arg if init.args.args else "self"
@@ -1696,7 +1768,8 @@ class Translator:
             if index is not None:
                 self.locals[index] = INDEX
             params = self.init_params(cls, value)
-            thunks = self.bind_thunks(params, list(value.args), keywords_of(value))
+            keywords = {k: v for k, v in keywords_of(value).items() if k not in cls.functions}
+            thunks = self.bind_thunks(params, list(value.args), keywords)
             by_name = dict(zip((p.name for p in params), thunks))
             pairs = {
                 n: (p.name, i) for p in params if p.pair for i, n in enumerate(pair_names(p.name))
@@ -1865,18 +1938,118 @@ class Translator:
                 if args or keywords:
                     raise FrontendError(f"`{cls.name}` takes no arguments", e)
                 return ir.Tuple([])
+            given = {n: keywords.pop(n) for n in cls.functions}
             try:
-                return ir.Call(cls.init, self.flatten(params, self.bind(params, args, keywords), e))
+                terms = self.bind(params, args, keywords)
             except BindError as err:
                 raise FrontendError(
                     f"`{cls.name}` doesn't take these arguments: {err}", e
                 ) from None
+            by_name = {p.name: t for p, t in zip(params, terms)}
+            for name, f in given.items():
+                self.check_function(cls, name, f, by_name, e)
+            return ir.Call(cls.init, self.flatten(params, terms, e))
         callee = self.stubs.functions.get(cls.init)
         if callee is None:
             if args or keywords:
                 raise FrontendError(f"no stub for `{cls.init}`", e)
             return ir.Tuple([])
         return self.stub_call(callee, args, keywords, e)
+
+    # ---- functions that a constructor is given ----
+
+    def function_type(self, cls: ModuleClass, name: str) -> tuple[Json, Json, list[str]]:
+        """What a Callable[[T], U] parameter of cls's __init__ takes and
+        returns, over the instance dims and T's other dims, which are listed."""
+        ann = cls.functions[name]
+        elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else []
+        if len(elts) != 2 or not isinstance(elts[0], ast.List) or len(elts[0].elts) != 1:
+            raise FrontendError(
+                f"`{name}` must be a function of one array, "
+                '`Callable[[Float[Tensor, "..."]], Float[Tensor, "..."]]`',
+                ann,
+            )
+        what = f"parameter {name}"
+        scope = Scope(False, set(cls.ints))
+        takes, _ = typ_of(elts[0].elts[0], scope, True, what)
+        returns, _ = typ_of(elts[1], scope, False, what)
+        dims = []
+        for entry in takes[1] if takes[0] == "Array" else [None]:
+            if entry is None or entry[0] not in ("Id", "Int"):
+                raise FrontendError(f"the dims that `{name}` takes must be names or numbers", ann)
+            if entry[0] == "Id" and entry[1] not in cls.ints and entry[1] not in dims:
+                dims.append(entry[1])
+        known = {*cls.ints, *dims}
+        for entry in returns[1] if returns[0] == "Array" else [None]:
+            if entry is None or not dim_names(entry) <= known:
+                raise FrontendError(f"`{name}` must return a shape over the dims it takes", ann)
+        return takes, returns, dims
+
+    def call_function(self, base: Instance, name: str, args: list[Arg], keywords, e) -> Json:
+        """self.f(x), for a function that __init__ was given: what it returns
+        is what the annotation says, which check_function checks where the
+        module is made. Its own dims are at least 1 (see there)."""
+        takes, returns, dims = self.function_type(base.cls, name)
+        if len(args) != 1 or keywords or isinstance(args[0], ast.Starred):
+            raise FrontendError(f"`{ast.unparse(e.func)}` takes one array", e)
+        key = f"{base.cls.name}.{name}"
+        params = [[n, ir.IntType()] for n in base.cls.ints]
+        at_least_1 = [["Le", ir.Int(1), ir.Id(d)] for d in dims]
+        sig = ir.signature([*params, [f"({name}'s argument)", takes]], returns, at_least_1, [], [])
+        sig["instances"] = base.cls.instances()
+        self.env[key] = [sig]
+        return ir.Call(key, [*base.ints, self.arg_term(args[0], None)])
+
+    def check_function(
+        self, cls: ModuleClass, name: str, f: ast.expr, by_name: dict[str, Json], e: ast.AST
+    ) -> None:
+        """Check that f, a module made here for cls's parameter name, takes
+        and returns what the annotation says, whatever its argument: one with
+        any sizes, of at least 1. Most layers reject an empty array, and an
+        annotation has no place to say so."""
+        where = f"`{name}` of `{self.specialised.get(cls.name, cls.name)}`"
+        if not (self.in_init and self.before is not None and self.is_new_module(f)):
+            raise FrontendError(
+                f"{where} must be given a new module, in `__init__` and not in a list of modules",
+                e,
+            )
+        if cls.sources:
+            raise FrontendError(f"{where} can't be checked if `__init__` takes a config", e)
+        takes, returns, dims = self.function_type(cls, name)
+        ints = [by_name[n] for n in cls.ints]
+        params = [[n, ir.IntType()] for n in cls.ints]
+        key = f"{cls.name}.{name}"
+        at_least_1 = [["Le", ir.Int(1), ir.Id(d)] for d in dims]
+        some, result = f"an argument of {key}", f"the result of {key}"
+        self.env[some] = [ir.signature(params, takes, [], dims, at_least_1)]
+        self.env[result] = [
+            ir.signature(
+                [*params, ["(argument)", takes], ["(result)", returns]], ir.NoneType(), [], [], []
+            )
+        ]
+        me = self.instance(ast.Name(self.self_name, ast.Load()))
+        inst = self.built_instance(me, f"{key} on line {e.lineno}: {id(f)}", f, e)
+        x, y = f"({some})", f"({result})"
+        text = self.text(f)
+        self.before += [ir.At(f.lineno, text, ir.Let(x, ir.Call(some, ints)))]
+        t = self.method_call(inst, "forward", [("x", ir.Var(x))], {}, f)
+        self.before += [
+            ir.At(f.lineno, text, ir.Let(y, t)),
+            ir.At(
+                f.lineno, text, ir.Let("(checked)", ir.Call(result, [*ints, ir.Var(x), ir.Var(y)]))
+            ),
+        ]
+
+    def given_function(self, e: ast.expr) -> tuple[Instance, str] | None:
+        """The module and the parameter, if e is self.f, which __init__ sets
+        to a Callable that it was given."""
+        if not isinstance(e, ast.Attribute):
+            return None
+        base = self.field_of(e)
+        value = None if base is None else base.cls.fields[e.attr]
+        if isinstance(value, ast.Name) and value.id in base.cls.functions:
+            return base, value.id
+        return None
 
     def method_call(
         self, inst: Instance, name: str, args: list[Arg], keywords: dict[str, ast.expr], e: ast.AST
@@ -3109,6 +3282,8 @@ class Translator:
             return None
         if self.static_none(value):
             return ir.Let(name, ir.Tuple([]))
+        if isinstance(value, ast.Name) and value.id in inst.cls.functions:
+            return None  # what it takes and returns is checked where it's given
         cfg = self.config_value(value)
         if cfg is not None:
             # self.config = config: later reads go through the field
@@ -3465,6 +3640,9 @@ class Translator:
                 f"`self.name = {ast.unparse(f)}(...)`",
                 e,
             )
+        given = self.given_function(f)
+        if given is not None:
+            return self.call_function(*given, args, keywords, e)
         inst = self.instance(f)
         if inst is not None:
             return self.method_call(inst, "forward", args, keywords, e)
@@ -3658,7 +3836,7 @@ class Translator:
         exact. Otherwise it's some int that the checker doesn't know."""
         if len(e.args) != 1 or e.keywords or isinstance(e.args[0], ast.Starred):
             raise FrontendError(f"`{ast.unparse(e.func)}` takes one number", e)
-        (x,) = e.args
+        x = exact_quotient(e.args[0])
         if how == "int" and isinstance(x, ast.Constant) and isinstance(x.value, (int, float)):
             return ir.Lit(int(x.value))
         if isinstance(x, ast.BinOp) and isinstance(x.op, ast.Div):
@@ -3667,10 +3845,13 @@ class Translator:
         else:
             t = self.term(x)
         key = None
-        if self.in_instance:
+        # a specialised __init__ has no local variables, so there too the same
+        # expression is the same int
+        once = self.in_init and self.cls.name in self.specialised
+        if self.in_instance or once:
             # self's attributes all come from one run of __init__, where this
             # expression has one value
-            if not self.own:
+            if self.in_instance and not self.own:
                 raise FrontendError(
                     f"`{ast.unparse(e)}` is only known to the module whose __init__ computes it", e
                 )
@@ -3989,6 +4170,36 @@ def substitute(t: Json, inst: Instance) -> Json:
         return t
 
     return go(t)
+
+
+def exact_quotient(e: ast.expr) -> ast.expr:
+    """p * (n / 64.0) as (p * n) / 64, which is the same number: a float is
+    divided by a power of 2 exactly, for any n below 2 ** 53, and no size
+    comes near that."""
+    if not (isinstance(e, ast.BinOp) and isinstance(e.op, ast.Mult)):
+        return e
+    for p, q in [(e.left, e.right), (e.right, e.left)]:
+        if not (isinstance(q, ast.BinOp) and isinstance(q.op, ast.Div)):
+            continue
+        k = q.right.value if isinstance(q.right, ast.Constant) else None
+        if type(k) in (int, float) and k >= 1 and k == int(k) and int(k) & (int(k) - 1) == 0:
+            if any(isinstance(n, ast.Constant) and type(n.value) is float for n in ast.walk(p)):
+                continue
+            n = ast.copy_location(ast.BinOp(p, ast.Mult(), q.left), e)
+            d = ast.copy_location(ast.Constant(int(k)), q.right)
+            return ast.copy_location(ast.BinOp(n, ast.Div(), d), e)
+    return e
+
+
+def dim_names(e: Json) -> set[str]:
+    """The names in a dim entry, and `?` for anything but arithmetic on them."""
+    if e[0] == "Id":
+        return {e[1]}
+    if e[0] == "Int":
+        return set()
+    if e[0] in ("Add", "Sub", "Mul", "Div", "Min", "Max"):
+        return dim_names(e[1]) | dim_names(e[2])
+    return {"?"}
 
 
 def flag_label(key: str, value: bool) -> str:

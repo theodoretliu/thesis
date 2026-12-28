@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +53,34 @@ def run_checker(program: ir.Json, checker: Path) -> list[dict]:
 LOCATED = re.compile(r"in (\S+), line (\d+), (.*)", re.S)
 
 
+def alike(messages: list[tuple[int, str]], specialised: dict[str, str]) -> list[tuple[int, str]]:
+    """The messages about a class's specialisations, with those that say the
+    same of several as one: about the class, if they're about all of them."""
+    names = sorted(specialised, key=len, reverse=True)
+    count = Counter(specialised.values())
+    groups: dict[tuple[int, str], list[str]] = {}
+    about: dict[tuple[int, str], set[str]] = {}
+    for line, message in messages:
+        general, found = message, set()
+        for n in names:
+            if n in general:
+                general = general.replace(n, specialised[n])
+                found.add(n)
+        groups.setdefault((line, general), []).append(message)
+        about.setdefault((line, general), set()).update(found)
+    out = []
+    for (line, general), ms in groups.items():
+        found = about[line, general]
+        if found and len(found) == sum(count[c] for c in {specialised[n] for n in found}):
+            out.append((line, general))
+            continue
+        more = len(set(ms)) - 1
+        out.append(
+            (line, ms[0] + (f" (and so {more} other case{'s'[: more - 1]})" if more else ""))
+        )
+    return out
+
+
 def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     source = path.read_text()
     program, t = translate(source, stubs, str(path))
@@ -89,13 +118,22 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     ok = {
         f["name"]: f["body"] is not None and f["name"] not in failed for f in program["functions"]
     }
-    checked = sum(
-        any(c.body is not None for v in f.variants for c in v.cases) for f in t.functions.values()
-    )
-    passed = [
-        name for name, f in t.functions.items()
-        if f.variants and all(ok[c.name] for v in f.variants for c in v.cases)
-    ]  # fmt: skip
+    origins = {n: [n] for n in t.functions if n.rpartition(".")[0] not in t.specialised}
+    origins |= t.origins
+
+    def each(names: list[str], test) -> list[bool]:
+        """test for every variant and case of the functions."""
+        fs = [t.functions.get(n) for n in names]
+        return [
+            f is not None and test(c)
+            for f in fs
+            for v in (f.variants if f else [None])
+            for c in (v.cases if v else [None])
+        ]
+
+    checked = sum(any(each(ns, lambda c: c.body is not None)) for ns in origins.values())
+    passed = [n for n, ns in origins.items() if (xs := each(ns, lambda c: ok[c.name])) and all(xs)]
+    errors, notes = alike(errors, t.specialised), alike(notes, t.specialised)
     errors.sort(key=lambda e: e[0])
     return Report(
         errors=[f"{path}:{line}: {msg}" for line, msg in errors],

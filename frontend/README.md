@@ -274,7 +274,12 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
   `self.transformer.wte.weight = self.lm_head.weight` work as they would for attributes of `self`. The
   dict itself can't be called or used as a value.
 
-Modules can't be stored in locals yet, and an annotation can't name a module parameter's
+- `__init__` may take a class (`block: Type[Union[A, B]]`), a function that may be None
+  (`downsample: Optional[Callable[[Float[Tensor, "b i"]], Float[Tensor, "b o"]]]`), a list of ints or bools, and
+  flags, and may build modules in a method that changes `self`. It's checked for each of the choices, as classes like
+  `ResNet[block=A]`. See [docs/36-resnet.md](../docs/36-resnet.md).
+
+Elsewhere, modules can't be stored in locals yet, and an annotation can't name a module parameter's
 dims. Only direct subclasses of `nn.Module` are checked. See [docs/14-modules.md](../docs/14-modules.md),
 [docs/16-stacks.md](../docs/16-stacks.md) and [docs/21-the-model.md](../docs/21-the-model.md).
 

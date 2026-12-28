@@ -34,4 +34,4 @@ and `examples/fail/sequential.py`.
 - A call that repeats a module needs a statement of its own, not one side of `a if c else b`.
 - The modules of `*[...]` can't use the loop's variable (`nn.Linear(2 ** i, 2 ** (i + 1))`).
 - `self.net[0]`, a loop over an `nn.Sequential`, and an `OrderedDict` of modules aren't supported.
-- `nn.Sequential(*layers)`, for a list that the constructor fills, comes with the next milestones.
+- `nn.Sequential(*layers)`, for a list that the constructor fills, came with [36-resnet.md](36-resnet.md).

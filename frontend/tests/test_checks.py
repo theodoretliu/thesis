@@ -2380,6 +2380,317 @@ class Sequentials(Checks):
         )
 
 
+class Specialised(Checks):
+    """Constructors that take classes, functions, lists and flags, and build
+    modules in a method (docs/36)."""
+
+    HEAD = """
+            from typing import Callable, List, Type, Union
+
+            class A(nn.Module):
+                k: int = 1
+
+                def __init__(self, i: int, o: int):
+                    super().__init__()
+                    self.a = nn.Linear(i, o * self.k)
+
+                def forward(self, x: Float[Tensor, "b i"]) -> Float[Tensor, "b {self.a.out_features}"]:
+                    return self.a(x)
+
+            class B(nn.Module):
+                k: int = 2
+
+                def __init__(self, i: int, o: int):
+                    super().__init__()
+                    if o > 100:
+                        raise ValueError("too large")
+                    self.a = nn.Linear(i, o * self.k)
+
+                def forward(self, x: Float[Tensor, "b i"]) -> Float[Tensor, "b {self.a.out_features}"]:
+                    return self.a(x)
+"""
+
+    def module(self, params, init, ret="b o", body="self.net(x)", more=""):
+        def lines(s, n):
+            return textwrap.indent(textwrap.dedent(s).strip("\n"), " " * n)
+
+        return f"""{self.HEAD}
+            class M(nn.Module):
+                def __init__(self, i: int, o: int, {params}):
+                    super().__init__()
+{lines(init, 20)}
+
+{lines(more, 16)}
+
+                def forward(self, x: Float[Tensor, "b i"]) -> Float[Tensor, "{ret}"]:
+                    return {body}
+            """
+
+    CLASS = "c: Type[Union[A, B]]"
+
+    def test_classes(self):
+        for params, init in [
+            (self.CLASS, "self.net = nn.Sequential(c(i, 3), nn.Linear(3 * c.k, o))"),
+            ("c: Type[A] = A", "self.net = c(i, o)"),
+            ("c: Optional[Type[A]] = None", "if c is None:\n    c = A\nself.net = c(i, o)"),
+            ("c: Optional[Type[A]] = None", "self.net = nn.Linear(i, o) if c is None else c(i, o)"),
+            (self.CLASS, "self.net = nn.Linear(i, o) if c is A else c(i, o // 2 * 1)"),
+        ]:
+            with self.subTest(init):
+                self.assertEqual(report(self.module(params, init)).errors, [])
+        self.rejects(
+            self.module(self.CLASS, "self.net = nn.Sequential(c(i, 3), nn.Linear(3, o))"),
+            "in M[c=B].forward",
+            "expected in_features = 3, got 6",
+        )
+        self.rejects(
+            self.module("c: Optional[Type[A]] = None", "self.net = c(i, o)"),
+            "in M[c=None].__init__: unsupported call `None(i, o)`",
+        )
+
+    def test_calls(self):
+        """The arguments select a specialisation."""
+        m = self.module(self.CLASS + ", wide: bool = False", """
+            n = 7
+            if wide:
+                n *= 2
+            self.net = nn.Sequential(c(i, n), nn.Linear(n * c.k, o))
+            """)  # fmt: skip
+        for call, message in [
+            ("M(n, n, B, True)", None),
+            ("M(n, n, wide=False, c=A)", None),
+            ("M(n, n, nn.Linear)", "`c` of `M` must be one of the classes `A`, `B`"),
+            ("M(n, n, A, n > 3)", "`wide` of `M` decides what it's made of"),
+            ("M(n, n)", "missing argument `c`"),
+            ("M(n, -1, A)", "Precondition not provable"),
+        ]:
+            src = f"""{m}
+            def make(n: int) -> M:
+                return {call}
+            """
+            with self.subTest(call):
+                if message is None:
+                    self.assertEqual(report(src).errors, [])
+                else:
+                    self.rejects(src, message)
+
+    def test_methods(self):
+        """A method that __init__ calls runs there, and changes self."""
+        make = """
+            def make(self, c, n: int, k: int, wide=False) -> nn.Sequential:
+                layers = []
+                if wide or self.at != n * c.k:
+                    layers.append(nn.Linear(self.at, n * c.k))
+                self.at = n * c.k
+                for _ in range(k):
+                    layers.append(nn.Linear(self.at, self.at))
+                return nn.Sequential(*layers)
+            """
+        params = self.CLASS + ", sizes: List[int]"
+        init = """
+            self.at = 8
+            self.up = nn.Linear(i, self.at)
+            self.l1 = self.make(c, 8, sizes[0])
+            self.l2 = self.make(c, 16, sizes[1], wide=True)
+            self.net = nn.Linear(16 * c.k, o)
+            """
+        body = "self.net(self.l2(self.l1(self.up(x))))"
+        self.assertEqual(report(self.module(params, init, body=body, more=make)).errors, [])
+        for old, new, message in [
+            ("nn.Linear(16 * c.k, o)", "nn.Linear(16, o)", "in M[c=B].forward"),
+            ("self.l2(self.l1(self.up(x)))", "self.l1(self.l2(self.up(x)))", "in M"),
+            ("nn.Linear(self.at, self.at)", "nn.Linear(self.at, self.at + 1)", "in M[c=A].forward"),
+        ]:
+            src = self.module(params, init, body=body, more=make)
+            self.assertIn(old, src)
+            with self.subTest(new):
+                self.rejects(src.replace(old, new), message)
+        src = self.module(params, init, body=body, more=make)
+        call = (
+            "\n            def f(n: int) -> M:\n                return M(n, n, A, {})\n            "
+        )
+        self.assertEqual(report(src + call.format("[1, 2]")).errors, [])
+        self.rejects(src + call.format("[1]"), "`sizes` needs at least 2 items, and has 1")
+        self.rejects(src + call.format("n"), "`sizes` must be a list written out here")
+
+    FUNCTION = """f: Optional[
+                        Callable[[Float[Tensor, "b i"]], Float[Tensor, "b o"]]] = None"""
+
+    def test_functions(self):
+        """What a Callable is given is checked to do what it says."""
+        block = self.module(
+            self.FUNCTION,
+            """
+            assert f is not None or i == o
+            self.net = nn.Linear(i, o)
+            self.f = f
+            """,
+            body="self.net(x) + (x if self.f is None else self.f(x))",
+        )
+        self.assertEqual(report(block).errors, [])
+        self.rejects(
+            block.replace("assert f is not None or i == o", "pass"), "in M[f=None].forward"
+        )
+        self.rejects(block.replace("else self.f(x)", "else self.f(self.f(x))"), "in M[f=given]")
+        for made, message in [
+            ("M(n, n)", None),
+            ("M(n, 3, nn.Linear(n, 3))", None),
+            ("M(n, 3, f=nn.Sequential(nn.Linear(n, 5), nn.Linear(5, 3)))", None),
+            # N needs n == 3, which is assumed: see the gaps in docs/36
+            ("M(n, 3)", None),
+            ("M(3, 4)", "always raises AssertionError"),
+            ("M(n, 3, nn.Linear(n, 4))", "in N.__init__, `nn.Linear(n, 4)`"),
+            ("M(n, 3, nn.Linear(4, 3))", "in N.__init__, `nn.Linear(4, 3)`"),
+            ("M(n, 3, n)", "whether `n` is None isn't known here"),
+        ]:
+            src = f"""{block}
+            class N(nn.Module):
+                def __init__(self, n: int):
+                    super().__init__()
+                    self.m = {made}
+
+                def forward(self, x: Float[Tensor, "b n"]) -> Float[Tensor, "b o"]:
+                    return self.m(x)
+            """
+            with self.subTest(made):
+                if message is None:
+                    self.assertEqual(report(src).errors, [])
+                else:
+                    self.rejects(src, message)
+
+    def test_guards(self):
+        """What a specialised module needs, a specialised one that makes it
+        needs too, if it makes any."""
+        inner = self.module("c: Type[A]", """
+            if o > 100:
+                raise ValueError("too large")
+            self.net = c(i, o)
+            """)  # fmt: skip
+        src = f"""{inner}
+            class N(nn.Module):
+                def __init__(self, o: int, c: Type[M], n: int):
+                    super().__init__()
+                    layers = []
+                    for _ in range(n):
+                        layers.append(M(o, o, A))
+                    self.net = nn.Sequential(*layers)
+
+                def forward(self, x: Float[Tensor, "b o"]) -> Float[Tensor, "b o"]:
+                    return self.net(x)
+
+            def f() -> N:
+                return N(OUT, M, TIMES)
+            """
+        for o, n, fails in [(100, 3, False), (101, 0, False), (101, 1, True)]:
+            made = src.replace("OUT", str(o)).replace("TIMES", str(n))
+            with self.subTest(o=o, n=n):
+                if fails:
+                    self.rejects(made, "always raises ValueError")
+                else:
+                    self.assertEqual(report(made).errors, [])
+
+    def test_lists_have_one_name(self):
+        for init in [
+            "xs = []\nys = xs\nys.append(nn.Linear(i, o))\nself.net = nn.Sequential(*xs)",
+            "xs = []\nself.add(xs)\nself.net = nn.Sequential(*xs)",
+            "xs = []\nxs = self.same(xs)\nself.net = nn.Sequential(*xs)",
+        ]:
+            more = """
+                def add(self, xs):
+                    self.n = 3
+                    xs.append(nn.Linear(3, 3))
+
+                def same(self, xs):
+                    self.n = 3
+                    return xs
+                """
+            with self.subTest(init):
+                self.rejects(self.module("c: Type[A]", init, ret="b i", more=more), "in M.__init__")
+
+    def test_loops(self):
+        for init, ret, message in [
+            # each iteration doubles it: unrolled, since the range is known
+            (
+                "n = i\nxs = []\nfor _ in range(3):\n    xs.append(nn.Linear(n, 2 * n))\n"
+                "    n = 2 * n\nself.net = nn.Sequential(*xs)",
+                "b 8*i",
+                None,
+            ),
+            (
+                "n = i\nxs = []\nfor _ in range(o):\n    xs.append(nn.Linear(n, 2 * n))\n"
+                "    n = 2 * n\nself.net = nn.Sequential(*xs)",
+                "b 8*i",
+                "isn't the same in each iteration",
+            ),
+            (
+                "xs = []\nfor n in [i, 3, 5]:\n    xs.append(nn.Linear(n, n))\n"
+                "self.net = nn.Sequential(*xs[:1])",
+                "b i",
+                "in M.__init__",
+            ),
+            (
+                "xs = []\nfor a, b in [(i, 3), (3, 5)]:\n    xs.append(nn.Linear(a, b))\n"
+                "self.net = nn.Sequential(*xs)",
+                "b 5",
+                "isn't supported in this `__init__` yet",
+            ),
+            (
+                "n = 4\nxs = [nn.Linear(i, n)]\nfor _ in range(o):\n"
+                "    xs += [nn.ReLU(), nn.Linear(n, n)]\nself.net = nn.Sequential(*xs)",
+                "b 4",
+                None,
+            ),
+        ]:
+            with self.subTest(init):
+                src = self.module("c: Type[A]", init, ret=ret)
+                if message is None:
+                    self.assertEqual(report(src).errors, [])
+                else:
+                    self.rejects(src, message)
+
+    def test_exact_quotients(self):
+        """p * (n / 64.0) is a quotient of ints, if 64 is a power of 2."""
+        for width, message in [
+            ("int(p * (128 / 64.0))", None),
+            ("int((128 / 64) * p)", None),
+            ("int(p * (128 / 48.0))", "in f"),
+            ("int(p * (96 / 64.0)) + 1", "in f"),
+            ("int(p * 0.5 * (256 / 64.0))", "in f"),
+        ]:
+            src = f"""
+            def f(p: int) -> Float[Tensor, "2*p"]:
+                return torch.zeros({width})
+            """
+            with self.subTest(width):
+                if message is None:
+                    self.assertEqual(report(src).errors, [])
+                else:
+                    self.rejects(src, message)
+
+    def test_an_int_that_decides(self):
+        self.rejects(
+            self.module(self.CLASS, "if i > 3:\n    i = 3\nself.net = c(i, o)"),
+            "depends on the values of ints",
+        )
+
+    def test_optional_ints(self):
+        src = self.module("c: Type[A], h: Optional[int] = None", """
+            if h is None:
+                self.net = c(i, o)
+            else:
+                self.net = nn.Sequential(c(i, h), nn.Linear(h, o))
+            """)  # fmt: skip
+        self.assertEqual(report(src).errors, [])
+
+    def test_wrong_program_is_not_ok(self):
+        """A parameter annotated with the class isn't one of its choices."""
+        src = f"""{self.module(self.CLASS, "self.net = c(i, o)", ret="b _")}
+            def f(m: M, x: Float[Tensor, "b n"]) -> Float[Tensor, "b n"]:
+                return m(x)
+            """
+        self.rejects(src, "in f")
+
+
 class Unsound(Checks):
     """Wrong code that once checked, found by working out the theory."""
 
