@@ -3674,7 +3674,9 @@ class Translator:
                 raise FrontendError(
                     f"`{ast.unparse(e)}` is only known to the module whose __init__ computes it", e
                 )
-            key = f"{self.cls.name}:{e.lineno}:{e.col_offset}"
+            # and its names written out: a function that makes a module may be
+            # called twice, with different arguments
+            key = f"{self.cls.name}:{e.lineno}:{e.col_offset}:{ast.dump(e)}"
         return ir.Opaque(self.text(e), key, t)
 
     def attribute(self, e: ast.Attribute) -> Json:

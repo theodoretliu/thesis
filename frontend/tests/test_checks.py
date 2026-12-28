@@ -2433,6 +2433,24 @@ class Unsound(Checks):
             with self.subTest(message):
                 self.rejects(src, message)
 
+    def test_an_unknown_int_of_different_arguments(self):
+        """half's two calls run the same int(...), on different numbers."""
+        module = """
+            def half(n: int, k: int) -> nn.Linear:
+                return nn.Linear(k, int(n * 0.5))
+
+            class M(nn.Module):
+                def __init__(self, a: int, b: int, k: int):
+                    super().__init__()
+                    self.a = half(a, k)
+                    self.b = half({}, k)
+
+                def forward(self, x: Float[Tensor, "t k"]) -> Float[Tensor, "t m"]:
+                    return self.a(x) + self.b(x)
+            """
+        self.rejects(module.format("b"), "in M.forward")
+        self.assertEqual(report(module.format("a")).errors, [])
+
     def test_a_loop_that_shrinks_an_array_once(self):
         """The guess, one less each time, goes negative: that once made
         everything after the loop check."""
