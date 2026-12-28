@@ -383,10 +383,15 @@ An `ok` means that no shape error can happen, for any sizes, as long as:
 - `assert`s hold. One in `__init__` that's known to be false is an error where the
   module is made, but one that may be false isn't
 
-Two errors that aren't about sizes are missed: `view` of an array that isn't
-contiguous, like `x.transpose(1, 2).view(...)` without `.contiguous()`, and a Python
-float where torch wants an array, like `torch.sin(0.5)`, since a float is read as an
-array with no dims.
+`view` also needs an array that's contiguous in memory, so it's an error after
+`transpose`, `permute`, `.T` or `expand`, and after what keeps their layout, like
+`relu` or `+`: use `.reshape(...)`, or `.contiguous()` first. It's an error even where
+torch happens to allow it. The checker takes any other array to be contiguous: a
+parameter, a function's result, an attribute and a slice.
+
+Some errors that aren't about sizes are missed: a wrong dtype, and a Python float
+where torch wants an array, like `torch.sin(0.5)`, since a float is read as an array
+with no dims.
 
 A function or method must be what its `def` says when it's called, so it's an error
 to bind its name again, to assign it (`M.forward = f`), or to decorate it with

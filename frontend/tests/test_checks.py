@@ -2439,3 +2439,95 @@ class Unsound(Checks):
                 self.rejects(src, message)
         r = report(module + "    def grow(self):\n        self.k = self.k + 1\n")
         self.assertIn("`M.grow` has no annotations, so it isn't checked", "\n".join(r.notes))
+
+    def test_view_needs_a_contiguous_array(self):
+        """Each of these was run in torch, with whether view(-1) raises."""
+        for body, ok in [
+            ("x.transpose(0, 1)", False),
+            ("x.T", False),
+            ("x.permute(1, 0)", False),
+            ("rearrange(x, 'n m -> m n')", False),
+            ("F.relu(x.T)", False),
+            ("x.T.clone()", False),
+            ("(1 - x.T)", False),
+            ("x.T.unsqueeze(0)", False),
+            ("x.T[:2]", False),
+            ("x.unsqueeze(0).expand(3, -1, -1)", False),
+            ("x", True),
+            ("x.T.contiguous()", True),
+            ("x.T.softmax(-1)", True),
+            ("(x.T @ x)", True),
+            ("torch.cat([x.T, x.T])", True),
+            ("(x.unsqueeze(0).expand(3, -1, -1) + 1)", True),
+            ("rearrange(x, 'n m -> (m n)')", True),
+        ]:
+            src = f"""
+            from einops import rearrange
+
+            def direct(x: Float[Tensor, "n m"]) -> None:
+                y = {body}.view(-1)
+
+            def named(x: Float[Tensor, "n m"], p: float) -> None:
+                y = {body}
+                if p > 0:
+                    y = y + 0
+                z = y.view(-1)
+            """
+            with self.subTest(body):
+                if ok:
+                    self.accepts(src)
+                else:
+                    self.rejects(src, "in direct: `view` needs", "in named: `view` needs")
+        # the second iteration has what the first left
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "n n"], k: int) -> None:
+                for i in range(k):
+                    y = x.view(-1)
+                    x = x.T
+            """,
+            "`view` needs an array that's contiguous in memory, which `x.T` may not be",
+        )
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "1 m"]) -> None:
+                y = x.expand(4, -1)
+                y += 1
+            """,
+            "`y` can't be written in place",
+        )
+
+    def test_a_module_list_may_be_empty(self):
+        """What a layer's constructor asserts isn't known if there are none."""
+        src = """
+            class A(nn.Module):
+                def __init__(self, d: int, h: int):
+                    super().__init__()
+                    assert h >= 1 and d % h == 0
+
+            class B(nn.Module):
+                def __init__(self, k: int, d: int, h: int):
+                    super().__init__()
+                    assert h >= 1 and d >= 0
+                    self.layers = nn.ModuleList([A(d, h) for _ in range(k)])
+                    self.w = nn.Parameter(torch.zeros(d).reshape(h, d // h))
+            """
+        self.accepts(src, {"B.__init__": ["d % h == 0"]})
+
+    def test_more_edge_cases_of_torch(self):
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "b n d"], m: Bool[Tensor, "n n"]) -> Float[Tensor, "b n d"]:
+                return F.scaled_dot_product_attention(x, x, x, attn_mask=m, is_causal=True)
+            """,
+            "`attn_mask` can't be given if `is_causal` is true",
+        )
+        self.accepts(
+            """
+            from einops import reduce
+
+            def f(x: Float[Tensor, "n m"]) -> Float[Tensor, "n"]:
+                return reduce(x, "n m -> n", "max")
+            """,
+            {"f": ["m >= 1"]},
+        )

@@ -1677,11 +1677,11 @@ class Loops(unittest.TestCase):
         fs, errors = functions(STACK)
         self.assertEqual(errors, [])
         stmts = [s[3] for s in fs["Stack.__init__"]["body"] if s[0] == "At"]
-        # every layer is built by the same call, which is checked once
-        self.assertEqual(
-            stmts[0],
-            ["Let", "self.layers", ["Call", "Layer.__init__", [["Var", "d"], ["Var", "d"]]]],
-        )
+        # every layer is built by the same call, which is checked once, where
+        # there is one
+        call = ["Call", "Layer.__init__", [["Var", "d"], ["Var", "d"]]]
+        some = ["Lt", ["Lit", 0], ["Var", "n"]]
+        self.assertEqual(stmts[0], ["Let", "self.layers", ["If", some, call, ["Tuple", []]]])
 
     def test_loop(self):
         fs, _ = functions(STACK)
@@ -1845,9 +1845,14 @@ class ModuleDicts(unittest.TestCase):
                     [
                         ["Call", "torch.nn.Embedding.__init__", [["Var", "vocab"], ["Var", "d"]]],
                         [
-                            "Call",
-                            "torch.nn.Linear.__init__",
-                            [["Var", "d"], ["Var", "d"], ["Lit", 1]],
+                            "If",
+                            ["Lt", ["Lit", 0], ["Lit", 2]],
+                            [
+                                "Call",
+                                "torch.nn.Linear.__init__",
+                                [["Var", "d"], ["Var", "d"], ["Lit", 1]],
+                            ],
+                            ["Tuple", []],
                         ],
                     ],
                 ],

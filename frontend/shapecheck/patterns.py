@@ -113,9 +113,17 @@ def product(factors: list[Json]) -> Json:
     return out
 
 
-def rearrangement(f: str, pattern: str, lengths: list[str]) -> Overload:
+def only_permutes(pattern: str) -> bool:
+    """Whether a rearrange pattern reorders the axes and merges none, so the
+    result is the same memory in another order."""
+    left, right = map(parse, sides(pattern))
+    return names(left) != names(right) and all(g.bare for g in right)
+
+
+def rearrangement(f: str, pattern: str, lengths: list[str], nonempty: bool = False) -> Overload:
     """The signature of einops's rearrange, repeat or reduce for a pattern,
-    with these axes given as keyword arguments."""
+    with these axes given as keyword arguments. nonempty is whether what's
+    reduced must have an entry, as for a max."""
     left, right = map(parse, sides(pattern))
     before, after = names(left), names(right)
     distinct(before)
@@ -168,6 +176,10 @@ def rearrangement(f: str, pattern: str, lengths: list[str]) -> Overload:
             size[rest[0]] = ir.binop("Div", dim, product(known)) if known else dim
             known.append(size[rest[0]])
         requires.append(["Eq", product(known), dim])
+
+    if nonempty:
+        gone = [size[a] for a in before if a not in after]
+        requires += [["Le", ir.Int(1), d] for d in gone]
 
     result: list[Json] = []
     for g in right:

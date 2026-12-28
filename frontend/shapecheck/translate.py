@@ -181,6 +181,14 @@ class ModuleItems:
 
 
 @dataclass
+class Permuted:
+    """An array whose entries aren't in memory in the order of its dims."""
+
+    why: str  # what made it so, e.g. x.transpose(1, 2)
+    expanded: bool  # whether several of its entries are the same memory
+
+
+@dataclass
 class State:
     """What's known about a body's locals at some point (see Translator)."""
 
@@ -193,6 +201,7 @@ class State:
     lists: set[str]
     after_loop: set[str]
     one_branch: set[str]
+    permuted: dict[str, Permuted]
 
 
 @dataclass
@@ -577,6 +586,20 @@ DECORATORS = {
     "torch.no_grad", "torch.enable_grad", "torch.inference_mode", "jaxtyping.jaxtyped",
 }  # fmt: skip
 
+# what gives an array with its dims in another order than in memory
+PERMUTES = {"transpose", "permute", "T", "mT", "expand"}
+
+# what gives an array that shares x's memory, or, for the second, a new one
+# laid out as x is: x.transpose(1, 2).relu() can't be viewed either. others, like
+# softmax or a matmul, give an array that can. each was run in torch
+SAME_MEMORY = {"detach", "unsqueeze", "split", "chunk", "to", "type_as"}
+SAME_LAYOUT = {
+    "relu", "gelu", "silu", "softplus", "sigmoid", "tanh", "abs", "exp", "log", "sqrt", "rsqrt",
+    "square", "sin", "cos", "pow", "clone", "float", "half", "bool", "long", "int", "cpu", "cuda",
+    "add", "sub", "mul", "div", "clamp", "dropout", "sort", "argsort", "where", "zeros_like",
+    "ones_like", "randn_like", "maximum", "minimum",
+}  # fmt: skip
+
 # methods that change what calling a module, or reading an attribute, does
 HOOKS = {"__call__", "__getattr__", "__getattribute__", "__setattr__", "__new__"}
 
@@ -688,6 +711,7 @@ class Translator:
         self.nones: set[str] = set()  # locals that are None here
         self.value_locals: dict[str, str] = {}  # locals that aren't shapes, e.g. a torch.device
         self.masks: set[str] = set()  # locals known to be boolean arrays
+        self.permuted: dict[str, Permuted] = {}  # locals that may not be contiguous
         self.lists: set[str] = set()  # locals that are lists of arrays, which can grow
         self.growing: set[str] = set()  # the names that the body appends to
         self.after_loop: set[str] = set()  # names bound only inside a loop's body
@@ -1822,6 +1846,7 @@ class Translator:
         self.value_locals = {}
         self.masks = {a.arg for a in all_args(f.node) if is_bool_array(a.annotation)}
         self.lists = set()
+        self.permuted = {}
         self.growing = appended_names(f.node.body)
         self.after_loop = set()
         self.one_branch = set()
@@ -2045,13 +2070,14 @@ class Translator:
             set(self.lists),
             set(self.after_loop),
             set(self.one_branch),
+            dict(self.permuted),
         )
 
     def restore(self, s: State) -> None:
         self.locals, self.module_locals = dict(s.locals), dict(s.module_locals)
         self.config_locals, self.nones = dict(s.config_locals), set(s.nones)
         self.value_locals, self.masks = dict(s.value_locals), set(s.masks)
-        self.lists = set(s.lists)
+        self.lists, self.permuted = set(s.lists), dict(s.permuted)
         self.after_loop, self.one_branch = set(s.after_loop), set(s.one_branch)
         # a term may depend on what was known, e.g. on whether a local is None
         self.terms = {}
@@ -2084,6 +2110,7 @@ class Translator:
                 names.append(name)
                 if n not in b.masks:
                     self.masks.discard(n)
+        self.permuted.update((n, p) for n, p in b.permuted.items() if n in self.locals)
         self.one_branch |= b.one_branch
         self.after_loop |= b.after_loop
         return names
@@ -2096,6 +2123,7 @@ class Translator:
         self.value_locals.pop(name, None)
         self.masks.discard(name)
         self.lists.discard(name)
+        self.permuted.pop(name, None)
 
     def is_context(self, item: ast.withitem) -> bool:
         """torch.no_grad() and the like, which don't affect shapes."""
@@ -2194,6 +2222,18 @@ class Translator:
         target = targets[-1].id
         # a mask the body reassigns may not be one from the second iteration
         self.masks -= assigned
+        # and an array may be as the last assignment to it in the body leaves it
+        permuted_before = dict(self.permuted)
+        last_values = {
+            n.targets[0].id: n.value
+            for x in s.body
+            for n in ast.walk(x)
+            if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+        }
+        for name in sorted(last_values.keys() & self.locals.keys()):
+            p = self.permutation(last_values[name])
+            if p is not None:
+                self.permuted[name] = p
         var = self.assign(target)
         first: list[Json] = []
         if items is not None:
@@ -2245,6 +2285,11 @@ class Translator:
         self.locals, self.module_locals, self.nones = locals_before, modules_before, nones_before
         self.config_locals, self.value_locals = configs_before, values_before
         self.masks = masks_before - assigned
+        for _, _, state in jumps:
+            permuted_before.update(state.permuted)
+        self.permuted = {
+            n: p for n, p in {**permuted_before, **self.permuted}.items() if n in self.locals
+        }
         self.lists = lists_before
         for name in (assigned | bound) - set(carried):
             self.locals.pop(name, None)
@@ -2646,7 +2691,11 @@ class Translator:
             target = s.targets[0] if len(s.targets) == 1 else None
             if isinstance(target, ast.Tuple) and all(isinstance(x, ast.Name) for x in target.elts):
                 t = self.term(s.value)
-                return ir.Unpack([self.assign(x.id) for x in target.elts], t)
+                p = self.permutation(s.value)
+                names = [self.assign(x.id) for x in target.elts]
+                if p is not None:
+                    self.permuted.update((x.id, p) for x in target.elts)
+                return ir.Unpack(names, t)
             if isinstance(target, ast.Attribute) and self.instance(target.value) is not None:
                 return self.set_attribute(target, s.value)
             if isinstance(target, ast.Subscript):
@@ -2669,7 +2718,10 @@ class Translator:
                 return ir.Let(name, t)
             t = self.term(s.value)
             mask = self.is_mask(s.value)
+            p = self.permutation(s.value)
             name = self.assign(target.id)
+            if p is not None:
+                self.permuted[target.id] = p
             if mask:
                 self.masks.add(target.id)
             return ir.Let(name, t)
@@ -2684,7 +2736,11 @@ class Translator:
                 raise FrontendError("only annotated assignments `x: T = ...` are supported", s)
             typ, _ = typ_of(s.annotation, self.scope, True, s.target.id)
             t = self.term(s.value)
-            return ir.LetAnnot(self.assign(s.target.id), typ, t)
+            p = self.permutation(s.value)
+            name = self.assign(s.target.id)
+            if p is not None:
+                self.permuted[s.target.id] = p
+            return ir.LetAnnot(name, typ, t)
         if isinstance(s, ast.Expr) and self.in_init and self.self_name is not None:
             appended = append_to(s.value, self.self_name)
             if appended is not None and appended[0] in self.cls.appended:
@@ -2772,9 +2828,14 @@ class Translator:
                 )
             return self.set_attribute(s.target, value)
         old = self.term(x)
+        self.check_writable(x, s)
         t = self.in_place(old, value, s)
         mask = self.is_mask(value)
+        # an array keeps its layout, and an int has none
+        p = self.permuted.get(s.target.id)
         name = self.assign(s.target.id)
+        if p is not None:
+            self.permuted[s.target.id] = p
         if mask:
             self.masks.add(s.target.id)
         return ir.Let(name, t)
@@ -2787,6 +2848,70 @@ class Translator:
             return ir.Stacked(ir.Var(self.locals[e.id]))
         return None
 
+    def permutation(self, e: ast.AST) -> Permuted | None:
+        """Why e may not be contiguous, if what the body does says so. An
+        array from elsewhere, like a parameter, is taken to be contiguous, and
+        a slice too: x[:, :n].view(b, n, h, d) is fine."""
+        if isinstance(e, ast.Name):
+            return self.permuted.get(e.id) if e.id in self.locals else None
+        if isinstance(e, ast.Subscript):
+            return self.permutation(e.value)
+        if isinstance(e, ast.UnaryOp):
+            return self.new_layout([e.operand])
+        if isinstance(e, ast.IfExp):
+            return self.permutation(e.body) or self.permutation(e.orelse)
+        if isinstance(e, ast.BinOp) and not isinstance(e.op, ast.MatMult):
+            return self.new_layout([e.left, e.right])
+        if isinstance(e, ast.Compare):
+            return self.new_layout([e.left, *e.comparators])
+        if isinstance(e, ast.Attribute):
+            if e.attr in PERMUTES and self.instance(e.value) is None:
+                return Permuted(self.text(e), False)
+            return None
+        if not isinstance(e, ast.Call):
+            return None
+        f, args = e.func, [*e.args, *(k.value for k in e.keywords)]
+        inst = self.instance(f)
+        if inst is not None:
+            # self.dropout(x)
+            alike = not inst.cls.user and inst.cls.name.split(".")[-1].lower() in SAME_LAYOUT
+            return self.new_layout(args) if alike else None
+        q = self.qualname(f)
+        if q is None:
+            if not isinstance(f, ast.Attribute) or self.instance(f.value) is not None:
+                return None
+            args = [f.value, *args]
+        elif q in patterns.FUNCTIONS:
+            pattern = next((a.value for a in args if isinstance(a, ast.Constant)), None)
+            if q.endswith(".rearrange") and patterns.only_permutes(pattern):
+                return Permuted(self.text(e), False)
+            return None
+        elif not q.startswith("torch."):
+            return None
+        name = f.attr if isinstance(f, ast.Attribute) else q.split(".")[-1]
+        if name.endswith("_"):
+            return self.permutation(args[0]) if args else None
+        if name in PERMUTES:
+            return Permuted(self.text(e), name == "expand")
+        if name in SAME_MEMORY:
+            return self.permutation(args[0]) if args else None
+        return self.new_layout(args) if name in SAME_LAYOUT else None
+
+    def new_layout(self, args: list[ast.expr]) -> Permuted | None:
+        """The layout of a new array computed from args entry by entry: that
+        of one that's permuted. An expanded one gets memory of its own."""
+        ps = [self.permutation(a) for a in args]
+        return next((p for p in ps if p is not None and not p.expanded), None)
+
+    def check_writable(self, x: ast.expr, e: ast.AST) -> None:
+        p = self.permutation(x)
+        if p is not None and p.expanded:
+            raise FrontendError(
+                f"`{ast.unparse(x)}` can't be written in place: `{p.why}` repeats the same "
+                "memory. Use `.clone()` first",
+                e,
+            )
+
     def in_place(self, old: Json, new: Arg, e: ast.AST) -> Json:
         """An operation that writes new into old, whose shape can't change."""
         callee = self.stubs.functions["operator.inplace"]
@@ -2796,6 +2921,7 @@ class Translator:
         self.nones.discard(name)
         self.masks.discard(name)
         self.lists.discard(name)
+        self.permuted.pop(name, None)
         self.value_locals.pop(name, None)
         self.after_loop.discard(name)
         self.one_branch.discard(name)
@@ -2897,14 +3023,16 @@ class Translator:
         element = self.list_element(value)
         if element is not None:
             # the modules are all built alike, so checking one constructor
-            # call checks them all (and asks for more when there are none)
+            # call checks them all, where there's one
             if element.index is not None:
                 raise FrontendError(
                     "the loop variable can only be used in an nn.ModuleList that's an attribute "
                     "of its own",
                     value,
                 )
-            value = element.call
+            low, high = self.range_bounds(element.over)
+            some = ir.Compare("Lt", low, high)
+            return ir.If(some, self.built(element.call, module=True), ir.Tuple([]))
         entries = self.dict_entries(value) if isinstance(value, ast.Call) else None
         if entries is not None:
             # each entry is built, like an attribute of its own
@@ -3210,6 +3338,12 @@ class Translator:
             callee = self.stubs.functions.get(q)
             if callee is None:
                 raise FrontendError(f"no stub for `{q}`", e)
+            if q.endswith(".scaled_dot_product_attention"):
+                mask = args[3] if len(args) > 3 else keywords.get("attn_mask")
+                causal = args[5] if len(args) > 5 else keywords.get("is_causal")
+                off = causal is None or (isinstance(causal, ast.Constant) and not causal.value)
+                if mask is not None and not off and not self.static_none(mask):
+                    raise FrontendError("`attn_mask` can't be given if `is_causal` is true", e)
             return self.stub_call(callee, args, keywords, e)
         if isinstance(f, ast.Name) and self.is_builtin(f, f.id):
             callee = self.stubs.functions.get(f"builtins.{f.id}")
@@ -3241,12 +3375,21 @@ class Translator:
             ):
                 # x.div_(y) writes x.div(y) into x
                 x = self.term(f.value)
+                self.check_writable(f.value, e)
                 g = ast.copy_location(ast.Attribute(f.value, base, ast.Load()), f)
                 callee = self.member(self.stubs.methods, g, "method")
                 t = self.stub_call(callee, [("receiver", x)] + args, keywords, e)
                 return self.in_place(x, ("new", t), e)
             callee = self.member(self.stubs.methods, f, "method")
-            return self.stub_call(callee, [("receiver", self.term(f.value))] + args, keywords, e)
+            x = self.term(f.value)
+            p = self.permutation(f.value) if f.attr == "view" else None
+            if p is not None:
+                raise FrontendError(
+                    f"`view` needs an array that's contiguous in memory, which `{p.why}` may not "
+                    "be: use `.reshape(...)`, or `.contiguous()` first",
+                    e,
+                )
+            return self.stub_call(callee, [("receiver", x)] + args, keywords, e)
         raise FrontendError(f"unsupported call `{ast.unparse(e)}`", e)
 
     def split_call(
@@ -3295,7 +3438,8 @@ class Translator:
             elif f == "einsum":
                 ov = patterns.einops_einsum(pattern.value)
             else:
-                ov = patterns.rearrangement(f, pattern.value, list(keywords))
+                nonempty = f == "reduce" and how.value in ("min", "max")
+                ov = patterns.rearrangement(f, pattern.value, list(keywords), nonempty)
         except patterns.PatternError as err:
             raise FrontendError(f"in the pattern `{pattern.value}`: {err}", pattern) from None
         given = "".join(f", {k}" for k in keywords)
