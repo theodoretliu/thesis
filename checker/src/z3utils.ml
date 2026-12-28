@@ -11,6 +11,11 @@ let solver =
   Z3.Solver.set_parameters s p;
   s
 
+(* whether the assertions, and es, can all hold. Z3 may raise when the time is
+   up, instead of answering that it's unknown *)
+let check (es : Z3.Expr.expr list) : Z3.Solver.status =
+  try Z3.Solver.check solver es with Z3.Error _ -> Z3.Solver.UNKNOWN
+
 let made = ref 0 (* the names made so far *)
 
 let mk_string () =
@@ -81,7 +86,7 @@ let model : unit -> Z3.Model.model option =
     | Some (s, m) when s = !state -> m
     | _ ->
         let m =
-          match Z3.Solver.check solver [] with
+          match check [] with
           | Z3.Solver.SATISFIABLE -> Z3.Solver.get_model solver
           | _ -> None
         in
@@ -97,8 +102,7 @@ let prove : Z3.Expr.expr -> bool =
         | None -> false
       in
       (not refuted)
-      && Z3.Solver.check solver [ Z3.Boolean.mk_not ctx f ]
-         = Z3.Solver.UNSATISFIABLE)
+      && check [ Z3.Boolean.mk_not ctx f ] = Z3.Solver.UNSATISFIABLE)
 
 let mk_int_var i =
   let var_name = mk_string () in

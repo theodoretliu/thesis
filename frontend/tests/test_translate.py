@@ -1191,9 +1191,11 @@ class Flags(unittest.TestCase):
 
     def test_ensures_are_common_to_the_cases(self):
         fs, _ = functions(FLAGS)
-        # the assert is only reached without the fast path
-        for name in [n for n in fs if n.startswith("Masked.__init__")]:
-            self.assertEqual(fs[name]["sig"]["ensures"], [])
+        # the assert is only reached without the fast path, so callers don't
+        # know it, but that case proves it
+        stated = {n: f["sig"]["ensures"] for n, f in fs.items() if n.startswith("Masked.__init__")}
+        self.assertEqual(stated["Masked.__init__"], [])
+        self.assertIn([["Le", ["Int", 1], ["Id", "n"]]], stated.values())
 
     def test_errors(self):
         for src, msg in [

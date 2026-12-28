@@ -439,6 +439,50 @@ def class_constants(node: ast.ClassDef, assigned: set[str]) -> dict[str, ast.Con
     return out
 
 
+@dataclass
+class Binding:
+    """A statement in a module's or a class's body that gives a name a value.
+    maybe is whether it's in another statement, like an `if`, or a function
+    that declares the name global, so it may not run."""
+
+    name: str
+    node: ast.AST
+    maybe: bool
+
+
+def bindings(body: list[ast.stmt]) -> list[Binding]:
+    """What the names of a body are bound to, in order."""
+    out: list[Binding] = []
+
+    def visit(n: ast.AST, maybe: bool) -> None:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.append(Binding(n.name, n, maybe))
+            if isinstance(n, ast.ClassDef):
+                return
+            shared = {x for g in ast.walk(n) if isinstance(g, ast.Global) for x in g.names}
+            for x in ast.walk(n):
+                if isinstance(x, ast.Name) and not isinstance(x.ctx, ast.Load) and x.id in shared:
+                    out.append(Binding(x.id, x, True))
+            return
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            for a in n.names:
+                out.append(Binding(a.asname or a.name.split(".")[0], n, maybe))
+        elif isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            out.append(Binding(n.id, n, maybe))
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            out.append(Binding(n.name, n, True))
+        elif isinstance(n, ast.Lambda):
+            return
+        for child in ast.iter_child_nodes(n):
+            # a comprehension's variables are its own
+            if not isinstance(child, ast.comprehension):
+                visit(child, maybe or isinstance(child, ast.stmt))
+
+    for s in body:
+        visit(s, False)
+    return out
+
+
 def last(node: ast.expr | None) -> str | None:
     if isinstance(node, ast.Name):
         return node.id
@@ -532,6 +576,9 @@ CONTEXTS = {
 DECORATORS = {
     "torch.no_grad", "torch.enable_grad", "torch.inference_mode", "jaxtyping.jaxtyped",
 }  # fmt: skip
+
+# methods that change what calling a module, or reading an attribute, does
+HOOKS = {"__call__", "__getattr__", "__getattribute__", "__setattr__", "__new__"}
 
 
 @dataclass
@@ -692,12 +739,16 @@ class Translator:
             for n in ast.walk(tree)
             if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del))
         }
+        self.rebound(tree)
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and self.is_dataclass(node):
                 self.config_def(node)
         for node in tree.body:
             if isinstance(node, ast.FunctionDef):
-                if annotated(node):
+                unknown = [d for d in node.decorator_list if not self.is_transparent(d)]
+                if annotated(node) and unknown:
+                    self.unsupported_decorator(node, node.name, unknown[0])
+                elif annotated(node):
                     self.functions[node.name] = Function(node)
                     self.unannotated.discard(node.name)
                 else:
@@ -742,7 +793,9 @@ class Translator:
                     continue
                 # callers see one signature, which each case checks against
                 head = copy.deepcopy(v.overload.sig)
-                head["ensures"] = v.cases[0].sig["ensures"]
+                head["ensures"] = [
+                    x for x in v.cases[0].sig["ensures"] if x not in v.cases[0].facts
+                ]
                 functions.append({"name": v.name, "sig": head, "body": None})
                 functions += [
                     {"name": c.name, "sig": c.sig, "body": c.body, "group": v.name} for c in v.cases
@@ -782,11 +835,10 @@ class Translator:
             out.append(case)
         if any(c.flags for c in out):
             # an assert in __init__ that only some cases reach isn't a fact
-            # about every instance
             common = [x for x in out[0].sig["ensures"] if all(x in c.sig["ensures"] for c in out)]
+            # about every instance. the case itself keeps it, so it's proved
             for c in out:
                 c.facts = [x for x in c.sig["ensures"] if x not in common]
-                c.sig["ensures"] = common
         return out
 
     def report(
@@ -1055,10 +1107,121 @@ class Translator:
 
     # ---- classes ----
 
+    def rebound(self, tree: ast.Module) -> None:
+        """Check that what a name was read as is what it is when it's used: a
+        function or a class that something else replaces later is an error,
+        and an import that's replaced isn't used."""
+        bound: dict[str, list[Binding]] = {}
+        for b in bindings(tree.body):
+            bound.setdefault(b.name, []).append(b)
+        for name, bs in bound.items():
+            if all(isinstance(b.node, (ast.Import, ast.ImportFrom)) for b in bs):
+                # the last one that must run is the alias, unless one may follow
+                if len(bs) > 1 and any(b.maybe for b in bs) and name in self.aliases:
+                    self.aliases_only(name, bs)
+                continue
+            self.aliases.pop(name, None)
+            self.check_last(name, bs, name)
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and self.is_module_def(node):
+                self.replaced_methods(node, tree)
+        for b in bindings(tree.body):
+            if b.maybe and (
+                (isinstance(b.node, ast.FunctionDef) and annotated(b.node))
+                or (isinstance(b.node, ast.ClassDef) and self.is_module_def(b.node))
+            ):
+                self.notes.append(
+                    Error(
+                        b.node.lineno,
+                        None,
+                        f"skipped `{b.name}`: only definitions at the top level are checked",
+                    )
+                )
+
+    def aliases_only(self, name: str, bs: list[Binding]) -> None:
+        """An import that's only sometimes replaced by another names what both
+        do, or nothing."""
+
+        def target(n: ast.AST) -> str | None:
+            if isinstance(n, ast.Import):
+                return next(
+                    (
+                        a.name if a.asname else name
+                        for a in n.names
+                        if (a.asname or a.name.split(".")[0]) == name
+                    ),
+                    None,
+                )
+            assert isinstance(n, ast.ImportFrom)
+            return next(
+                (f"{n.module}.{a.name}" for a in n.names if (a.asname or a.name) == name), None
+            )
+
+        if len({target(b.node) for b in bs}) > 1:
+            del self.aliases[name]
+
+    def check_last(self, name: str, bs: list[Binding], key: str) -> None:
+        """An error if a def or a class isn't the last to bind its name."""
+        defs = [
+            b for b in bs if isinstance(b.node, (ast.FunctionDef, ast.ClassDef)) and not b.maybe
+        ]
+        if not defs or bs[-1] is defs[-1]:
+            return
+        kind = "class" if isinstance(defs[-1].node, ast.ClassDef) else "def"
+        line = getattr(bs[-1].node, "lineno", 0)
+        self.errors.append(
+            Error(
+                line,
+                key,
+                f"`{name}` is bound again here, so it may not be the `{kind}` on line "
+                f"{defs[-1].node.lineno}, which is what the checker reads it as",
+            )
+        )
+
+    def replaced_methods(self, node: ast.ClassDef, tree: ast.Module) -> None:
+        """An error for each method of a module class that isn't what a call
+        to it runs."""
+        bound: dict[str, list[Binding]] = {}
+        for b in bindings(node.body):
+            bound.setdefault(b.name, []).append(b)
+        for name, bs in bound.items():
+            self.check_last(name, bs, f"{node.name}.{name}")
+        methods = {n for n, bs in bound.items() if isinstance(bs[-1].node, ast.FunctionDef)}
+        for name in sorted(methods & HOOKS):
+            self.errors.append(
+                Error(
+                    bound[name][-1].node.lineno,
+                    f"{node.name}.{name}",
+                    f"a module that defines `{name}` isn't supported",
+                )
+            )
+        for n in ast.walk(tree):
+            if (
+                isinstance(n, ast.Attribute)
+                and not isinstance(n.ctx, ast.Load)
+                and n.attr in methods
+            ):
+                self.errors.append(
+                    Error(
+                        n.lineno,
+                        f"{node.name}.{n.attr}",
+                        f"`{ast.unparse(n)}` is assigned here, so a call to the method "
+                        f"`{n.attr}` may not run its `def`",
+                    )
+                )
+
+    def is_module_def(self, node: ast.ClassDef) -> bool:
+        return [self.qualname(b) for b in node.bases] == ["torch.nn.Module"] and not node.keywords
+
+    def unsupported_decorator(self, fn: ast.FunctionDef, name: str, d: ast.expr) -> None:
+        self.errors.append(
+            Error(fn.lineno, name, f"the decorator `@{ast.unparse(d)}` isn't supported yet")
+        )
+
     def class_def(self, node: ast.ClassDef) -> None:
         """An nn.Module subclass: its annotated methods are checked, and its
         __init__ gives its instance dims and its attributes."""
-        if [self.qualname(b) for b in node.bases] != ["torch.nn.Module"] or node.keywords:
+        if not self.is_module_def(node):
             self.notes.append(
                 Error(
                     node.lineno,
@@ -1086,13 +1249,7 @@ class Translator:
             unknown = [d for d in m.decorator_list if not self.is_transparent(d)]
             if unknown:
                 if annotated(m):
-                    self.errors.append(
-                        Error(
-                            m.lineno,
-                            key,
-                            f"the decorator `@{ast.unparse(unknown[0])}` isn't supported yet",
-                        )
-                    )
+                    self.unsupported_decorator(m, key, unknown[0])
                 continue
             # an __init__ with nothing to annotate is checked too
             nothing = (
@@ -1106,6 +1263,32 @@ class Translator:
             else:
                 self.functions.pop(key, None)
                 self.unannotated.add(key)
+                self.unchecked_writes(m, cls, key)
+
+    def unchecked_writes(self, m: ast.FunctionDef, cls: ModuleClass, key: str) -> None:
+        """A note for the attributes of self that a method which isn't checked
+        assigns, since the other methods rely on what __init__ made them."""
+        if m.name == "__init__" or not m.args.args:
+            return
+        me = m.args.args[0].arg
+        names = {
+            n.attr: n.lineno
+            for n in ast.walk(m)
+            if isinstance(n, ast.Attribute)
+            and not isinstance(n.ctx, ast.Load)
+            and isinstance(n.value, ast.Name)
+            and n.value.id == me
+            and n.attr in cls.fields
+        }
+        for name, line in names.items():
+            self.notes.append(
+                Error(
+                    line,
+                    None,
+                    f"`{key}` has no annotations, so it isn't checked: the other methods "
+                    f"assume that it keeps the value or shape of `{name}`",
+                )
+            )
 
     def is_transparent(self, d: ast.expr) -> bool:
         """Whether a decorator is one that doesn't change what a function
@@ -2915,6 +3098,10 @@ class Translator:
                     "only slices, ints, lists of ints, None and ... are supported in indexing "
                     f"yet: `{self.text(e)}`",
                     e,
+                )
+            elif isinstance(item, ast.Constant) and isinstance(item.value, bool):
+                raise FrontendError(
+                    f"a bool as an index adds a dim, and isn't supported: `{self.text(e)}`", e
                 )
             else:
                 # an int; the checker rejects anything else, like a mask

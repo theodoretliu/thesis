@@ -2286,6 +2286,44 @@ class Unsound(Checks):
         self.assertEqual(r.errors, [])
         self.assertIn("f assumes g(n) >= 0, which the checker can't know", "\n".join(r.notes))
 
+        r = report("""
+            def f(n: int) -> Float[Tensor, "k"]:
+                k = 3
+                for i in range(n):
+                    k = k - i
+                return torch.zeros(k)
+        """)
+        self.assertEqual(r.errors, [])
+        self.assertIn("f assumes k (after the loop) >= 0", "\n".join(r.notes))
+
+    def test_an_inherited_post_init(self):
+        """It may change any field, so what's known before it isn't after."""
+        src = """
+            @dataclass
+            class Base:
+                e: int = 4
+
+                def __post_init__(self):
+                    self.e = 5
+
+            @dataclass
+            class C(Base):
+                e: int = 4
+
+                def __post_init__(self):
+                    assert self.e == 4
+                    super().__post_init__()
+
+            class A(nn.Module):
+                def __init__(self, c: C):
+                    super().__init__()
+                    self.w = nn.Linear(4, c.e)
+
+                def forward(self, x: Float[Tensor, "n 4"]) -> Float[Tensor, "n 4"]:
+                    return self.w(x)
+            """
+        self.rejects(src, "in A.forward")
+
     def test_a_constructor_that_fails(self):
         src = """
             class A(nn.Module):
@@ -2307,3 +2345,97 @@ class Unsound(Checks):
             """
         self.rejects(src, "in B.__init__", "this call always fails: it asserts d % h == 0")
         self.accepts(src.replace("7", "8"), {"A.__init__": ["h >= 1", "d >= 0"]})
+
+    def test_an_assert_of_one_case(self):
+        """An assert that only one value of a flag reaches is assumed by the
+        methods where the flag has it, so the constructor must reach it."""
+        src = """
+            class M(nn.Module):
+                def __init__(self, d: int, h: int, c: int, fast: bool):
+                    super().__init__()
+                    assert h >= 1 and d >= 1
+                    self.h = h
+                    self.d = d
+                    self.fast = fast
+                    if fast:
+                        BEFORE
+                            pass
+                        assert d % h == 0
+
+                def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n _ _"]:
+                    if self.fast:
+                        return x.reshape(x.size(0), self.h, self.d // self.h)
+                    return x[:, :, None]
+            """
+        self.accepts(src.replace("BEFORE", "if c > 0:"))
+        for body in [
+            src.replace("BEFORE", "if c > 0:").replace("pass", "return"),
+            src.replace("BEFORE", "for i in range(c):").replace(
+                "pass\n                        assert", "assert"
+            ),
+        ]:
+            self.rejects(body, "Postcondition not provable: d % h == 0")
+
+    def test_edge_cases_of_torch(self):
+        """Each of these raises in torch 2."""
+        for params, call, message in [
+            ('x: Float[Tensor, "n d"]', "x.softmax(dim=2)", "dim = 2 < max(rank(A), 1) = 2"),
+            ('x: Float[Tensor, "n d"]', "torch.cumsum(x, dim=-3)", "<= dim = -3"),
+            ('x: Float[Tensor, "n d"]', "F.log_softmax(x, dim=4)", "dim = 4"),
+            ('x: Float[Tensor, "n d"]', "torch.sort(x, dim=3)[0]", "dim = 3"),
+            ('x: Float[Tensor, "n"]', "x.flatten(1)", "rank(A) = 0 >= 1"),
+            ('x: Float[Tensor, "n 0"]', "x.argmax(-1)", "A[dim] = 0 >= 1"),
+            ('x: Float[Tensor, "n 0"]', "x.amax(-1)", "A[dim] = 0 >= 1"),
+            ('x: Float[Tensor, "b 3 1 1"]', "F.max_pool2d(x, 2)", "kernel_size = 2 <= h = 1"),
+            ('x: Float[Tensor, "8 8"]', "F.max_pool2d(x, 2)", "No overload"),
+            ('x: Float[Tensor, "a b c 8 8"]', "F.avg_pool2d(x, 2)", "No overload"),
+            (
+                'x: Float[Tensor, "b c 8 8"], w: Float[Tensor, "4 c 3 3"]',
+                "F.conv2d(x, w, padding=-1)",
+                "padding = -1 >= 0",
+            ),
+            (
+                'x: Float[Tensor, "b c 8 8"], w: Float[Tensor, "4 c 0 0"]',
+                "F.conv2d(x, w)",
+                "kh = 0 >= 1",
+            ),
+            ('x: Float[Tensor, "3 d"]', "x[True]", "a bool as an index"),
+        ]:
+            with self.subTest(call):
+                self.rejects(f"def f({params}) -> None:\n    y = {call}\n", message)
+        # a number counts as having one dim here
+        for dims in ("", "*A"):
+            t = f'Float[Tensor, "{dims}"]'
+            self.accepts(f"def f(x: {t}) -> {t}:\n    return x.softmax(-1)\n")
+
+    def test_names_that_are_replaced(self):
+        """A def that something else replaces isn't what a call runs."""
+        f = 'def f(x: Float[Tensor, "n"]) -> Float[Tensor, "n"]:\n    return x\n'
+        module = (
+            "class M(nn.Module):\n"
+            "    def __init__(self, d: int):\n"
+            "        super().__init__()\n"
+            "        self.k = d\n"
+            '    def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n d"]:\n'
+            "        return x\n"
+        )
+        for src, message in [
+            (f + "f = torch.sum\n", "`f` is bound again here"),
+            (f + "if torch:\n    f = torch.sum\n", "`f` is bound again here"),
+            (f + "def g(h):\n    global f\n    f = h\n", "`f` is bound again here"),
+            ("@staticmethod\n" + f, "the decorator `@staticmethod` isn't supported"),
+            (
+                "relu = torch.sum\n" + f.replace("return x", "return relu(x)"),
+                "unknown function `relu`",
+            ),
+            (module + "    forward = torch.sum\n", "`forward` is bound again here"),
+            (module + "M.forward = torch.sum\n", "`M.forward` is assigned here"),
+            (
+                module + "    def __call__(self, x):\n        return 1\n",
+                "a module that defines `__call__` isn't supported",
+            ),
+        ]:
+            with self.subTest(src):
+                self.rejects(src, message)
+        r = report(module + "    def grow(self):\n        self.k = self.k + 1\n")
+        self.assertIn("`M.grow` has no annotations, so it isn't checked", "\n".join(r.notes))

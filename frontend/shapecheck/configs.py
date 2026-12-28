@@ -223,8 +223,12 @@ class PostInit:
                     kinds = self.unknown(x, kinds, seen | {f})
             if isinstance(n, ast.Call):
                 args = [*n.args, *(k.value for k in n.keywords)]
-                if any(isinstance(x, ast.Name) and x.id == self.self_name for x in args):
-                    # setattr(self, name, value), or a function that may do so
+                inherited = isinstance(n.func, ast.Name) and n.func.id == "super"
+                if inherited or any(
+                    isinstance(x, ast.Name) and x.id == self.self_name for x in args
+                ):
+                    # setattr(self, name, value), a function that may do so, or
+                    # the parent's __post_init__
                     self.facts = []
                     kinds = dict.fromkeys(kinds, "other")
         return kinds

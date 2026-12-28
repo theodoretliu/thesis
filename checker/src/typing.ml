@@ -1469,7 +1469,7 @@ let infer_relation ((fact, c) : Z3.Expr.expr * constr) : bool =
   | Some inf ->
       Z3utils.push ();
       Z3utils.add [ fact ];
-      let sat = Z3.Solver.check Z3utils.solver [] <> Z3.Solver.UNSATISFIABLE in
+      let sat = Z3utils.check [] <> Z3.Solver.UNSATISFIABLE in
       Z3utils.pop 1;
       if sat then (
         Z3utils.add [ fact ];
@@ -1863,7 +1863,7 @@ let refuted (c : constr) (e : Z3.Expr.expr) : bool =
   | BroadcastsTo _ -> false
   | Eq _ | Le _ | Lt _ ->
       Z3utils.prove (Z3.Boolean.mk_not Z3utils.ctx e)
-      && Z3.Solver.check Z3utils.solver [] <> Z3.Solver.UNSATISFIABLE
+      && Z3utils.check [] <> Z3.Solver.UNSATISFIABLE
 
 (* assume a signature's invariant about its int arguments. a fact the solver
    can't state here, like a quotient whose divisor isn't known to be positive,
@@ -1991,7 +1991,8 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
         (* a sign fact, like an inferred requires, may be inferred in turn;
            a relation must be proved, other than a % b == 0 and k <= x.size(i) *)
         let inferable = function
-          | Le (Int (0 | 1), Id _) | Lt (Int 0, Id _) -> true
+          | Le (Int (0 | 1), (Id _ | Index _)) | Lt (Int 0, (Id _ | Index _)) ->
+              true
           | _ -> false
         in
         let divides = function
@@ -2347,8 +2348,7 @@ let keep_inferred (saved : constr list) : unit =
 let inferred_so_far () : constr list =
   match !inference with Some inf -> inf.inferred | None -> []
 
-let satisfiable () : bool =
-  Z3.Solver.check Z3utils.solver [] <> Z3.Solver.UNSATISFIABLE
+let satisfiable () : bool = Z3utils.check [] <> Z3.Solver.UNSATISFIABLE
 
 (* a value with its list variables' unfoldings written out *)
 let rec expand_arg : arg -> arg = function
@@ -3688,7 +3688,8 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             let locals =
               if leaves body then
                 List.fold_left2
-                  (fun l (x, y) v -> StringMap.add x (opaque_ints y v) l)
+                  (fun l (x, y) v ->
+                    StringMap.add x (opaque_ints (y ^ " (after the loop)") v) l)
                   locals carried (left ())
               else locals
             in
@@ -4018,7 +4019,8 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             let after = solve (seeded before) in
             let locals =
               List.fold_left2
-                (fun l (x, y) v -> StringMap.add x (opaque_ints y v) l)
+                (fun l (x, y) v ->
+                  StringMap.add x (opaque_ints (y ^ " (after the loop)") v) l)
                 locals carried after
             in
             walk ~loop locals kinds mapping rest
@@ -4075,7 +4077,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
           List.iter (fun c -> assume c) fd.sg.requires;
           (* callers prove an inferred a % b == 0's divisor positive *)
           List.iter (assume ~positive:(fun _ -> true)) fd.sg.inferred;
-          if Z3.Solver.check Z3utils.solver [] = Z3.Solver.UNSATISFIABLE then
+          if Z3utils.check [] = Z3.Solver.UNSATISFIABLE then
             raise (TypeError "the requires clauses are contradictory"));
       let var_mapping, _, _ = mapping in
       let at_least k e = Z3.Arithmetic.mk_ge Z3utils.ctx e (mk_int_numeral k) in

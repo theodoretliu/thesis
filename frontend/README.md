@@ -371,6 +371,27 @@ resolve to the stub classes. Operators go to the stub module `operator`: `x @ w`
 checker only sees positional calls. When some of a stub's overloads don't accept the arguments, the call
 goes only to those that do, e.g. `torch.Tensor.sum (overload 2)`.
 
+## What an ok relies on
+
+An `ok` means that no shape error can happen, for any sizes, as long as:
+
+- each fact in a note holds. `f requires n >= 1` is for callers outside the file to
+  keep, and callers in it are checked. `f assumes int(x.sum()) >= 0` is about a value
+  that isn't known. An unannotated method that assigns `self.k` is taken to keep it
+- what's skipped, which a note says, doesn't change what is checked
+- the stubs are right about torch, and callers pass what the annotations say
+- `assert`s hold. One in `__init__` that's known to be false is an error where the
+  module is made, but one that may be false isn't
+
+Two errors that aren't about sizes are missed: `view` of an array that isn't
+contiguous, like `x.transpose(1, 2).view(...)` without `.contiguous()`, and a Python
+float where torch wants an array, like `torch.sin(0.5)`, since a float is read as an
+array with no dims.
+
+A function or method must be what its `def` says when it's called, so it's an error
+to bind its name again, to assign it (`M.forward = f`), or to decorate it with
+something other than `torch.no_grad` and the like.
+
 ## Stubs
 
 Library signatures are `.pyi` files under `stubs/`. `stubs/torch/nn/functional.pyi` is the module
