@@ -14,3 +14,4 @@ thesis.*
 .DS_Store
 __pycache__
 _opam
+.claude/worktrees
