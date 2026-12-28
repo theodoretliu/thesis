@@ -2273,6 +2273,35 @@ class Unsound(Checks):
             with self.subTest(message):
                 self.rejects(src, message)
 
+    def test_a_break_where_more_is_known(self):
+        """What's known where a loop is left, like that *S is empty, doesn't
+        change which dims are compared."""
+        src = """
+            def f(x: Float[Tensor, "*S a"], n: int) -> Float[Tensor, "*S a"]:
+                for i in range(n):
+                    if x.ndim == RANK:
+                        x = VALUE
+                        break
+                return x
+            """
+        for rank, other in [
+            ("1", "torch.zeros(x.size(-1) + 1)"),
+            ("2", "torch.zeros(x.size(0) + 1, x.size(1))"),
+        ]:
+            with self.subTest(rank):
+                at = src.replace("RANK", rank)
+                self.accepts(at.replace("VALUE", "torch.relu(x)"))
+                self.rejects(at.replace("VALUE", other))
+        # and a break that can't be reached isn't a way out
+        self.accepts("""
+            def f(x: Float[Tensor, "a"]) -> Float[Tensor, "a"]:
+                for i in range(1):
+                    x = torch.relu(x)
+                    assert i == 1
+                    break
+                return x
+        """)
+
     def test_unknown_ints(self):
         """An int that's only known to be one may be negative: it's assumed
         not to be, and that's reported."""

@@ -2498,14 +2498,15 @@ let either (a : change) (b : change) : change =
   | _ -> Grew
 
 (* how each of a value's dims and ints compares, in order. None if it's
-   another kind of value, or has another number of dims *)
+   another kind of value, or has another number of dims. there's one mark for
+   each of before's entries as it's written: more may be known here, e.g. that
+   *S is empty, but the marks of every way out of a loop must line up *)
 let rec differences (before : arg) (now : arg) : change list option =
   match (before, now) with
   | Arrays None, Arrays None -> Some []
   | Dimensions l1, Dimensions l2
   | Sizes l1, Sizes l2
   | Arrays (Some l1), Arrays (Some l2) ->
-      let l1 = Z3utils.expand l1 and l2 = Z3utils.expand l2 in
       let differs a b =
         if Z3utils.is_list_var a || Z3utils.is_list_var b then
           if a = b then Some Same else None
@@ -2518,10 +2519,25 @@ let rec differences (before : arg) (now : arg) : change list option =
              else if Z3utils.prove (Z3.Arithmetic.mk_le ctx a b) then Grew
              else Changed)
       in
-      if List.length l1 <> List.length l2 then None
-      else
-        let ds = List.map2 differs l1 l2 in
-        if List.mem None ds then None else Some (List.map Option.get ds)
+      (* what an entry is known to be here, against as many of now's *)
+      let rec go marks l1 now =
+        match l1 with
+        | [] -> if now = [] then Some (List.rev marks) else None
+        | d :: l1 -> (
+            let ds = Z3utils.expand [ d ] in
+            let k = List.length ds in
+            if List.length now < k then None
+            else
+              let these = List.filteri (fun i _ -> i < k) now
+              and rest = List.filteri (fun i _ -> i >= k) now in
+              match List.map2 differs ds these with
+              | [ Some m ] when not (Z3utils.is_list_var d) ->
+                  go (m :: marks) l1 rest
+              | ms when List.for_all (( = ) (Some Same)) ms ->
+                  go (Same :: marks) l1 rest
+              | _ -> None)
+      in
+      go [] l1 (Z3utils.expand l2)
   | Tuple l1, Tuple l2 when List.length l1 = List.length l2 ->
       let ds = List.map2 differences l1 l2 in
       if List.mem None ds then None else Some (List.concat_map Option.get ds)
@@ -2530,7 +2546,8 @@ let rec differences (before : arg) (now : arg) : change list option =
       Some [ (if same_value before now then Same else Changed) ]
   | _ -> None
 
-(* the value, not knowing the dims and ints that differences marked *)
+(* the value, not knowing the dims and ints that differences marked. a mark
+   other than Same is only ever a dim's: *S either stays or is an error *)
 let loosen (v : arg) (marks : change list) : arg =
   let marks = ref marks in
   let marked () =
@@ -2554,10 +2571,9 @@ let loosen (v : arg) (marks : change list) : arg =
         d'
   in
   let rec go = function
-    | Dimensions l -> Dimensions (List.map dim (Z3utils.expand l))
-    | Sizes l -> Sizes (List.map dim (Z3utils.expand l))
-    | Arrays l ->
-        Arrays (Option.map (fun l -> List.map dim (Z3utils.expand l)) l)
+    | Dimensions l -> Dimensions (List.map dim l)
+    | Sizes l -> Sizes (List.map dim l)
+    | Arrays l -> Arrays (Option.map (List.map dim) l)
     | Tuple l -> Tuple (List.map go l)
     | Maybe v -> Maybe (go v)
     | (Int | SymInt _ | LiteralInt _) as v ->
@@ -3464,23 +3480,27 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
   (* the carried locals after a loop that may break: what's the same at every
      way out is known. gives what to call at each, and then the values *)
   let exits here carried before =
+    let before = List.map expand_arg before in
     let marks = ref (List.map (fun _ -> []) carried) in
     let leave values =
-      marks :=
-        List.map2
-          (fun (((_, y), v), old) now ->
-            match differences v now with
-            | None ->
-                here (fun () ->
-                    raise
-                      (TypeError
-                         (Printf.sprintf
-                            "`%s` is %s before the loop, and %s where it's left"
-                            y (string_of_arg v) (string_of_arg now))))
-            | Some d when old = [] -> d
-            | Some d -> List.map2 either old d)
-          (List.combine (List.combine carried before) !marks)
-          values
+      (* code that can't run isn't a way out *)
+      if Z3utils.check [] <> Z3.Solver.UNSATISFIABLE then
+        marks :=
+          List.map2
+            (fun (((_, y), v), old) now ->
+              match differences v now with
+              | None ->
+                  here (fun () ->
+                      raise
+                        (TypeError
+                           (Printf.sprintf
+                              "`%s` is %s before the loop, and %s where it's \
+                               left"
+                              y (string_of_arg v) (string_of_arg now))))
+              | Some d when old = [] -> d
+              | Some d -> List.map2 either old d)
+            (List.combine (List.combine carried before) !marks)
+            values
     in
     (leave, fun () -> List.map2 loosen before !marks)
   in

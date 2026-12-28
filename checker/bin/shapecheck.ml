@@ -185,20 +185,32 @@ let check_all ({ env; items } : Ir_json.program) : result list =
           try f ()
           with KindError m -> raise (KindError ("in " ^ fd.name ^ ": " ^ m))
         in
+        (* a bug in the checker is an error in what it was checking, and the
+           others are still checked *)
+        let guarded f () =
+          try f () with
+          | (TypeError _ | KindError _) as e -> raise e
+          | (Invalid_argument _ | Not_found | Failure _ | Z3.Error _) as e ->
+              raise
+                (TypeError
+                   (Printf.sprintf "in %s: the checker itself failed (%s)"
+                      fd.name (Printexc.to_string e)))
+        in
         if not (only fd.name) then None
         else
           Some
             ( fd.name,
               reuse ~infer env fd @@ fun () ->
               error_of
-                (if not checked then
-                   in_fn (fun () ->
-                       check_signature fd.sg;
-                       [])
-                 else if infer then fun () -> infer_requires env fd
-                 else fun () ->
-                   check_fundef env fd;
-                   []) ))
+              @@ guarded
+                   (if not checked then
+                      in_fn (fun () ->
+                          check_signature fd.sg;
+                          [])
+                    else if infer then fun () -> infer_requires env fd
+                    else fun () ->
+                      check_fundef env fd;
+                      []) ))
       fds
   in
   let rec rounds ~only inferred n =
