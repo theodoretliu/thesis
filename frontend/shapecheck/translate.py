@@ -3704,6 +3704,8 @@ class Translator:
                 break
             if p.kind == "varargs":
                 rest, i = args[i:], len(args)
+                if not rest:
+                    raise BindError(f"`{p.name}` needs a size, or `()` for none")
                 if len(rest) == 1 and isinstance(rest[0], (ast.Tuple, ast.List)):
                     rest = list(rest[0].elts)  # reshape((n, d)) as well as reshape(n, d)
                 if any(isinstance(a, (ast.Tuple, ast.List)) for a in rest):

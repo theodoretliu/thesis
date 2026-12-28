@@ -2515,6 +2515,17 @@ class Unsound(Checks):
         self.accepts(src, {"B.__init__": ["d % h == 0"]})
 
     def test_more_edge_cases_of_torch(self):
+        """Found by fuzz_stubs.py."""
+        for call, message in [
+            ("x.reshape()", "`shape` needs a size, or `()` for none"),
+            ("torch.zeros()", "`size` needs a size, or `()` for none"),
+            ("F.cross_entropy(torch.zeros(2, 0), torch.zeros(2))", "c = 0 >= 1"),
+        ]:
+            with self.subTest(call):
+                self.rejects(f'def f(x: Float[Tensor, ""]) -> None:\n    y = {call}\n', message)
+        self.accepts(
+            'def f(x: Float[Tensor, "n"]) -> Float[Tensor, "n"]:\n    return x.permute(-1)'
+        )
         self.rejects(
             """
             def f(x: Float[Tensor, "b n d"], m: Bool[Tensor, "n n"]) -> Float[Tensor, "b n d"]:

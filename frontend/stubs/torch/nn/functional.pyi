@@ -75,7 +75,8 @@ def cross_entropy(
     *,
     ignore_index: int = -100,
     label_smoothing: float = 0.0,
-) -> Shaped[Tensor, ""]: ...
+) -> Shaped[Tensor, ""]:
+    assert c >= 1
 @overload
 def cross_entropy(
     input: Shaped[Tensor, "n c *D"],
@@ -83,7 +84,8 @@ def cross_entropy(
     *,
     ignore_index: int = -100,
     label_smoothing: float = 0.0,
-) -> Shaped[Tensor, ""]: ...
+) -> Shaped[Tensor, ""]:
+    assert c >= 1
 
 # stride defaults to the kernel size. a batch may be empty, but nothing else
 @overload

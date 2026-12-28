@@ -455,6 +455,13 @@ itself as `target`. `torch.dtype` and `torch.device` are kinds of values, with t
 the creation functions take `dtype` and `device`. `nn.ModuleList` and `nn.ModuleDict` have no stubs; the
 frontend handles them. A call with no stub is an error, never an unknown shape.
 
+`tests/fuzz_stubs.py` compares the stubs with torch on random calls. Run it after
+changing one (it needs torch, so `unittest` leaves it out):
+
+```sh
+uvx --python 3.12 --with torch --with numpy --with einops python -m tests.fuzz_stubs 1 400
+```
+
 ## The IR
 
 The JSON mirrors the OCaml types in `checker/src/typing.ml`. Each value is a list tagged with its
