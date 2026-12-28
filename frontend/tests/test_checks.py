@@ -2220,6 +2220,166 @@ class MadeModules(Checks):
                 self.assertNotEqual(report(self.module(init, body, params, ret)).errors, [])
 
 
+class Sequentials(Checks):
+    """nn.Sequential (docs/35)."""
+
+    def module(self, init, body, params, ret):
+        lines = "\n".join(" " * 20 + s for s in init.split("\n"))
+        return f"""
+            def mlp(d: int, k: int) -> nn.Sequential:
+                return nn.Sequential(nn.Linear(d, k), nn.GELU(), nn.Linear(k, d))
+
+            class Block(nn.Module):
+                def __init__(self, d: int):
+                    super().__init__()
+                    self.a = mlp(d, 2 * d)
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    return x + self.a(x)
+
+            class M(nn.Module):
+                def __init__(self, d: int, k: int, n: int):
+                    super().__init__()
+{lines}
+
+                def forward(self, x: Float[Tensor, "{params}"]) -> Float[Tensor, "{ret}"]:
+                    return {body}
+            """
+
+    def test_accepts(self):
+        for init, body, params, ret in [
+            ("self.a = nn.Sequential(nn.Linear(d, k), nn.ReLU())", "self.a(x)", "b d", "b k"),
+            ("self.a = nn.Sequential()", "self.a(x)", "b d", "b d"),
+            ("self.a = mlp(d, k)", "self.a(x)", "b d", "b d"),
+            (
+                "self.a = nn.Sequential(*[Block(d) for _ in range(n)], nn.Linear(d, k))",
+                "self.a(x)",
+                "b d",
+                "b k",
+            ),
+            (
+                "self.a = nn.Sequential(nn.Sequential(nn.Linear(d, k)), nn.Linear(k, n))",
+                "self.a(x)",
+                "b d",
+                "b n",
+            ),
+            (
+                "self.a = nn.Sequential(*[Block(d) for _ in range(n)])",
+                "self.a(self.a(x)) + self.a(x)",
+                "b d",
+                "b d",
+            ),
+            (
+                "self.a = nn.Sequential(nn.SiLU(), nn.Tanh(), nn.Sigmoid(), nn.Identity())",
+                "self.a(x)",
+                "b d",
+                "b d",
+            ),
+            ("self.a = nn.Sequential(nn.Flatten())", "self.a(x)", "b d k", "b d*k"),
+            ("self.a = nn.Sequential(nn.ReLU())", "self.a(x).view(-1)", "b d", "b*d"),
+        ]:
+            with self.subTest(init, body=body):
+                self.assertEqual(report(self.module(init, body, params, ret)).errors, [])
+
+    def test_rejects(self):
+        for init, body, params, ret, message in [
+            (
+                "self.a = nn.Sequential(nn.Linear(d, k), nn.Linear(d, k))",
+                "self.a(x)",
+                "b d",
+                "b k",
+                "expected in_features = d, got k",
+            ),
+            (
+                "self.a = nn.Sequential(*[nn.Linear(d, k) for _ in range(n)])",
+                "self.a(x)",
+                "b d",
+                "b k",
+                "`self.a(x)` must keep its shape in the loop",
+            ),
+            (
+                "self.a = nn.Sequential(nn.Linear(d, k), *[Block(d) for _ in range(n)])",
+                "self.a(x)",
+                "b d",
+                "b k",
+                "in M.forward",
+            ),
+            (
+                "self.a = nn.Sequential(nn.Linear(d, -1))",
+                "x",
+                "b d",
+                "b d",
+                "Precondition not provable",
+            ),
+            (
+                "self.a = nn.Sequential(*[nn.Linear(d, d - 1) for _ in range(1, 3)])",
+                "x",
+                "b d",
+                "b k",
+                "in M.forward",
+            ),
+            ("self.a = nn.Sequential(nn.ReLU())", "self.a(x, x)", "b d", "b d", "one argument"),
+            ("self.a = nn.Sequential(d)", "x", "b d", "b d", "must be built as"),
+            (
+                "self.a = nn.Sequential(*[nn.Linear(i, i) for i in range(n)])",
+                "x",
+                "b d",
+                "b d",
+                "can't use `i`",
+            ),
+            (
+                "self.a = nn.Sequential(*[Block(d) for _ in range(n)])",
+                "self.a(x) if x.size(0) > 3 else x",
+                "b d",
+                "b d",
+                "in a statement of its own",
+            ),
+            (
+                "self.a = nn.Sequential(nn.ReLU())",
+                "self.a(x.transpose(0, 1)).view(-1)",
+                "b d",
+                "b*d",
+                "`view` needs an array that's contiguous",
+            ),
+            ("self.a = nn.Sequential(nn.Flatten())", "self.a(x)", "d", "d 1", "in M.forward"),
+        ]:
+            with self.subTest(init, body=body):
+                self.rejects(self.module(init, body, params, ret), message)
+
+    def test_a_repeated_module_may_not_run(self):
+        """What a module of *[...] asserts isn't known after it: there may be
+        none."""
+        self.rejects(
+            """
+            class Pick(nn.Module):
+                def __init__(self, d: int):
+                    super().__init__()
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    assert x.size(0) >= 3
+                    return x
+
+            class M(nn.Module):
+                def __init__(self, d: int, n: int):
+                    super().__init__()
+                    self.a = nn.Sequential(*[Pick(d) for _ in range(n)])
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "d"]:
+                    return self.a(x)[2]
+            """,
+            "index 2 may be out of range",
+        )
+
+    def test_unknown_modules(self):
+        self.rejects(
+            """
+            def f(m: nn.Sequential, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                return m(x)
+            """,
+            "the modules of this nn.Sequential aren't known here",
+        )
+
+
 class Unsound(Checks):
     """Wrong code that once checked, found by working out the theory."""
 

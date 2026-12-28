@@ -265,6 +265,9 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
   layer in self.layers:` checks its body once, with `layer` as one of them. Each local the body reassigns
   must keep its shape, which makes the loop's invariant. A name only the body binds isn't known after the
   loop.
+- `self.net = nn.Sequential(nn.Linear(d, k), nn.ReLU(), *[Block(k) for _ in range(n)])`: a call gives each module
+  what the one before it returns. Those of `*[...]` are built alike and must keep the shape they're given. See
+  [docs/35-sequential.md](../docs/35-sequential.md).
 - `self.transformer = nn.ModuleDict(dict(wte=nn.Embedding(...), h=nn.ModuleList(...)))` (or with a dict
   literal whose keys are names) is a namespace of modules. `__init__` checks each entry's constructor,
   and `self.transformer.wte(idx)`, `for block in self.transformer.h:` and

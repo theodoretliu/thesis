@@ -7,12 +7,15 @@
 # instance satisfies them, so its methods may assume them. A class-level
 # annotation declares an attribute's shape, over the instance dims.
 
-from typing import overload
+from typing import Literal, overload
 
 from jaxtyping import Float, Int, Shaped
 from torch import Tensor
 
 class Module: ...
+
+# the frontend knows its modules, and calls each in turn
+class Sequential(Module): ...
 
 # a tensor that's a module's weight: torch.nn.Parameter is a Tensor subclass
 def Parameter(data: Shaped[Tensor, "*A"], requires_grad: bool = True) -> Shaped[Tensor, "*A"]: ...
@@ -46,6 +49,25 @@ class Dropout(Module):
 class ReLU(Module):
     def __init__(self, inplace: bool = False) -> None: ...
     def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
+
+class SiLU(Module):
+    def __init__(self, inplace: bool = False) -> None: ...
+    def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
+
+class Sigmoid(Module):
+    def forward(self, input: Float[Tensor, "*A"]) -> Float[Tensor, "*A"]: ...
+
+class Tanh(Module):
+    def forward(self, input: Float[Tensor, "*A"]) -> Float[Tensor, "*A"]: ...
+
+class Identity(Module):
+    def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
+
+# start_dim and end_dim are only stubbed at their defaults
+class Flatten(Module):
+    def __init__(self, start_dim: Literal[1] = 1, end_dim: Literal[-1] = -1) -> None: ...
+    def forward(self, input: Shaped[Tensor, "b *A"]) -> Shaped[Tensor, "b prod(A)"]:
+        assert rank(A) >= 1
 
 # while training, torch also rejects a batch with one value per channel (b * h *
 # w == 1), which isn't checked: it's fine in eval mode

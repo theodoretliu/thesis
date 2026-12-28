@@ -75,3 +75,10 @@ git push --quiet origin "$commit:refs/heads/main" || die "the push was refused"
 git reset --quiet --soft "$commit"
 git fetch --quiet origin main
 echo "landed $(git log --oneline -1 "$commit")"
+
+# keep the primary checkout current, if it's on main. this never overwrites
+# local changes: git refuses, and then it's only a warning
+if [[ $(git -C "$primary" symbolic-ref --quiet --short HEAD || true) == main ]]; then
+  git -C "$primary" merge --quiet --ff-only origin/main ||
+    echo "land: $primary is on main but wasn't updated; run git merge --ff-only there" >&2
+fi

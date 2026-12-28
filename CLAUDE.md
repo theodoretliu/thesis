@@ -65,6 +65,7 @@ Several sessions and agents work on this repository at once, and all land on
   lock, merges `origin/main`, runs every check on the result, and pushes one
   commit. If it reports a conflict or a failed check, nothing landed: fix it
   on your branch and run it again. Never force-push.
+- The primary checkout stays on `main`, and landing fast-forwards it.
 - Land at semantic checkpoints: a feature with its tests and docs, not a
   snapshot of work in progress.
 - The next free number in `docs/` is taken by whoever lands first. Renumber

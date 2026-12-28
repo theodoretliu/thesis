@@ -42,5 +42,5 @@ uvx --python 3.12 --with torch --with torchvision --with jaxtyping --with bearty
 | Milestone | Gaps |
 |---|---|
 | 1. The blocks | G1–G6 |
-| 2. `nn.Sequential` | G7 |
+| 2. `nn.Sequential` ([35-sequential.md](35-sequential.md), done) | G7 |
 | 3. The network | G8–G10 |

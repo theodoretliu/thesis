@@ -160,6 +160,34 @@ class Instance:
     cls: ModuleClass
     ints: list[Json]
     own: bool = False
+    # an nn.Sequential's modules, in order. None if they aren't known
+    parts: list[Part] | None = None
+
+    def mapped(self, f: Callable[[Json], Json]) -> Instance:
+        """The instance with f applied to its terms."""
+        parts = None
+        if self.parts is not None:
+            parts = [
+                Part(p.inst.mapped(f), p.bounds and (f(p.bounds[0]), f(p.bounds[1])))
+                for p in self.parts
+            ]
+        return Instance(self.cls, [f(t) for t in self.ints], self.own, parts)
+
+    def keeps_layout(self) -> bool:
+        """Whether it's sure to give an array laid out in memory as its
+        argument is (see Permuted)."""
+        if self.parts is not None:
+            return all(p.inst.keeps_layout() for p in self.parts)
+        return not self.cls.user and self.cls.name.split(".")[-1].lower() in SAME_LAYOUT
+
+
+@dataclass
+class Part:
+    """A module of an nn.Sequential, or one for each int in a range: those of
+    *[C(...) for _ in range(a, b)], which are all built alike."""
+
+    inst: Instance
+    bounds: tuple[Json, Json] | None = None
 
 
 @dataclass
@@ -572,6 +600,11 @@ MODULE_LIST_FORM = (
 )
 # the IR name of the index of an nn.ModuleList's module, in its instance's terms
 INDEX = "(index)"
+SEQUENTIAL = "torch.nn.Sequential"
+SEQUENTIAL_FORM = (
+    "an nn.Sequential must be built as `nn.Sequential(Module(...), ...)`, where an argument "
+    "may be `*[Module(...) for _ in range(n)]`"
+)
 MODULE_DICT = "torch.nn.ModuleDict"
 MODULE_DICT_FORM = "`nn.ModuleDict(dict(name=Module(...), ...))`"
 # a module dict's name for self, which no Python name can be: its entries are
@@ -597,7 +630,7 @@ SAME_LAYOUT = {
     "relu", "gelu", "silu", "softplus", "sigmoid", "tanh", "abs", "exp", "log", "sqrt", "rsqrt",
     "square", "sin", "cos", "pow", "clone", "float", "half", "bool", "long", "int", "cpu", "cuda",
     "add", "sub", "mul", "div", "clamp", "dropout", "sort", "argsort", "where", "zeros_like",
-    "ones_like", "randn_like", "maximum", "minimum",
+    "ones_like", "randn_like", "maximum", "minimum", "identity",
 }  # fmt: skip
 
 # methods that change what calling a module, or reading an attribute, does
@@ -720,6 +753,9 @@ class Translator:
         self.jumps: list[tuple[ast.stmt, list[str], State]] = []
         self.one_branch: set[str] = set()  # names that only one branch of an `if` binds
         self.branches = 0  # the run-time `if`s around the statement translated
+        # statements to run before the one translated, or None where a term
+        # may not be evaluated, as in one branch of `a if c else b`
+        self.before: list[Json] | None = None
         self.splits = 0  # those whose branches each go on to the end (see branch)
         self.owners: dict[str, str] = {}  # a checker function's Python function
         self.cls: ModuleClass | None = None  # the class of the method translated
@@ -1619,8 +1655,12 @@ class Translator:
         if not (isinstance(value, ast.Call) and self.qualname(value.func) == MODULE_LIST):
             return None
         comp = value.args[0] if len(value.args) == 1 and not value.keywords else None
+        return self.element_of(comp, value, f"an nn.ModuleList must be built as {MODULE_LIST_FORM}")
+
+    def element_of(self, comp: ast.expr | None, value: ast.expr, message: str) -> ListElement:
+        """The call that builds each module of [C(...) for i in range(n)]."""
         if not (isinstance(comp, ast.ListComp) and len(comp.generators) == 1):
-            raise FrontendError(f"an nn.ModuleList must be built as {MODULE_LIST_FORM}", value)
+            raise FrontendError(message, value)
         gen = comp.generators[0]
         if (
             gen.ifs
@@ -1631,13 +1671,13 @@ class Translator:
             or gen.iter.func.id != "range"
             or self.is_local("range")
         ):
-            raise FrontendError(f"an nn.ModuleList must be built as {MODULE_LIST_FORM}", gen)
+            raise FrontendError(message, gen)
         element = comp.elt
         if not (
             isinstance(element, ast.Call)
             and (self.class_named(element.func) or self.makes_module(element)) is not None
         ):
-            raise FrontendError(f"an nn.ModuleList must be built as {MODULE_LIST_FORM}", comp.elt)
+            raise FrontendError(message, comp.elt)
         i = gen.target.id
         used = any(isinstance(n, ast.Name) and n.id == i for n in ast.walk(element))
         return ListElement(element, i if used else None, gen.iter)
@@ -1672,8 +1712,89 @@ class Translator:
                 out.append(t if fld is None else self.config_field(t, fld, value))
             return out
 
+        if cls.name == SEQUENTIAL:
+            return Instance(cls, [], parts=self.parts(base, name, value, e))
         ints = self.field_terms_of(base, name, terms, e, f"the arguments that build `self.{name}`")
         return Instance(cls, [substitute(t, base) for t in ints])
+
+    def parts(self, base: Instance, name: str, value: ast.Call, e: ast.AST) -> list[Part]:
+        """The modules of base.name, which value, an nn.Sequential(...), builds."""
+        out = []
+        for i, a in enumerate(self.sequence(value)):
+            part = f"{name}[{i}]"
+            if not isinstance(a, ListElement):
+                if self.as_instance(base.cls, lambda a=a: self.is_new_module(a)):
+                    out.append(Part(self.built_instance(base, part, a, e)))
+                    continue
+                raise FrontendError(f"{SEQUENTIAL_FORM}: `{ast.unparse(a)}`", a)
+            low, high = self.field_terms_of(
+                base,
+                f"{part}'s range",
+                lambda a=a: list(self.range_bounds(a.over)),
+                e,
+                f"the number of modules in `self.{name}`",
+            )
+            inst = self.built_instance(base, part, a.call, e)
+            out.append(Part(inst, (substitute(low, base), substitute(high, base))))
+        return out
+
+    def is_new_module(self, e: ast.expr) -> bool:
+        """Whether e is a call that makes a module."""
+        return isinstance(e, ast.Call) and (
+            self.class_named(e.func) is not None or self.makes_module(e) is not None
+        )
+
+    def sequence(self, value: ast.Call) -> list[ast.expr | ListElement]:
+        """The arguments of an nn.Sequential(...): modules, and *[C(...) for _
+        in range(n)]."""
+        if value.keywords:
+            raise FrontendError(SEQUENTIAL_FORM, value)
+        out: list[ast.expr | ListElement] = []
+        for a in value.args:
+            if not isinstance(a, ast.Starred):
+                out.append(a)
+                continue
+            element = self.element_of(a.value, a, SEQUENTIAL_FORM)
+            if element.index is not None:
+                raise FrontendError(
+                    "the modules of `*[...]` in an nn.Sequential must all be built alike, so "
+                    f"they can't use `{element.index}`",
+                    a,
+                )
+            out.append(element)
+        return out
+
+    def apply(self, inst: Instance, args: list[Arg], keywords: dict[str, ast.expr], e) -> Json:
+        """A call to an nn.Sequential: each module is given what the one
+        before it returns."""
+        if inst.parts is None:
+            raise FrontendError("the modules of this nn.Sequential aren't known here", e)
+        if len(args) != 1 or keywords or isinstance(args[0], ast.Starred):
+            raise FrontendError("an nn.Sequential takes one argument", e)
+        t = self.arg_term(args[0], None)
+        for p in inst.parts:
+            if p.bounds is None:
+                t = self.method_call(p.inst, "forward", [("x", t)], {}, e)
+                continue
+            # a loop, which is a statement of its own
+            if self.before is None:
+                raise FrontendError(
+                    "a call to an nn.Sequential that repeats a module must be in a statement of "
+                    "its own, like `x = self.layer(x)`",
+                    e,
+                )
+            # no local can have this name, and the same call again in this
+            # statement gives the same value
+            name = self.text(e)
+            index = f"{name} (index)"
+            step = self.method_call(p.inst, "forward", [("x", ir.Var(name))], {}, e)
+            loop = ir.For(index, *p.bounds, [[name, name]], [ir.Let(name, step)])
+            self.before += [
+                ir.At(e.lineno, name, ir.Let(name, t)),
+                ir.At(e.lineno, name, loop),
+            ]
+            t = ir.Var(name)
+        return t
 
     def value_field(self, base: Instance, name: str, e: ast.AST) -> Json:
         """Any other attribute, e.g. self.d_k = d_model // h: the expression
@@ -1727,6 +1848,17 @@ class Translator:
         """A call to cls's constructor, which returns None; the frontend
         keeps track of the instance."""
         args, keywords = list(e.args), keywords_of(e)
+        if cls.name == SEQUENTIAL:
+            built = []
+            for a in self.sequence(e):
+                if isinstance(a, ListElement):
+                    some = ir.Compare("Lt", *self.range_bounds(a.over))
+                    built.append(ir.If(some, self.maybe_built(a.call), ir.Tuple([])))
+                elif self.is_new_module(a):
+                    built.append(self.built(a, module=True))
+                else:
+                    raise FrontendError(f"{SEQUENTIAL_FORM}: `{ast.unparse(a)}`", a)
+            return ir.Tuple(built)
         if cls.user:
             params = self.init_params(cls, e)
             if cls.init not in self.functions:
@@ -1751,6 +1883,8 @@ class Translator:
     ) -> Json:
         """A call to an instance's method, which takes its dims first."""
         key = f"{inst.cls.name}.{name}"
+        if inst.cls.name == SEQUENTIAL and name == "forward":
+            return self.apply(inst, args, keywords, e)
         if name == "__init__":
             raise FrontendError("calling `__init__` isn't supported", e)
         if name in inst.cls.attrs:
@@ -1979,7 +2113,12 @@ class Translator:
                     # checked for their preconditions, and otherwise unused
                     out.append(ir.At(s.lineno, self.text(s), ir.Let("(print)", ir.Tuple(terms))))
                 continue
-            stmt = self.stmt(s)
+            outer, self.before = self.before, []
+            try:
+                stmt = self.stmt(s)
+                out += self.before
+            finally:
+                self.before = outer
             if stmt is not None:
                 out.append(ir.At(s.lineno, self.text(s), stmt))
             if isinstance(s, ast.Return):
@@ -2250,8 +2389,7 @@ class Translator:
                     count = self.stub_call(self.stubs.functions["operator.sub"], args, {}, s)
                 first = [ir.Let(i, count)]
             var = index
-            terms = [renamed(t, INDEX, index) for t in items.inst.ints]
-            self.module_locals[target] = Instance(items.inst.cls, terms)
+            self.module_locals[target] = items.inst.mapped(lambda t: renamed(t, INDEX, index))
         if arrays is not None:
             index = f"{var} (index)"
             length = self.stub_call(self.stubs.functions["builtins.len"], [("x", arrays)], {}, s)
@@ -2779,7 +2917,13 @@ class Translator:
             if made is None or self.class_named(made.func) is not self.making:
                 name = self.making.name.rpartition(".")[2]
                 raise FrontendError(f"this must return a new module, `{name}(...)`", s)
-            return ir.Return(self.built(value, module=True))
+            t = self.built(value, module=True)
+            if self.making.name == SEQUENTIAL:
+                # its modules are each made, and the caller keeps track of it
+                assert self.before is not None
+                self.before.append(ir.At(s.lineno, self.text(s), ir.Let("(returned)", t)))
+                t = ir.Tuple([])
+            return ir.Return(t)
         if isinstance(s, ast.Return):
             ret = self.sig["ret"]
             if (
@@ -2874,7 +3018,7 @@ class Translator:
         inst = self.instance(f)
         if inst is not None:
             # self.dropout(x)
-            alike = not inst.cls.user and inst.cls.name.split(".")[-1].lower() in SAME_LAYOUT
+            alike = inst.keeps_layout()
             return self.new_layout(args) if alike else None
         q = self.qualname(f)
         if q is None:
@@ -3016,6 +3160,14 @@ class Translator:
         t = self.stub_call(callee, [("old", old), value], {}, target)
         return ir.Let(f"({name})", t)
 
+    def maybe_built(self, call: ast.Call) -> Json:
+        """built, for a module that may not be."""
+        outer, self.before = self.before, None
+        try:
+            return self.built(call, module=True)
+        finally:
+            self.before = outer
+
     def built(self, value: ast.expr, module: bool) -> Json:
         """The value of an attribute __init__ assigns: a module's constructor
         call, or any other term unless it must be a module (an entry of an
@@ -3032,7 +3184,7 @@ class Translator:
                 )
             low, high = self.range_bounds(element.over)
             some = ir.Compare("Lt", low, high)
-            return ir.If(some, self.built(element.call, module=True), ir.Tuple([]))
+            return ir.If(some, self.maybe_built(element.call), ir.Tuple([]))
         entries = self.dict_entries(value) if isinstance(value, ast.Call) else None
         if entries is not None:
             # each entry is built, like an attribute of its own
@@ -3067,6 +3219,14 @@ class Translator:
             # e is kept too, so that no other node can get its id
             self.terms[id(e)] = (e, self.term_of(e))
         return self.terms[id(e)][1]
+
+    def maybe_term(self, e: ast.expr) -> Json:
+        """term, for an expression that may not be evaluated."""
+        outer, self.before = self.before, None
+        try:
+            return self.term(e)
+        finally:
+            self.before = outer
 
     def term_of(self, e: ast.expr) -> Json:
         if isinstance(e, ast.Name):
@@ -3147,12 +3307,12 @@ class Translator:
             if self.static_none(a):
                 return self.term(b)
             t = self.term(a)
-            return ir.If(ir.Compare("Eq", t, ir.Lit(0)), self.term(b), t)
+            return ir.If(ir.Compare("Eq", t, ir.Lit(0)), self.maybe_term(b), t)
         if isinstance(e, ast.IfExp):
             test = self.condition(e.test)
             if isinstance(test, bool):
                 return self.term(e.body if test else e.orelse)
-            return ir.If(test, self.term(e.body), self.term(e.orelse))
+            return ir.If(test, self.maybe_term(e.body), self.maybe_term(e.orelse))
         if isinstance(e, (ast.Tuple, ast.List)):
             if any(isinstance(x, ast.Starred) for x in e.elts):
                 return self.shape_items(e.elts)  # (*x.shape[:-1], n) is a shape
