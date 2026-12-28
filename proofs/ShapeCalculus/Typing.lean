@@ -199,6 +199,9 @@ inductive Typed (O : Oracle) (G : Sigs) : State → Cmd → Post → Prop
           (.le b (.bin .add a (.var S.n)))).assume
           (.or (.eq (.var S.n) (.lit 0)) (.eq (.bin .add a (.var S.n)) b))) Q.norm →
       Typed O G S (.loop x y z c) Q
+  /-- A command may be checked once where a fact holds and once where it doesn't. -/
+  | cases {S c Q φ} : Typed O G (S.assume φ) c Q → Typed O G (S.assume (.not φ)) c Q →
+      Typed O G S c Q
   /-- Code that can't run isn't checked. -/
   | absurd {S c Q} : O.proves S.facts .ff → Typed O G S c Q
   | weaken {S S' c Q b} : Q.within b → Goes O S ⟨b, S'⟩ → Typed O G S' c Q →

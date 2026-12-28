@@ -1509,6 +1509,7 @@ let pending_sizes : StringSet.t ref = ref StringSet.empty
    solver keeps f's scope, which the enclosing Z3utils.scoped pops *)
 let attempt (f : unit -> 'a) : 'a =
   let unfoldings = !Z3utils.unfoldings and pending = !pending_sizes in
+  let trace = !Derivation.trace in
   let inferred = Option.map (fun inf -> inf.inferred) !inference in
   let level = Z3.Solver.get_num_scopes Z3utils.solver in
   Z3utils.push ();
@@ -1518,6 +1519,7 @@ let attempt (f : unit -> 'a) : 'a =
     Z3utils.pop (Z3.Solver.get_num_scopes Z3utils.solver - level);
     Z3utils.unfoldings := unfoldings;
     pending_sizes := pending;
+    Derivation.trace := trace;
     (match (!inference, inferred) with
     | Some inf, Some l -> inf.inferred <- l
     | _ -> ());
@@ -2146,7 +2148,9 @@ let check_overload_sigs (overloads : signature list) (argtyps : arg list) : arg
     | _ -> attempts
   in
   match List.rev inferred with
-  | Ok res :: _ -> res
+  | Ok res :: _ ->
+      Derivation.note (Over (List.length inferred - 1));
+      res
   | _ ->
       (* list the overloads that matched the most parameters *)
       let errors =
@@ -2319,6 +2323,19 @@ let rec string_of_stmt = function
   | Continue _ -> "continue"
   | Loop _ | For _ -> "for ..."
   | At (_, text, _) -> text
+
+(* whether evaluating it needs no solver, so it's evaluated whatever an and or
+   an or has tested before. proofs/Confirm/Elab.lean must agree *)
+let rec total_term = function
+  | Var _ | Lit _ | Scalar -> true
+  | Tup l | Shape l -> List.for_all total_term l
+  | _ -> false
+
+let rec total_cond = function
+  | Cmp (_, a, b) -> total_term a && total_term b
+  | Not c -> total_cond c
+  | And l | Or l -> List.for_all total_cond l
+  | Unknown l -> List.for_all total_term l
 
 (* an int's value as a solver term, if it's known *)
 let int_value : arg -> Z3.Expr.expr option = function
@@ -2711,6 +2728,34 @@ let rec growth (amounts : Z3.Expr.expr list) (before : arg) (after : arg) :
               SymInt (define_int ~label:(string_of_expr e) e))
             (grows x y)
       | _ -> None)
+
+(* the change that growth finds, for the derivation. origins says where each
+   of amounts is from *)
+let rec change_of amounts (origins : Derivation.amount list) (before : arg)
+    (after : arg) : Derivation.change =
+  let grows x y : Derivation.amount =
+    let step = Z3.Arithmetic.mk_sub Z3utils.ctx [ y; x ] in
+    match Z3utils.determined_int step with
+    | Some k -> By k
+    | None ->
+        Option.fold ~none:(Derivation.By 0) ~some:snd
+          (List.find_opt
+             (fun (a, _) -> Z3utils.prove_int_eq step a)
+             (List.combine amounts origins))
+  in
+  match (before, after) with
+  | _ when same_value before after -> Keep
+  | Dimensions l1, Dimensions l2 | Arrays (Some l1), Arrays (Some l2) ->
+      Dims
+        (List.map2
+           (fun x y : Derivation.amount ->
+             if x = y then By 0 else grows (Z3utils.mk_int x) (Z3utils.mk_int y))
+           (Z3utils.expand l1) (Z3utils.expand l2))
+  | Tuple l1, Tuple l2 -> Items (List.map2 (change_of amounts origins) l1 l2)
+  | _ -> (
+      match (int_value before, int_value after) with
+      | Some x, Some y -> Grows (grows x y)
+      | _ -> Keep)
 
 (* the list xs once x is appended to it *)
 let append_array (xs : arg) (x : arg) : arg =
@@ -3341,11 +3386,14 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
         | v -> raise (TypeError ("expected a list, got " ^ string_of_arg v)))
     | If (c, a, b) -> (
         let c = condition locals c in
-        let given = given ~expand:expand_arg in
-        let a = given c (fun () -> eval locals a) in
-        let b =
+        let given c f =
+          Derivation.branch (fun () -> given ~expand:expand_arg c f)
+        in
+        let a, on_a = given c (fun () -> eval locals a) in
+        let b, on_b =
           given (Z3.Boolean.mk_not Z3utils.ctx c) (fun () -> eval locals b)
         in
+        Derivation.note (If (false, on_a, on_b));
         match (a, b) with
         | Some a, Some b -> merge c a b
         | Some v, None | None, Some v -> v
@@ -3408,10 +3456,12 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     | Not c -> Z3.Boolean.mk_not ctx (condition locals c)
     | And cs ->
         Z3.Boolean.mk_and ctx
-          (operands locals ~until:(fun cs -> Z3.Boolean.mk_and ctx cs) cs)
+          (operands locals ~all:true
+             ~until:(fun cs -> Z3.Boolean.mk_and ctx cs)
+             cs)
     | Or cs ->
         Z3.Boolean.mk_or ctx
-          (operands locals
+          (operands locals ~all:false
              ~until:(fun cs -> Z3.Boolean.mk_not ctx (Z3.Boolean.mk_or ctx cs))
              cs)
     | Unknown ts ->
@@ -3449,18 +3499,31 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             unknown ())
   (* the operands of an and or an or. each one runs only if those before it
      don't decide the value, so what it says holds only then *)
-  and operands locals ~until cs =
-    List.fold_left
-      (fun before c ->
-        match before with
-        | [] -> [ condition locals c ]
-        | _ -> (
-            match
-              given ~expand:Fun.id (until before) (fun () -> condition locals c)
-            with
-            | Some c -> before @ [ c ]
-            | None -> before))
-      [] cs
+  and operands locals ~all ~until cs =
+    let steps = ref [] in
+    let values =
+      List.fold_left
+        (fun before c ->
+          let values, l =
+            Derivation.record @@ fun () ->
+            match before with
+            | [] -> [ condition locals c ]
+            | _ -> (
+                match
+                  given ~expand:Fun.id (until before) (fun () ->
+                      condition locals c)
+                with
+                | Some c -> before @ [ c ]
+                | None ->
+                    Derivation.note Dead;
+                    before)
+          in
+          steps := !steps @ [ (total_cond c, l) ];
+          values)
+        [] cs
+    in
+    Derivation.operands ~all !steps;
+    values
   in
   let constr_value ?positive mapping c =
     match constr_expr ?positive c mapping with
@@ -3566,20 +3629,29 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             in
             let not_c = Z3.Boolean.mk_not Z3utils.ctx c in
             let branch c stmts =
+              Derivation.branch @@ fun () ->
               given
                 ~expand:(Option.map (StringMap.map expand_arg))
                 c
                 (fun () -> walk ~loop locals kinds mapping stmts)
             in
-            let a = branch c body in
-            let b = branch not_c orelse in
+            let a, on_a = branch c body in
+            let b, on_b = branch not_c orelse in
             (* values that can't be joined, like arrays with different numbers
                of dims: what follows is checked after each branch instead *)
             let split c not_c body orelse =
               incr splits;
               Fun.protect ~finally:(fun () -> decr splits) @@ fun () ->
-              let a = branch c (body @ rest) in
-              let b = branch not_c (orelse @ rest) in
+              (* what the branch asserted, when it was checked by itself, may
+                 leave nothing after it that can run *)
+              let branch c stmts first =
+                match branch c stmts with
+                | None, steps -> (None, first @ steps)
+                | r -> r
+              in
+              let a, on_a = branch c (body @ rest) on_a in
+              let b, on_b = branch not_c (orelse @ rest) on_b in
+              Derivation.note (If (true, on_a, on_b));
               match (a, b) with
               | Some (Some a), Some (Some b) ->
                   let join _ v w =
@@ -3604,7 +3676,10 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                 (fun acc x -> StringMap.add x (here (fun () -> local x l)) acc)
                 locals names
             in
-            let continue l = walk ~loop l kinds mapping rest in
+            let continue l =
+              Derivation.note (If (false, on_a, on_b));
+              walk ~loop l kinds mapping rest
+            in
             match (a, b) with
             | Some (Some la), Some (Some lb) -> (
                 let join () =
@@ -3636,6 +3711,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             | _ ->
                 if rest <> [] then
                   here (fun () -> raise (TypeError "statements after return"));
+                Derivation.note (If (false, on_a, on_b));
                 None)
         | Let (x, t) ->
             let v = with_relations (fun () -> here (fun () -> eval locals t)) in
@@ -3714,15 +3790,30 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                 (List.combine carried before)
                 values
             in
-            Z3utils.scoped (fun () ->
-                in_loop ~break:leave ~continue:restored @@ fun () ->
-                match walk ~loop:true locals kinds mapping body with
-                | None -> ()
-                | Some after ->
-                    restored
-                      (List.map
-                         (fun (_, y) -> here (fun () -> local y after))
-                         carried));
+            let (), rest_steps =
+              Derivation.record @@ fun () ->
+              Z3utils.scoped (fun () ->
+                  in_loop ~break:leave ~continue:restored @@ fun () ->
+                  match walk ~loop:true locals kinds mapping body with
+                  | None -> ()
+                  | Some after ->
+                      restored
+                        (List.map
+                           (fun (_, y) -> here (fun () -> local y after))
+                           carried))
+            in
+            Derivation.note
+              (Loop
+                 {
+                   peeled = false;
+                   carried =
+                     List.map
+                       (fun (x, _) ->
+                         (x, Some (Derivation.Keep, Derivation.Keep)))
+                       carried;
+                   first = [];
+                   rest = rest_steps;
+                 });
             keep_inferred inferred;
             let locals =
               if leaves body then
@@ -3831,7 +3922,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                 (fun (x, _) -> expand_arg (here (fun () -> local x locals)))
                 carried
             in
-            let amounts =
+            let amounts, origins =
               let rec ints v =
                 match v with
                 | Dimensions l ->
@@ -3845,8 +3936,44 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                 | Maybe v -> ints v
                 | v -> Option.to_list (int_value v)
               in
-              List.concat_map (fun (_, v) -> ints v) (StringMap.bindings locals)
+              List.split
+                (List.concat_map
+                   (fun (x, v) ->
+                     List.mapi (fun k e -> (e, Derivation.At (x, k))) (ints v))
+                   (StringMap.bindings locals))
             in
+            (* how the last guess says each carried local changes, and the
+               steps of the last iteration that was checked *)
+            let changes = ref [] and steps = ref [] in
+            let iteration ?leave ?continue i values f =
+              let r, l =
+                Derivation.branch (fun () ->
+                    iteration ?leave ?continue i values f)
+              in
+              steps := l;
+              r
+            in
+            let note ?first values rest =
+              let change i v =
+                match (v, first) with
+                | Int, _ -> None
+                | _, Some (first, _) -> Some (List.nth first i, List.nth rest i)
+                | _ -> Some (List.nth rest i, List.nth rest i)
+              in
+              if !Derivation.on then
+                Derivation.note
+                  (Loop
+                     {
+                       peeled = first <> None;
+                       carried =
+                         List.mapi
+                           (fun i ((x, _), v) -> (x, change i v))
+                           (List.combine carried values);
+                       first = Option.fold ~none:[] ~some:snd first;
+                       rest = !steps;
+                     })
+            in
+            let kept = List.map (fun _ -> Derivation.Keep) carried in
             let is_int v = v = Int || int_value v <> None in
             let change what y before now =
               here (fun () ->
@@ -3924,12 +4051,17 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                this one *)
             let guess ?leave ~keep what i values =
               let inferred = inferred_so_far () in
+              changes := [];
               let grown =
                 iteration ?leave i values (fun after ->
                     List.map2
                       (fun ((_, y), v) now ->
                         match growth amounts v now with
-                        | Some f -> f
+                        | Some f ->
+                            if !Derivation.on then
+                              changes :=
+                                !changes @ [ change_of amounts origins v now ];
+                            f
                         | None -> change what y v now)
                       (List.combine carried values)
                       after)
@@ -3937,6 +4069,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               (match !inference with
               | Some inf when not keep -> inf.inferred <- inferred
               | _ -> keep_inferred inferred);
+              if grown = None then changes := kept;
               Option.map (fun fs i -> List.map (fun f -> f i) fs) grown
             in
             (* checking iteration i, for any i from from on, from the shapes
@@ -4001,11 +4134,14 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               match
                 guess ~leave ~keep:false "the first iteration" zero before
               with
-              | None -> before (* it never runs *)
+              | None ->
+                  note before kept;
+                  before (* it never runs *)
               | Some at ->
                   (* the guess was made where the loop runs, and it may not *)
                   starts_as "the loop" before (at zero);
                   check ~leave zero at;
+                  note before !changes;
                   finish exits before (at count)
             in
             (* the first iteration is unlike the others, as when it sets a
@@ -4015,8 +4151,11 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               match
                 guess ~leave ~keep:true "the first iteration" zero before
               with
-              | None -> before
+              | None ->
+                  note before kept;
+                  before
               | Some at ->
+                  let first = (!changes, !steps) in
                   let second = at one in
                   (* it may also end in a continue *)
                   if leaves body then (
@@ -4030,7 +4169,9 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                     match
                       guess ~leave ~keep:false "the second iteration" one second
                     with
-                    | None -> fun _ -> second
+                    | None ->
+                        note ~first before kept;
+                        fun _ -> second
                     | Some at ->
                         let at i =
                           at
@@ -4042,6 +4183,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                             Z3utils.add [ Z3.Arithmetic.mk_ge ctx count one ];
                             starts_as "the second iteration" second (at one));
                         check ~leave one at;
+                        note ~first before !changes;
                         at
                   in
                   let never = Z3.Arithmetic.mk_le ctx count zero in
@@ -4205,6 +4347,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
           pending_sizes := StringSet.empty)
         (fun () ->
           let after =
+            Derivation.of_function fd.name @@ fun () ->
             walk
               (StringMap.of_seq (List.to_seq args))
               (check_args_signature fd.sg.params)

@@ -1,6 +1,13 @@
 name = "shape-calculus"
 version = "0.1.0"
-defaultTargets = ["ShapeCalculus"]
+defaultTargets = ["ShapeCalculus", "confirm"]
 
 [[lean_lib]]
 name = "ShapeCalculus"
+
+[[lean_lib]]
+name = "Confirm"
+
+[[lean_exe]]
+name = "confirm"
+root = "Main"

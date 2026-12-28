@@ -1,3 +1,15 @@
 (tests
  (names test_typing test_z3utils test_utils test_gaps test_bodies)
  (libraries numpy_checking))
+
+; what --derivation prints. Confirm/IR.lean, in proofs/, reads it
+
+(rule
+ (with-stdout-to
+  derivation.out
+  (run ../bin/shapecheck.exe --derivation %{dep:derivation.json})))
+
+(rule
+ (alias runtest)
+ (action
+  (diff derivation.expected derivation.out)))

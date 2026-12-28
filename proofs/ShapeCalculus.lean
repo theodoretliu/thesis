@@ -5,5 +5,7 @@ import ShapeCalculus.Soundness
 import ShapeCalculus.Matching
 import ShapeCalculus.ListFns
 import ShapeCalculus.Inference
+import ShapeCalculus.Flow
+import ShapeCalculus.Discharge
 import ShapeCalculus.Examples
 import ShapeCalculus.Axioms

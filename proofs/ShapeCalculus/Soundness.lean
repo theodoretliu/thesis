@@ -504,6 +504,11 @@ theorem typed_safe {O G P R} {k : Nat} (hfun : ∀ j, j < k → FunsSafe P G R j
           (h.sound (hs.assume (hh.1 (Option.some.inj ht'))))
       | assertF _ => cases j <;> trivial
       | assertErr ht' => simp [ht] at ht'
+  | @cases S c Q φ _ _ ih₁ ih₂ =>
+    intro j hj ρ η K hs hK
+    by_cases h : φ.holds ρ
+    · exact ih₁ j hj ρ η K (hs.assume h) hK
+    · exact ih₂ j hj ρ η K (hs.assume h) hK
   | split _ ih => exact fun j hj ρ η K hs hK => split_safe (ih j hj ρ η K hs hK)
   | seq hQ _ _ iha ihb =>
     intro j hj ρ η K hs hK

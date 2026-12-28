@@ -1,0 +1,42 @@
+{
+  "env": [
+    { "name": "grow", "overloads": [
+      { "params": [["x", ["Array", [["Id", "a"]]]]],
+        "requires": [],
+        "exists": [],
+        "ret": ["Array", [["Add", ["Id", "a"], ["Int", 1]]]],
+        "ensures": [] }] },
+    { "name": "pad", "overloads": [
+      { "params": [["x", ["Array", [["Id", "a"], ["Id", "b"]]]]],
+        "requires": [],
+        "exists": [],
+        "ret": ["Array", [["Id", "a"], ["Id", "b"]]],
+        "ensures": [] },
+      { "params": [["x", ["Array", [["Id", "a"]]]]],
+        "requires": [],
+        "exists": [],
+        "ret": ["Array", [["Add", ["Id", "a"], ["Int", 2]]]],
+        "ensures": [] }] }
+  ],
+  "functions": [
+    { "name": "steps",
+      "sig": { "params": [["x", ["Array", [["Id", "n"]]]], ["k", ["Int"]]],
+        "requires": [],
+        "exists": [],
+        "ret": ["Array", [["Add", ["Id", "n"], ["Max", ["Int", 0], ["Id", "k"]]]]],
+        "ensures": [] },
+      "body": [
+        ["For", "i", ["Lit", 0], ["Var", "k"], [["x", "x"]], [["Let", "x", ["Call", "grow", [["Var", "x"]]]]]],
+        ["Return", ["Var", "x"]]] },
+    { "name": "until",
+      "sig": { "params": [["x", ["Array", [["Id", "n"]]]], ["k", ["Int"]]],
+        "requires": [],
+        "exists": ["m"],
+        "ret": ["Array", [["Id", "m"]]],
+        "ensures": [] },
+      "body": [
+        ["Let", "x", ["Call", "pad", [["Var", "x"]]]],
+        ["For", "i", ["Lit", 0], ["Var", "k"], [["x", "x"]], [["Cond", ["Unknown", []], [["Break", ["x"]]], [], ["x"]], ["Let", "x", ["Call", "grow", [["Var", "x"]]]]]],
+        ["Return", ["Var", "x"]]] }
+  ]
+}

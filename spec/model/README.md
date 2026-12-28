@@ -17,6 +17,9 @@ python3 spec/model/fuzz.py --programs 10000 --seed 1   # build the checker first
 python3 spec/model/mutants.py                          # needs dune; takes a while
 ```
 
+Both take `--confirm PATH`, for the checker that's proved right in [`proofs/`](../../proofs/README.md): what the real one
+accepts then counts as a mistake only if `confirm` says yes to its derivation.
+
 `fuzz.py` exits with 1, and prints the program and arguments, if the model or the checker accepts something that goes
 wrong. A program that both accept says little: most of the power is in the *near misses*, declared types that fit
 some of a program's runs and not others, so that accepting one is always a bug. After changing the generator, run

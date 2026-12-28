@@ -1,12 +1,16 @@
 """Would the fuzzer notice? Breaks one rule of the checker at a time, in a copy, and
 counts how many random programs it takes to find an unsound acceptance.
 
-    python3 spec/model/mutants.py [--programs N] [--jobs N] [--no-guard] [NAME...]
+    python3 spec/model/mutants.py [--programs N] [--jobs N] [--no-guard] [--confirm PATH] [NAME...]
 
 It needs dune on the PATH. The first six bring back holes that the checker had
 before 3cfc728, and "a guessed size is natural" one from before 91d2b5e. --no-guard
 also takes out the check that a loop doesn't contradict what's known before it, which
 can hide a mutant. Exits with 1 if a mutant survives.
+
+With --confirm, each mutant checks all N programs, and proofs/'s checker is given its
+derivations. This counts the functions that the mutant accepts and shouldn't, and what
+that checker says of them. It exits with 1 if that's ever yes.
 """
 
 import argparse
@@ -69,12 +73,17 @@ MUTANTS = {
         "when (if inferable c then prove_or_infer else Z3utils.prove) e ->",
         "when ignore e; true ->",
     ),
+    "the solver proves everything": (
+        "open Z3utils\n",
+        "module Z3utils = struct include Z3utils let prove _ = true "
+        + "let prove_int_eq _ _ = true end open Z3utils\n",
+    ),
 }
 
 GUARD = ("if possible && not (satisfiable ()) then", "if false && possible then")
 
 
-def attempt(name, tmp, programs, guard=True):
+def attempt(name, tmp, programs, guard=True, confirm=None):
     edits = [MUTANTS[name]] + ([] if guard else [GUARD])
     copy = pathlib.Path(tmp) / re.sub(r"\W+", "-", name)
     shutil.copytree(
@@ -104,9 +113,27 @@ def attempt(name, tmp, programs, guard=True):
         ROOT / "spec/model/fuzz.py",
         f"--programs={programs}",
         f"--checker={exe}",
-        "--stop",
+        f"--confirm={confirm}" if confirm else "--stop",
     ]
     out = subprocess.run(fuzz, capture_output=True, text=True, check=False)
+    if confirm:
+        counts = {
+            k: int(v)
+            for v, k in re.findall(r"^ *(\d+) +(.*)$", out.stdout, re.MULTILINE)
+        }
+        wrong = counts.get("wrongly accepted by the checker", 0)
+        no, uncovered = (
+            counts.get(f"of which confirm says: {v}", 0) for v in ("no", "not covered")
+        )
+        yes = wrong - no - uncovered
+        if yes or out.returncode or not counts:
+            found = "MISSED"
+        else:
+            found = "caught" if wrong else "nothing to catch"
+        return name, (
+            f"{found}: accepts {wrong} functions wrongly. confirm says no to {no} "
+            f"and yes to {yes}, and doesn't cover {uncovered}"
+        )
     found = re.search(r"stopped after (\d+)", out.stdout)
     if found:
         return name, f"caught within {found[1]} programs"
@@ -118,6 +145,7 @@ def main():
     ap.add_argument("--programs", type=int, default=20000)
     ap.add_argument("--jobs", type=int, default=5)
     ap.add_argument("--no-guard", action="store_true")
+    ap.add_argument("--confirm", type=pathlib.Path)
     ap.add_argument("names", nargs="*", default=list(MUTANTS))
     o = ap.parse_args()
     failed = 0
@@ -126,11 +154,12 @@ def main():
         concurrent.futures.ThreadPoolExecutor(o.jobs) as pool,
     ):
         tasks = [
-            pool.submit(attempt, n, tmp, o.programs, not o.no_guard) for n in o.names
+            pool.submit(attempt, n, tmp, o.programs, not o.no_guard, o.confirm)
+            for n in o.names
         ]
         for t in concurrent.futures.as_completed(tasks):
             name, result = t.result()
-            failed += not result.startswith("caught")
+            failed += not result.startswith(("caught", "nothing to catch"))
             print(f"{name}: {result}", flush=True)
     sys.exit(failed > 0)
 

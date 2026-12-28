@@ -1,20 +1,24 @@
 """Random programs, looking for counterexamples to soundness.
 
-    python3 spec/model/fuzz.py [--programs N] [--seed S] [--checker PATH]
+    python3 spec/model/fuzz.py [--programs N] [--seed S] [--checker PATH] [--confirm PATH]
 
 Each program is checked by the rules in calculus.py and, if it's there, by the
 real checker. Whatever either accepts is run on the arguments that its signature
 allows, in the box. A shape error, or a result of another shape, is reported with
-the program, and the exit code is 1.
+the program, and the exit code is 1. With --confirm, proofs/'s checker is given the
+real one's derivations, and only what it says yes to counts: it has to reject what a
+broken checker accepts.
 """
 
 import argparse
 import collections
 import json
+import os
 import pathlib
 import random
 import subprocess
 import sys
+import tempfile
 
 import calculus as c
 from library import INT, LIBRARY, PRIMS, SIGS, A, sig
@@ -492,7 +496,24 @@ def near_misses(fn, rng, most=4):
     return out
 
 
-def real(checker, programs):
+def confirmed(confirm, program, derivation):
+    """What proofs/'s checker says of each function."""
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = [os.path.join(tmp, f) for f in ("program.json", "derivation.json")]
+        for path, text in zip(paths, (program, derivation)):
+            pathlib.Path(path).write_text(text)
+        p = subprocess.run(
+            [str(confirm), *paths, "--json"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    if p.returncode not in (0, 1):
+        sys.exit(f"confirm failed: {p.stderr}")
+    return {v["name"]: v for v in map(json.loads, p.stdout.splitlines())}
+
+
+def real(checker, programs, confirm=None):
     """What the checker says of each function of each program."""
     env = [{"name": f, "overloads": [s]} for f, (_, s) in LIBRARY.items()]
 
@@ -508,9 +529,10 @@ def real(checker, programs):
         for i, fns in enumerate(programs)
         for f, fn in fns.items()
     ]
+    program = json.dumps({"env": env, "functions": items})
     p = subprocess.run(
-        [str(checker)],
-        input=json.dumps({"env": env, "functions": items}),
+        [str(checker)] + ["--derivation"] * (confirm is not None),
+        input=program,
         check=False,  # it exits with 1 if anything is rejected
         capture_output=True,
         text=True,
@@ -521,8 +543,11 @@ def real(checker, programs):
             why = "crash: " + p.stderr.strip()
             failed = {"error": why, "inferred": [], "assumed": []}
             return [{f: failed for f in programs[0]}]
-        return [a for fns in programs for a in real(checker, [fns])]
+        return [a for fns in programs for a in real(checker, [fns], confirm)]
     out = {r["name"]: r for r in json.loads(p.stdout)["results"]}
+    if confirm:
+        for f, v in confirmed(confirm, program, p.stdout).items():
+            out[f]["confirmed"] = v
     for r in out.values():
         if "the checker itself failed" in (r["error"] or ""):
             i = int(r["name"].split("_")[1])
@@ -535,21 +560,35 @@ def main():
     ap.add_argument("--programs", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--checker", type=pathlib.Path, default=CHECKER)
+    ap.add_argument("--confirm", type=pathlib.Path, help="proofs/'s checker")
     ap.add_argument("--batch", type=int, default=25)
     ap.add_argument("--show", type=int, default=0, help="disagreements to print")
     ap.add_argument("--stop", action="store_true", help="at the checker's first")
     o = ap.parse_args()
     use_checker = o.checker.exists()
+
+    def verdict(ans, f):
+        """What confirm says of f and those it may call."""
+        vs = [ans[g]["confirmed"] for g in ans if g <= f]
+        return next((v for v in vs if v["verdict"] != "yes"), vs[-1])
+
     n = collections.Counter()
     why = collections.Counter()
     bad = 0
 
-    def broken(who, fns, f, cex):
+    def broken(who, fns, f, cex, ans=None):
         nonlocal bad
+        if who == "checker" and o.confirm:
+            v = verdict(ans, f)
+            n["wrongly accepted by the checker"] += 1
+            if v["verdict"] != "yes":
+                n[f"  of which confirm says: {v['verdict']}"] += 1
+                return
+            who = "confirm"
         bad += 1
         print(f"COUNTEREXAMPLE ({who}): {f}{tuple(cex[0])} gives {cex[1]}")
         print(json.dumps(fns), flush=True)
-        if o.stop and who == "checker":
+        if o.stop and who != "model":
             print(f"stopped after {o.programs - todo} programs")
             sys.exit(1)
 
@@ -571,7 +610,11 @@ def main():
                 continue
             programs.append(fns)
         todo -= len(programs)
-        answers = real(o.checker, programs) if use_checker else [None] * len(programs)
+        answers = (
+            real(o.checker, programs, o.confirm)
+            if use_checker
+            else [None] * len(programs)
+        )
         wrong = [
             (fn, runs)
             for fns in programs
@@ -580,7 +623,9 @@ def main():
             )
         ]
         n["near misses"] += len(wrong)
-        said = real(o.checker, [{"f0": fn} for fn, _ in wrong]) if use_checker else []
+        said = []
+        if use_checker:
+            said = real(o.checker, [{"f0": fn} for fn, _ in wrong], o.confirm)
         for i, (fn, runs) in enumerate(wrong):
             try:
                 c.check({**SIGS, "f0": fn["sig"]}, fn)
@@ -598,7 +643,7 @@ def main():
                 if all(holds(f, r[0]) for f in said[i]["f0"]["inferred"])
             ]
             if runs:
-                broken("checker", {"f0": fn}, "f0", (runs[0][1], runs[0][2]))
+                broken("checker", {"f0": fn}, "f0", (runs[0][1], runs[0][2]), said[i])
             else:
                 n["near misses accepted with a requires"] += 1
         for fns, ans in zip(programs, answers):
@@ -623,6 +668,13 @@ def main():
                 n["model accepts"] += mine
                 if ans:
                     n["checker accepts"] += theirs
+                    if theirs and o.confirm:
+                        v = verdict(ans, f)
+                        n[f"  confirm says: {v['verdict']}"] += 1
+                        n["  obligations"] += ans[f]["confirmed"]["obligations"]
+                        n["  of which for Z3"] += ans[f]["confirmed"]["z3"]
+                        if v["verdict"] != "yes":
+                            why[f"confirm: {v['verdict']}: {reason(v['why'])}"] += 1
                     n["both accept"] += bool(mine and theirs)
                     n["neither accepts"] += not mine and not theirs
                     n["only the model accepts"] += bool(mine and not theirs)
@@ -652,7 +704,7 @@ def main():
                     n["runs of what the checker accepts"] += ran
                     n["  skipped, outside the box "] += skipped
                     if cex:
-                        broken("checker", fns, f, cex)
+                        broken("checker", fns, f, cex, ans)
                 if not mine and not theirs:
                     cex, _, _ = run_all(fns, f, rng, [])
                     n["rejected by both, and does go wrong"] += cex is not None

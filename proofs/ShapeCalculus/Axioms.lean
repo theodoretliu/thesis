@@ -1,3 +1,4 @@
+import ShapeCalculus.Discharge
 import ShapeCalculus.Examples
 import ShapeCalculus.Inference
 import ShapeCalculus.ListFns
@@ -45,3 +46,18 @@ info: 'ShapeCalculus.Examples.wrong_untypable' depends on axioms: [propext, Clas
 info: 'ShapeCalculus.Examples.once_untypable' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
 #guard_msgs in #print axioms ShapeCalculus.Examples.once_untypable
+
+/--
+info: 'ShapeCalculus.checkFn_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in #print axioms ShapeCalculus.checkFn_sound
+
+/--
+info: 'ShapeCalculus.confirm_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in #print axioms ShapeCalculus.confirm_sound
+
+/--
+info: 'ShapeCalculus.confirmed' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in #print axioms ShapeCalculus.confirmed

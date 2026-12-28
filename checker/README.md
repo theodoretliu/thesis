@@ -28,6 +28,11 @@ dune test --watch
 dune fmt
 ```
 
+## Derivations
+
+`shapecheck.exe --derivation` also prints the choices made in checking each body, for `confirm`, a second checker
+that's proved right in Lean. See [`proofs/README.md`](../proofs/README.md#confirming-a-program).
+
 ## Updating dependencies
 
 Dependencies are declared in `dune-project`; `numpy_checking.opam` is

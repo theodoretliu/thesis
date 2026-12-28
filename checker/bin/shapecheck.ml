@@ -1,12 +1,15 @@
-(* shapecheck [FILE]: check a program in the JSON IR (from FILE, or stdin) and
+(* shapecheck [--derivation] [FILE]: check a program in the JSON IR (from FILE, or stdin) and
    print one result per function as JSON:
      {"results": [{"name": "f", "error": null | "message",
                    "inferred": ["n >= 0", ...], "assumed": [...]}, ...]}
    inferred lists the preconditions the checker added to f's signature, and
    assumed what it assumed of ints whose values it doesn't model. the
    exit code is 0 when everything checks, 1 when something doesn't, and 2 when
-   the input isn't valid IR *)
+   the input isn't valid IR.
+   with --derivation, the output also has the choices made in checking each
+   body, for proofs/ to confirm (see derivation_json.ml) *)
 
+open Numpy_checking
 open Numpy_checking.Typing
 
 type result = {
@@ -275,12 +278,19 @@ let check_all ({ env; items } : Ir_json.program) : result list =
       results
 
 let () =
+  let args =
+    match List.tl (Array.to_list Sys.argv) with
+    | "--derivation" :: args ->
+        Derivation.on := true;
+        args
+    | args -> args
+  in
   let input =
-    match Sys.argv with
-    | [| _ |] | [| _; "-" |] -> In_channel.input_all stdin
-    | [| _; file |] -> In_channel.with_open_bin file In_channel.input_all
+    match args with
+    | [] | [ "-" ] -> In_channel.input_all stdin
+    | [ file ] -> In_channel.with_open_bin file In_channel.input_all
     | _ ->
-        prerr_endline "usage: shapecheck [FILE]";
+        prerr_endline "usage: shapecheck [--derivation] [FILE]";
         exit 2
   in
   match Ir_json.program (Yojson.Safe.from_string input) with
@@ -289,29 +299,45 @@ let () =
       exit 2
   | program ->
       let results = check_all program in
-      let json =
-        `Assoc
+      let derivation =
+        if !Derivation.on then
           [
-            ( "results",
+            ( "derivation",
               `List
                 (List.map
                    (fun { name; error; inferred; assumed } ->
-                     let facts cs =
-                       `List
-                         (List.map (fun c -> `String (string_of_inferred c)) cs)
-                     in
-                     `Assoc
-                       [
-                         ("name", `String name);
-                         ( "error",
-                           match error with
-                           | Some m -> `String m
-                           | None -> `Null );
-                         ("inferred", facts inferred);
-                         ("assumed", facts assumed);
-                       ])
+                     Derivation_json.claim name ~ok:(error = None) inferred
+                       (List.map string_of_inferred assumed))
                    results) );
           ]
+        else []
+      in
+      let json =
+        `Assoc
+          ([
+             ( "results",
+               `List
+                 (List.map
+                    (fun { name; error; inferred; assumed } ->
+                      let facts cs =
+                        `List
+                          (List.map
+                             (fun c -> `String (string_of_inferred c))
+                             cs)
+                      in
+                      `Assoc
+                        [
+                          ("name", `String name);
+                          ( "error",
+                            match error with
+                            | Some m -> `String m
+                            | None -> `Null );
+                          ("inferred", facts inferred);
+                          ("assumed", facts assumed);
+                        ])
+                    results) );
+           ]
+          @ derivation)
       in
       print_endline (Yojson.Safe.pretty_to_string json);
       exit (if List.exists (fun r -> r.error <> None) results then 1 else 0)

@@ -1,0 +1,39 @@
+{
+  "results": [
+    { "name": "steps", "error": null, "inferred": [], "assumed": [] },
+    { "name": "until", "error": null, "inferred": [], "assumed": [] }
+  ],
+  "derivation": [
+    {
+      "name": "steps",
+      "ok": true,
+      "inferred": [],
+      "assumed": [],
+      "steps": [
+        [
+          "loop",
+          false,
+          [ [ "x", [ [ "dims", [ 1 ] ], [ "dims", [ 1 ] ] ] ] ],
+          [],
+          []
+        ]
+      ]
+    },
+    {
+      "name": "until",
+      "ok": true,
+      "inferred": [],
+      "assumed": [],
+      "steps": [
+        [ "over", 1 ],
+        [
+          "loop",
+          false,
+          [ [ "x", [ [ "dims", [ 1 ] ], [ "dims", [ 1 ] ] ] ] ],
+          [],
+          [ [ "if", false, [], [] ] ]
+        ]
+      ]
+    }
+  ]
+}

@@ -39,8 +39,9 @@ of a function against the shapes in its type. The checker in this repository now
 function bodies, with loops, branches and symbolic shapes. This document corrects the thesis's
 rules, gives a core calculus for what the checker does now, with a semantics, and proves it sound:
 a well-typed program, run on arguments that meet its signature, never reaches a shape error, and
-what it returns has the shape it declares. The proof is checked by Lean. Section~\ref{sec:not} says
-what the theorem is not about, which includes the checker's own code.
+what it returns has the shape it declares. The proof is checked by Lean. A second checker, proved
+sound in Lean, then confirms what the first one accepts, program by program (Section~\ref{sec:confirm}).
+Section~\ref{sec:not} says what's still outside the proof.
 \end{abstract}
 
 \section{Summary}
@@ -58,6 +59,7 @@ Matching, with backtracking, gives instances (Theorem~\ref{thm:match}) & Proved 
 Indexing and broadcasting symbolic shapes (Theorem~\ref{thm:lists}) & Proved in Lean \\
 Inferred preconditions (Theorem~\ref{thm:infer}) & Proved in Lean \\
 No solver justifies the old loop rules (Theorems~\ref{thm:pad} and~\ref{thm:once}) & Proved in Lean \\
+What \texttt{confirm} says yes to has a derivation, if its obligations are valid (Theorem~\ref{thm:confirm}) & Proved in Lean \\
 The checker's algorithm only builds derivations of the calculus (Section~\ref{sec:alg}) & Argued on
 paper, case by case; tested \\
 The checker's code, Z3, the frontend and the stubs are right & Not proved; tested \\
@@ -329,6 +331,7 @@ I,\ 0\le i,\ a+i<b,\ x:\ty{Int}(a+i)\ \vdash\ c\ \dashv\
 I,\ 0\le i,\ b\le a+i,\ (i=0\lor a+i=b)\ \Goes\ Q_{\kw{norm}}}
 {S\vdash\kw{for}~x~\kw{in}~[y,z)~\{c\}\dashv Q}\and
 \inferrule*[left=absurd]{\Phi\proves\bot}{S\vdash c\dashv Q}\and
+\inferrule*[left=cases]{S,\varphi\vdash c\dashv Q\\ S,\neg\varphi\vdash c\dashv Q}{S\vdash c\dashv Q}\and
 \inferrule*[left=weaken]{S\Goes S'\\ S'\vdash c\dashv Q}{S\vdash c\dashv Q}\and
 \inferrule*[left=known]{\Gamma(x)=\arr{s}\\ S,0\le s\vdash c\dashv Q}{S\vdash c\dashv Q}\and
 \inferrule*[left=unfold]{\Phi\proves1\le|s|\\ d,{*A}\text{ fresh}\\ S,\ s=(d,{*A})\vdash c\dashv Q}{S\vdash c\dashv Q}
@@ -567,6 +570,51 @@ there (Theorem~\ref{thm:once}).
 eighth is a warning about this section: an earlier draft of it argued that loops were right, and didn't
 mention that assumption, because the rules don't have it. An argument about what the code does can miss what the code does besides.
 
+\section{Confirming a program}\label{sec:confirm}
+
+Hole 8 shows what an argument about code is worth. So the checker can print the choices it made
+(\texttt{shapecheck.exe --derivation}), and \texttt{confirm}, a program written in Lean, checks the body again from them. It has two parts.
+
+\lean{flow} walks a command from a symbolic state, by the rules of Figure~\ref{fig:typing}, and collects the
+entailments that they need as a list of \emph{obligations}, each with its facts and goal. What the rules leave open it asks of a
+\emph{guess}: a substitution, an exit to join several states in, an invariant. The guess is a parameter of the theorem, so nothing is assumed of
+it: a bad one gives an obligation that's false, or no answer. The one that's used works from hints in the derivation: the overload a call takes, the branches
+that can't run, whether to \rn{split}, and how each array grows in an iteration.
+
+\lean{confirm} runs \lean{flow} and then discharges what it can: dims are normalised as polynomials, equalities among the facts are used to
+rewrite, and a goal is done if it's then an instance of a fact or of arithmetic on constants. This is proved right too. The rest is returned, to be put to Z3.
+
+\begin{theorem}[\lean{confirm\_sound}, \lean{confirmed}]\label{thm:confirm}
+Let $c$ be a body and $\sigma$ its signature. If \lean{confirm} accepts them, for any guess and any hints, and every obligation it returns is valid, then
+$c$ is typed against $\sigma$. If that holds of every body of $P$, and its primitives conform to their signatures, then the conclusion of
+Theorem~\ref{thm:sound} holds of $P$.
+\end{theorem}
+
+\noindent
+\texttt{confirm} reads the program that the frontend sent to the checker, and not one that the checker restates, and works out the obligations itself. So a mistake in
+the OCaml code can't make it say yes. What can is a mistake in what's around the theorem: reading the program and translating it to the calculus, the
+meaning given to a declared type such as $\ty{Drop}(A,i)$ for the arrays at a call, the printing of obligations and Z3's \texttt{unsat}, and Lean's compiler.
+These are about 1{,}700 lines of Lean, most of them the meanings of declared types and of Python's operations. An annotation on a local is ignored.
+
+It says \emph{no} if some step doesn't check, and \emph{not covered}, with the reason, for what isn't translated: a signature of the program's own with a run
+of dims that broadcasts, a comprehension over a shape, and a size that's assumed (Section~\ref{sec:unknown}).
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & Functions & Yes & No & Not covered & Obligations & For Z3 \\
+\midrule
+\texttt{examples/pass} & 168 & 163 & 1 & 4 & 1{,}185 & 278 \\
+Five goal models & 126 & 122 & 0 & 4 & 2{,}939 & 819 \\
+Random, accepted & 65{,}879 & 65{,}460 & 398 & 21 & 774{,}078 & 49{,}749 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent
+For at least 257 of the 398, the step that fails is that some code can't run: a hint can say so too early, before the assert that makes it so.
+Section~\ref{sec:test} has what it says of a checker that's broken.
+
 \section{What the theorem doesn't say}\label{sec:not}
 
 Theorem~\ref{thm:sound} is about the calculus. The gaps between it and ``\texttt{shapecheck} said ok, so this
@@ -577,9 +625,9 @@ model has no shape errors'' are:
 \toprule
 Gap & Evidence now & What would close it \\
 \midrule
-The OCaml checker builds derivations of the calculus & Section~\ref{sec:alg}'s arguments; differential
-testing with the model (Section~\ref{sec:test}) & Have it print the derivation ($\theta$s, joins and invariants), and
-check that with a small verified checker. The rules are already in the right form \\ \addlinespace
+The OCaml checker builds derivations of the calculus & For a program that \texttt{confirm} says yes to, closed
+but for the translation (Section~\ref{sec:confirm}). For others, Section~\ref{sec:alg}'s arguments and testing (Section~\ref{sec:test}) &
+Cover more of the input language, and prove the translation right \\ \addlinespace
 Z3's \texttt{unsat} is right, and the encoding is faithful & Z3's own testing. The model decides entailment by enumeration,
 and doesn't share the encoding & Proof certificates, checked outside Z3. Nonlinear arithmetic makes this hard \\ \addlinespace
 The Python frontend elaborates Python correctly & Its tests, which reject what isn't
@@ -694,6 +742,36 @@ first four mutants survived 20{,}000 programs; the last change is the one that f
 The counts are the same without the check that a loop doesn't contradict what's known before it. With hole 8 back,
 9{,}000 programs have 14 unsound acceptances without that check and 7 with it: it can't see a wrong guess that contradicts nothing,
 as when the number of iterations is unknown.
+
+\paragraph{Does confirming notice?} The same mutants show whether \texttt{confirm} earns its place. Each checked 10{,}000 random programs and their near misses, without the check
+on loops that contradict what's known, and \texttt{confirm} was given the derivation of every function that it accepted and shouldn't have, as
+shown by a run that goes wrong. One more mutant isn't a broken rule: every proof succeeds.
+
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Mutant & Wrongly accepted & Confirmed \\
+\midrule
+for: no check of the value before the loop & 18 & 0 \\
+for: nor of the one before a peeled loop & 1 & 0 \\
+for: a continue in a peeled first iteration & 61 & 0 \\
+loop: the way out without a break & 7 & 0 \\
+an int that isn't known is a size & 1 & 0 \\
+and, or: every operand's facts are kept & 136 & 0 \\
+for: a break changes nothing & 130 & 0 \\
+for: a guessed size is natural & 9 & 0 \\
+for: a peeled loop always runs & 55 & 0 \\
+for: the normal end exists in spite of a break & 3 & 0 \\
+for: the invariant isn't checked & 250 & 0 \\
+if: the else branch isn't joined & 27 & 0 \\
+a call's requires isn't checked & 46 & 0 \\
+the solver proves everything & 41{,}664 & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent
+This also tests the translation, which isn't proved: a wrong yes to any of these would have been a mistake there.
 
 \section{Related work}
 
