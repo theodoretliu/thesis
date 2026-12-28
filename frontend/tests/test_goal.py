@@ -7,6 +7,7 @@ a ratchet over PASSING, so a function can't silently stop checking."""
 
 import ast
 import unittest
+from functools import cache
 from pathlib import Path
 
 from shapecheck.cli import DEFAULT_STUBS, check_file, checker_path
@@ -58,6 +59,7 @@ def targets(goal: Path = GOAL) -> list[str]:
     return names
 
 
+@cache
 def passing(goal: Path = GOAL) -> set[str]:
     report = check_file(goal, load_stubs([DEFAULT_STUBS]), checker_path())
     return set(report.passed)

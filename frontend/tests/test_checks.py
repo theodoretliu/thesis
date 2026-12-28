@@ -1389,7 +1389,7 @@ class Decoding(Checks):
                             break
                     return torch.zeros(prev)
                 """,
-                "expected n - 1, got ?",
+                "expected n - 1, got prev",
             ),
             (
                 """
@@ -1399,7 +1399,7 @@ class Decoding(Checks):
                         m = m + i + 1
                     return torch.zeros(m)
                 """,
-                "expected n, got ?",
+                "expected n, got m",
             ),
         ]:
             with self.subTest(src):
@@ -2218,3 +2218,92 @@ class MadeModules(Checks):
         ]:
             with self.subTest(init, ret=ret):
                 self.assertNotEqual(report(self.module(init, body, params, ret)).errors, [])
+
+
+class Unsound(Checks):
+    """Wrong code that once checked, found by working out the theory."""
+
+    def test_loops(self):
+        for src, message in [
+            # what's true if the loop runs isn't of x before it
+            (
+                """
+                def f(n: int, x: Float[Tensor, "n"]) -> Float[Tensor, "n+1"]:
+                    assert n >= 0 and n <= 1
+                    for i in range(n):
+                        x = torch.cat((x, torch.zeros(1)), dim=0)
+                    return x
+                """,
+                "expected n + 1",
+            ),
+            # the loop may not reach the break
+            (
+                """
+                class M(nn.Module):
+                    def __init__(self, d: int, k: int):
+                        super().__init__()
+                        self.ls = nn.ModuleList([nn.Linear(d, d) for _ in range(k)])
+
+                    def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "d"]:
+                        n = x.size(0)
+                        for l in self.ls:
+                            x = torch.cat((x, torch.zeros(1, x.size(1))), dim=0)
+                            break
+                        return x[n]
+                """,
+                "index n may be out of range",
+            ),
+            # the first iteration may end in a continue
+            (
+                """
+                def f(n: int, p: int) -> Float[Tensor, "7"]:
+                    assert n >= 1
+                    x = torch.zeros(5)
+                    for i in range(n):
+                        if i == 0:
+                            if p > 0:
+                                x = torch.zeros(9)
+                                continue
+                        x = torch.zeros(7)
+                    return x
+                """,
+                "`x` must keep its shape in the loop",
+            ),
+        ]:
+            with self.subTest(message):
+                self.rejects(src, message)
+
+    def test_unknown_ints(self):
+        """An int that's only known to be one may be negative: it's assumed
+        not to be, and that's reported."""
+        r = report("""
+            def g(n: int) -> int:
+                return n - 5
+
+            def f(n: int) -> Float[Tensor, "k"]:
+                return torch.zeros(g(n))
+        """)
+        self.assertEqual(r.errors, [])
+        self.assertIn("f assumes g(n) >= 0, which the checker can't know", "\n".join(r.notes))
+
+    def test_a_constructor_that_fails(self):
+        src = """
+            class A(nn.Module):
+                def __init__(self, d: int, h: int):
+                    super().__init__()
+                    assert d % h == 0
+                    self.w = nn.Linear(d, h)
+
+                def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n h"]:
+                    return self.w(x)
+
+            class B(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.a = A(7, 2)
+
+                def forward(self, x: Float[Tensor, "n 7"]) -> Float[Tensor, "n 2"]:
+                    return self.a(x)
+            """
+        self.rejects(src, "in B.__init__", "this call always fails: it asserts d % h == 0")
+        self.accepts(src.replace("7", "8"), {"A.__init__": ["h >= 1", "d >= 0"]})

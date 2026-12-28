@@ -1852,6 +1852,19 @@ let string_of_constr (c : constr) (mapping : mapping_type) : string =
       let dims x = string_of_dims (StringMap.find x spreads) in
       dims a ^ " broadcasts to " ^ dims b
 
+(* assume a fact that holds. one that arrays broadcast, where the dims known
+   don't show it, says nothing here (false would make everything provable) *)
+let assume_constr (c : constr) (e : Z3.Expr.expr) : unit =
+  match c with BroadcastsTo _ -> () | Eq _ | Le _ | Lt _ -> Z3utils.add [ e ]
+
+(* whether the solver knows that a fact is false, in code that can run *)
+let refuted (c : constr) (e : Z3.Expr.expr) : bool =
+  match c with
+  | BroadcastsTo _ -> false
+  | Eq _ | Le _ | Lt _ ->
+      Z3utils.prove (Z3.Boolean.mk_not Z3utils.ctx e)
+      && Z3.Solver.check Z3utils.solver [] <> Z3.Solver.UNSATISFIABLE
+
 (* assume a signature's invariant about its int arguments. a fact the solver
    can't state here, like a quotient whose divisor isn't known to be positive,
    is dropped, which only assumes less *)
@@ -1859,7 +1872,7 @@ let assume_invariant (sg : signature) (mapping : mapping_type) : unit =
   List.iter
     (fun c ->
       match constr_expr c mapping with
-      | Ok e -> Z3utils.add [ e ]
+      | Ok e -> assume_constr c e
       | Error _ -> ())
     sg.invariant
 
@@ -2070,7 +2083,13 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
         List.iter
           (fun c ->
             match constr_expr c mapping with
-            | Ok e -> Z3utils.add [ e ]
+            (* it holds if the call returns: what a constructor asserts *)
+            | Ok e when refuted c e ->
+                raise
+                  (TypeError
+                     ("this call always fails: it asserts "
+                    ^ string_of_constr c mapping))
+            | Ok e -> assume_constr c e
             (* like an invariant, a fact with a quotient the caller can't
                state is dropped, which only assumes less *)
             | Error (Bad_divisor _) -> ()
@@ -2550,7 +2569,7 @@ let loosen (v : arg) (marks : change list) : arg =
 let rec leaves (stmts : stmt list) : bool =
   List.exists
     (function
-      | Break _ -> true
+      | Break _ | Continue _ -> true
       | At (_, _, s) -> leaves [ s ]
       | Cond (_, a, b, _) -> leaves a || leaves b
       | _ -> false)
@@ -2573,8 +2592,8 @@ let dim_of_int (v : arg) : string =
            ("shape entry "
            ^ string_of_expr (Z3utils.mk_int v)
            ^ " may be negative"))
-  (* like zeros of an opaque int: some size, unknown *)
-  | Int -> Z3utils.fresh_dim ~label:"?" ()
+  | Int ->
+      raise (TypeError "a shape entry may be negative: its value isn't known")
   | Dimensions _ | Sizes _ | Tuple _ | Maybe _ | Arrays _ ->
       raise (TypeError ("expected an int in a shape, got " ^ string_of_arg v))
 
@@ -2725,11 +2744,16 @@ let rec outward (n : int) (amounts : Z3.Expr.expr list) (e : Z3.Expr.expr) :
           (Z3.Expr.mk_app Z3utils.ctx (Z3.Expr.get_func_decl e)
              (List.map Option.get args))
 
+(* an item of a shape as an int. a -1 is still one: only the shape it's
+   passed as gives it a size *)
+let int_of_size (d : string) : arg =
+  if StringSet.mem d !pending_sizes then LiteralInt (-1) else SymInt d
+
 (* a shape's dims as ints, e.g. to unpack it, if their number is known *)
 let ints_of_sizes (l : string list) : arg list option =
   let l = Z3utils.expand l in
   if List.exists Z3utils.is_list_var l then None
-  else Some (List.map (fun d -> SymInt d) l)
+  else Some (List.map int_of_size l)
 
 (* a shape's dims from start to stop, x.shape[:-1]. an index is a known int,
    on a side of any list variable that makes its position known *)
@@ -2774,7 +2798,7 @@ let index_sizes (l : string list) (i : arg) : arg =
   | Some k -> (
       match resolve_index l k with
       | Some p when not (Z3utils.is_list_var (List.nth l p)) ->
-          SymInt (List.nth l p)
+          int_of_size (List.nth l p)
       | _ ->
           raise
             (TypeError
@@ -3155,6 +3179,23 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     in
     inf.candidates <- (at_least 1 :: inf.candidates) @ [ at_least 0 ]
   in
+  (* an int that nothing is known about, which may be negative. as a size,
+     it's assumed not to be, and that's reported *)
+  let opaque_int label =
+    let v = Z3utils.mk_string () in
+    Hashtbl.replace Z3utils.dim_labels v label;
+    Option.iter (assume_sign label (Z3utils.mk_int v)) !inference;
+    SymInt v
+  in
+  let rec opaque_ints label = function
+    | Int -> opaque_int label
+    | Tuple vs ->
+        Tuple
+          (List.mapi
+             (fun i v -> opaque_ints (Printf.sprintf "%s[%d]" label i) v)
+             vs)
+    | v -> v
+  in
   let local_value locals x =
     match StringMap.find_opt x locals with
     | Some v -> v
@@ -3221,11 +3262,11 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             match Option.bind key (Hashtbl.find_opt opaque) with
             | Some v -> SymInt v
             | None ->
-                let v = Z3utils.mk_string () in
-                Hashtbl.replace Z3utils.dim_labels v label;
-                Option.iter (fun k -> Hashtbl.replace opaque k v) key;
-                Option.iter (assume_sign label (Z3utils.mk_int v)) !inference;
-                SymInt v)
+                let v = opaque_int label in
+                (match (key, v) with
+                | Some k, SymInt v -> Hashtbl.replace opaque k v
+                | _ -> ());
+                v)
         | v ->
             raise
               (TypeError (label ^ " needs a number, got " ^ string_of_arg v)))
@@ -3301,13 +3342,14 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             | Some v -> v
             | None -> raise (TypeError "index out of range for a tuple"))
         | v, _ -> raise (TypeError ("can't slice " ^ string_of_arg v)))
-    | Call (f, ts) -> (
+    | Call (f, ts) as t -> (
         let args = List.map (eval locals) ts in
         try
-          match List.assoc_opt f env with
-          | Some (Sig sg) -> check_sig sg args
-          | Some (Overloads sgs) -> check_overload_sigs sgs args
-          | None -> raise (TypeError "unknown function")
+          opaque_ints (string_of_term t)
+            (match List.assoc_opt f env with
+            | Some (Sig sg) -> check_sig sg args
+            | Some (Overloads sgs) -> check_overload_sigs sgs args
+            | None -> raise (TypeError "unknown function"))
         with TypeError m -> raise (TypeError (f ^ ": " ^ m)))
   and list_of locals = function
     | Var x -> local_value locals x
@@ -3329,8 +3371,14 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     in
     match c with
     | Not c -> Z3.Boolean.mk_not ctx (condition locals c)
-    | And cs -> Z3.Boolean.mk_and ctx (List.map (condition locals) cs)
-    | Or cs -> Z3.Boolean.mk_or ctx (List.map (condition locals) cs)
+    | And cs ->
+        Z3.Boolean.mk_and ctx
+          (operands locals ~until:(fun cs -> Z3.Boolean.mk_and ctx cs) cs)
+    | Or cs ->
+        Z3.Boolean.mk_or ctx
+          (operands locals
+             ~until:(fun cs -> Z3.Boolean.mk_not ctx (Z3.Boolean.mk_or ctx cs))
+             cs)
     | Unknown ts ->
         List.iter (fun t -> testable (eval locals t)) ts;
         unknown ()
@@ -3364,6 +3412,20 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             testable a;
             testable b;
             unknown ())
+  (* the operands of an and or an or. each one runs only if those before it
+     don't decide the value, so what it says holds only then *)
+  and operands locals ~until cs =
+    List.fold_left
+      (fun before c ->
+        match before with
+        | [] -> [ condition locals c ]
+        | _ -> (
+            match
+              given ~expand:Fun.id (until before) (fun () -> condition locals c)
+            with
+            | Some c -> before @ [ c ]
+            | None -> before))
+      [] cs
   in
   let constr_value ?positive mapping c =
     match constr_expr ?positive c mapping with
@@ -3597,6 +3659,8 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                 carried
             in
             let leave, left = exits here carried before in
+            (* the loop may also end without a break, or not run *)
+            leave before;
             let restored values =
               List.iter2
                 (fun ((_, y), before) now ->
@@ -3624,7 +3688,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             let locals =
               if leaves body then
                 List.fold_left2
-                  (fun l (x, _) v -> StringMap.add x v l)
+                  (fun l (x, y) v -> StringMap.add x (opaque_ints y v) l)
                   locals carried (left ())
               else locals
             in
@@ -3672,6 +3736,12 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                       Fun.protect f ~finally:(fun () -> inf.bounds <- saved))
               | _ -> f ()
             in
+            (* in the body, an int that isn't known is still the same one
+               wherever it's used *)
+            let some_int = function
+              | Int -> SymInt (Z3utils.mk_string ())
+              | v -> v
+            in
             (* the body in iteration i, where the carried locals have values.
                None if there's no such iteration *)
             let iteration ?(leave = fun _ -> ()) ?(continue = fun _ -> ()) i
@@ -3692,11 +3762,11 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                           SymInt
                             (define_int ~label:x
                                (Z3.Arithmetic.mk_add ctx [ a; i ]))
-                      | None -> Int
+                      | None -> some_int Int
                     in
                     let locals =
                       List.fold_left2
-                        (fun l (x, _) v -> StringMap.add x v l)
+                        (fun l (x, _) v -> StringMap.add x (some_int v) l)
                         locals carried values
                     in
                     let after =
@@ -3849,6 +3919,14 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                          if after != values then restored after)));
               keep_inferred inferred
             in
+            (* what a guess says of iteration i is what's known there *)
+            let starts_as what values guessed =
+              List.iter2
+                (fun ((_, y), v) v' ->
+                  if not (same_value v' v) then change what y v v')
+                (List.combine carried values)
+                guessed
+            in
             let finish (leave, left) values =
               if not (leaves body) then values
               else (
@@ -3863,6 +3941,8 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               with
               | None -> before (* it never runs *)
               | Some at ->
+                  (* the guess was made where the loop runs, and it may not *)
+                  starts_as "the loop" before (at zero);
                   check ~leave zero at;
                   finish exits (at count)
             in
@@ -3876,6 +3956,14 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               | None -> before
               | Some at ->
                   let second = at one in
+                  (* it may also end in a continue *)
+                  if leaves body then (
+                    let inferred = inferred_so_far () in
+                    let restored = starts_as "the first iteration" second in
+                    ignore
+                      (iteration ~leave ~continue:restored zero before (fun _ ->
+                           ()));
+                    keep_inferred inferred);
                   let at =
                     match
                       guess ~leave ~keep:false "the second iteration" one second
@@ -3888,6 +3976,9 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                                (Z3.Arithmetic.mk_sub ctx [ i; one ])
                                None)
                         in
+                        Z3utils.scoped (fun () ->
+                            Z3utils.add [ Z3.Arithmetic.mk_ge ctx count one ];
+                            starts_as "the second iteration" second (at one));
                         check ~leave one at;
                         at
                   in
@@ -3927,7 +4018,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             let after = solve (seeded before) in
             let locals =
               List.fold_left2
-                (fun l (x, _) v -> StringMap.add x v l)
+                (fun l (x, y) v -> StringMap.add x (opaque_ints y v) l)
                 locals carried after
             in
             walk ~loop locals kinds mapping rest

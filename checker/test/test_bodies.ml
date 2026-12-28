@@ -165,8 +165,15 @@ let divides =
     ~ensures:[ Eq (Mul (Id "h", Div (Id "n", Id "h")), Id "n") ]
     ([ ("n", TypeInt); ("h", TypeInt) ], TypeTuple [])
 
+(* asserts that x's shape broadcasts to y's *)
+let broadcasting =
+  sg
+    ~ensures:[ BroadcastsTo ("A", "B") ]
+    ([ ("X", arr [ Spread "A" ]); ("Y", arr [ Spread "B" ]) ], TypeTuple [])
+
 let env =
   [
+    ("broadcasting", Sig broadcasting);
     ("linear", Sig linear);
     ("lin", Sig lin);
     ("lin_bare", Sig lin_bare);
@@ -1588,3 +1595,55 @@ let () =
     (arr [ Id "t"; Id "d" ])
     [ Return (If (Unknown [ var "x" ], var "x", var "x")) ]
     "a condition must be a single value"
+
+(* assumptions that once made wrong code check: each of the bad ones did *)
+let () =
+  let ok name params ret body =
+    expect name (fun () -> checks (def name params ret body))
+  in
+  let bad name params ret body msg =
+    expect name (fun () -> rejects ~saying:[ msg ] (def name params ret body))
+  in
+  let le a b = Cmp (CmpLe, a, b) in
+  let n = ("n", TypeInt) and h = ("h", TypeInt) in
+  let x = ("x", arr [ Id "t" ]) and y = ("y", arr [ Id "d" ]) in
+  bad "a -1 in a shape isn't a size" [] (arr [ Id "k" ])
+    [
+      Return
+        (call "zeros" [ Slice (Shape [ Lit (-1); Lit 2 ], [ Point (Lit 0) ]) ]);
+    ]
+    "";
+  (* divides asserts n % h == 0, so it's known where it has run *)
+  let rounded test =
+    [
+      Assume (Le (Int 1, Id "h"));
+      Assume (Le (Int 0, Id "n"));
+      Cond (test, [], [], []);
+      Return
+        (call "zeros"
+           [ call "mul" [ var "h"; call "div" [ var "n"; var "h" ] ] ]);
+    ]
+  in
+  let divides = Unknown [ call "divides" [ var "n"; var "h" ] ] in
+  ok "a test's calls run" [ n; h ] (arr [ Id "n" ]) (rounded divides);
+  ok "so does the first operand of `or`" [ n; h ] (arr [ Id "n" ])
+    (rounded (Or [ divides; le (var "n") (Lit 3) ]));
+  bad "the second may not" [ n; h ] (arr [ Id "n" ])
+    (rounded (Or [ le (var "n") (Lit 3); divides ]))
+    "expected n";
+  bad "nor that of `and`" [ n; h ] (arr [ Id "n" ])
+    (rounded (And [ le (var "n") (Lit 3); divides ]))
+    "expected n";
+  bad "an ensures that shapes broadcast, which doesn't show, says nothing"
+    [ x; y ] (arr [ Id "t" ])
+    [
+      Let ("_", call "broadcasting" [ var "x"; var "y" ]);
+      Return (call "zeros" [ Lit 3 ]);
+    ]
+    "expected t";
+  bad "a call that breaks what it asserts" [] (arr [ Int 3 ])
+    [
+      Let ("_", call "divides" [ Lit 7; Lit 2 ]);
+      Return (call "zeros" [ Lit 4 ]);
+    ]
+    "this call always fails: it asserts n % h == 0"
