@@ -68,6 +68,7 @@ methods check.
 | Mamba 1 | einops patterns and einsum equations as signatures; cancelling factors in `//` | done | [31-einops.md](31-einops.md) |
 | Mamba 2 | Lists that a loop appends arrays to; `split` by sizes; `Conv1d` and `Conv2d` modules | done | [32-lists-of-arrays.md](32-lists-of-arrays.md) |
 | Mamba 3 | Fields that `__post_init__` works out; `with torch.no_grad()`, `model.eval()`; `topk`'s bound inferred | done | [33-post-init.md](33-post-init.md) |
+| ResNet | Check torchvision's ResNet: modules as values, `nn.Sequential`, a constructor that calls methods | in progress | [34-resnet-goal.md](34-resnet-goal.md) |
 
 ## Scorecard after steps 0–9
 
