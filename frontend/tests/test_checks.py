@@ -2273,6 +2273,31 @@ class Unsound(Checks):
             with self.subTest(message):
                 self.rejects(src, message)
 
+    def test_a_loop_that_shrinks_an_array_once(self):
+        """The guess, one less each time, goes negative: that once made
+        everything after the loop check."""
+        loop = """
+                y = torch.zeros(1)
+                for i in range(2):
+                    y = torch.zeros(0)
+            """
+        for params, result, ret in [
+            ('x: Float[Tensor, "a b"], w: Float[Tensor, "c d"]', "x @ w", "a d"),
+            ("n: int", "y", "5"),
+        ]:
+            with self.subTest(result):
+                self.rejects(
+                    f"""
+            def f({params}) -> Float[Tensor, "{ret}"]:{loop}
+                return {result}
+            """,
+                    "in f",
+                )
+        self.accepts(f"""
+            def f(n: int) -> Float[Tensor, "0"]:{loop}
+                return y
+            """)
+
     def test_a_guessed_size_may_not_exist(self):
         """What a loop would leave after some iteration isn't known to be a
         size if that iteration may not run, or not end."""

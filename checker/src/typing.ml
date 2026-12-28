@@ -4074,7 +4074,16 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               | Irregular (_, m) -> raise (TypeError m)
               | err -> raise err
             in
+            let possible = satisfiable () in
             let after = solve (seeded before) in
+            (* what's assumed of the values it leaves can't contradict what was
+               known. if it did, anything after the loop would check *)
+            if possible && not (satisfiable ()) then
+              here (fun () ->
+                  raise
+                    (TypeError
+                       "the shapes after this loop contradict what's known \
+                        before it"));
             let locals =
               List.fold_left2
                 (fun l (x, y) v ->
