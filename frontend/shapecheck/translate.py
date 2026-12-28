@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import ast
 import copy
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Union
@@ -68,6 +68,7 @@ from .signatures import (
     build_signature,
     instance_ints,
     is_none,
+    pair_names,
     setting_type,
     typ_of,
 )
@@ -113,6 +114,12 @@ class ModuleClass:
     # filled by an append in a loop. their fields are written as if by an
     # nn.ModuleList([... for ...])
     appended: set[str] = field(default_factory=set)
+    # attributes with a value in the class body, e.g. expansion: int = 4. The
+    # value is a number or a bool, and nothing in the file assigns them again
+    constants: dict[str, ast.Constant] = field(default_factory=dict)
+    # stub classes: the instance dims that an instance has as int attributes
+    # of the same name, e.g. out_channels
+    readable: set[str] = field(default_factory=set)
     # an nn.ModuleDict attribute's entries, as a class of their own (see
     # dict_class)
     module_dict: bool = False
@@ -351,7 +358,14 @@ def load_module_class(stubs: Stubs, qualname: str, node: ast.ClassDef) -> None:
     if len(inits) > 1:
         raise FrontendError("a module class's __init__ can't be overloaded", inits[1])
     cls = ModuleClass(qualname, instance_ints(inits[0] if inits else None))
-    cls.attrs = declared_attributes(node, cls.ints, stub=True)
+    cls.readable = {
+        s.target.id
+        for s in node.body
+        if isinstance(s, ast.AnnAssign) and last(s.annotation) == "int"
+    }
+    if not cls.readable <= set(cls.ints):
+        raise FrontendError("an int attribute must be an int parameter of `__init__`", node)
+    cls.attrs = declared_attributes(node, cls.ints, stub=True, skip=cls.readable)
     stubs.classes[qualname] = cls
     for m in methods:
         if m.name == "__init__":
@@ -365,7 +379,11 @@ def load_module_class(stubs: Stubs, qualname: str, node: ast.ClassDef) -> None:
 
 
 def declared_attributes(
-    node: ast.ClassDef, ints: list[str], stub: bool, errors: list[FrontendError] | None = None
+    node: ast.ClassDef,
+    ints: list[str],
+    stub: bool,
+    errors: list[FrontendError] | None = None,
+    skip: Iterable[str] = (),
 ) -> dict[str, Json]:
     """The attributes a class body declares, e.g. pe: Float[Tensor, "1 max_len
     d"], with their types. A declaration with errors raises, or with errors
@@ -374,11 +392,13 @@ def declared_attributes(
     for s in node.body:
         if not (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name)):
             continue
+        if s.target.id in skip:
+            continue
         try:
             if s.value is not None:
                 raise FrontendError(
-                    f"class attributes with values aren't supported; assign `{s.target.id}` "
-                    "in `__init__`",
+                    "a class attribute's value must be a number or a bool, and nothing may "
+                    f"assign it again; assign `{s.target.id}` in `__init__` instead",
                     s,
                 )
             what = f"`{node.name}.{s.target.id}`"
@@ -389,6 +409,34 @@ def declared_attributes(
             e.line = e.line or s.lineno
             errors.append(e)
     return attrs
+
+
+def class_constants(node: ast.ClassDef, assigned: set[str]) -> dict[str, ast.Constant]:
+    """The class attributes with a number or a bool as value, like expansion:
+    int = 4, other than those in assigned: the names of the attributes that
+    the file assigns."""
+    out: dict[str, ast.Constant] = {}
+    seen: set[str] = set()
+    for s in node.body:
+        for n in assigned_names([s]):
+            if n in seen:
+                out.pop(n, None)  # assigned twice
+                assigned = assigned | {n}
+            seen.add(n)
+        if isinstance(s, ast.Assign) and len(s.targets) == 1:
+            target, value = s.targets[0], s.value
+        elif isinstance(s, ast.AnnAssign) and s.value is not None:
+            target, value = s.target, s.value
+        else:
+            continue
+        if (
+            isinstance(target, ast.Name)
+            and target.id not in assigned
+            and isinstance(value, ast.Constant)
+            and isinstance(value.value, (int, float))
+        ):
+            out[target.id] = value
+    return out
 
 
 def last(node: ast.expr | None) -> str | None:
@@ -529,6 +577,7 @@ class Function:
     # signature has errors
     overload: Overload | None = None
     variants: list[Variant] = field(default_factory=list)
+    makes: ModuleClass | None = None  # the class of the module it returns
 
     def variant(self, nones: frozenset[str]) -> Variant:
         return next(v for v in self.variants if v.nones == nones)
@@ -612,11 +661,17 @@ class Translator:
         self.flag_checks: set[tuple[str, str]] = set()  # attributes is_flag_expression is in
         self.none_fields: set[tuple[str, str]] = set()  # attributes static_none is in
         self.returns_none = False
+        self.making: ModuleClass | None = None  # what the function translated makes
         # a field's value, as terms over its class's instance dims, in the
         # case translated. None while being computed, to catch attributes
         # defined by each other
         self.field_terms: dict[tuple[str, str, bool], list[Json] | None] = {}
         self.dict_classes: dict[int, ModuleClass] = {}  # by the nn.ModuleDict(...) call
+        # a call to a function that makes a module, and the constructor call it
+        # comes to (see made). the first keeps the node, and so its id
+        self.made_calls: dict[int, tuple[ast.Call, ast.Call]] = {}
+        # the attributes that the file assigns, of any object
+        self.assigned_attributes: set[str] = set()
 
     def translate(self, tree: ast.Module) -> Json:
         # imports and configs first: a module's instance dims may come from a
@@ -632,6 +687,11 @@ class Translator:
             elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
                 for a in node.names:
                     self.aliases[a.asname or a.name] = f"{node.module}.{a.name}"
+        self.assigned_attributes = {
+            n.attr
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del))
+        }
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and self.is_dataclass(node):
                 self.config_def(node)
@@ -652,6 +712,9 @@ class Translator:
                     )
                 )
 
+        for f in self.functions.values():
+            if f.cls is None and f.node.returns is not None:
+                f.makes = self.module_class(f.node.returns)
         for name, f in self.functions.items():
             try:
                 f.variants = self.variants(name, f)
@@ -1012,7 +1075,10 @@ class Translator:
             cls.self_name = init.args.args[0].arg if init.args.args else "self"
             cls.fields, cls.appended = fields_of(init, cls.self_name)
         errors: list[FrontendError] = []
-        cls.attrs = declared_attributes(node, cls.ints, stub=False, errors=errors)
+        cls.constants = class_constants(node, self.assigned_attributes)
+        cls.attrs = declared_attributes(
+            node, cls.ints, stub=False, errors=errors, skip=cls.constants
+        )
         self.errors += [Error(e.line or node.lineno, node.name, e.message) for e in errors]
         self.classes[node.name] = cls
         for m in methods:
@@ -1105,7 +1171,7 @@ class Translator:
             base = self.instance(e.value)
             if base is None or not base.cls.user:
                 return None
-            value = self.field_value(base, e.attr, e)
+            value = self.in_made(base.cls, self.field_value(base, e.attr, e))
             cls = self.dict_class(base.cls, e.attr, value)
             if cls is not None:
                 return Instance(cls, base.ints, base.own)
@@ -1164,6 +1230,51 @@ class Translator:
         raise FrontendError(
             f"an nn.ModuleDict must be built as {MODULE_DICT_FORM}, with names for keys", value
         )
+
+    def in_made(self, cls: ModuleClass, value: ast.expr | None) -> ast.expr | None:
+        """made, where the names are those of cls's __init__."""
+        if not isinstance(value, ast.Call):
+            return value
+        return self.as_instance(cls, lambda: self.made(value))
+
+    def makes_module(self, e: ast.expr | None) -> Function | None:
+        """The function that e calls, if it's one that makes a module."""
+        if not (isinstance(e, ast.Call) and isinstance(e.func, ast.Name)):
+            return None
+        if self.is_local(e.func.id):
+            return None
+        f = self.functions.get(e.func.id)
+        return f if f is not None and f.makes is not None else None
+
+    def made(self, value: ast.Call) -> ast.Call:
+        """The constructor call that a call like conv3x3(n, 2 * n) comes to:
+        what the function returns, with its arguments written out. Any other
+        call is returned as it is."""
+        if id(value) in self.made_calls:
+            return self.made_calls[id(value)][1]
+        call, names = value, []
+        while (f := self.makes_module(call)) is not None:
+            if f.node.name in names:
+                raise FrontendError(f"`{f.node.name}` calls itself", value)
+            names.append(f.node.name)
+            result = returned_module(f.node)
+            env = bound_arguments(f.node, call)
+            # its other names are the module's, which must mean the same here
+            for n in ast.walk(result):
+                if isinstance(n, ast.Name) and n.id not in env and self.shadows(n.id):
+                    raise FrontendError(
+                        f"`{f.node.name}` uses `{n.id}`, which is a parameter of "
+                        f"`{self.cls.name}.__init__` here",
+                        value,
+                    )
+            call = ast.copy_location(inlined(result, env), value)
+        self.made_calls[id(value)] = (value, call)
+        return call
+
+    def shadows(self, name: str) -> bool:
+        """Whether name is a parameter of the __init__ whose names are used."""
+        init = None if self.cls is None else self.functions.get(self.cls.init)
+        return init is not None and any(a.arg == name for a in all_args(init.node))
 
     def in_class(self, cls: ModuleClass, e: ast.expr) -> ModuleClass | None:
         """class_named, where the names are those of cls's __init__."""
@@ -1265,7 +1376,7 @@ class Translator:
     def field_instance(self, base: Instance, name: str, e: ast.AST) -> Instance:
         """The module base.name: the arguments its constructor was called with
         in __init__, as terms over base's instance dims."""
-        value = self.field(base, name, e)
+        value = self.in_made(base.cls, self.field(base, name, e))
         assert isinstance(value, ast.Call)
         return self.built_instance(base, name, value, e)
 
@@ -1314,11 +1425,15 @@ class Translator:
             or self.is_local("range")
         ):
             raise FrontendError(f"an nn.ModuleList must be built as {MODULE_LIST_FORM}", gen)
-        if not (isinstance(comp.elt, ast.Call) and self.class_named(comp.elt.func) is not None):
+        element = comp.elt
+        if not (
+            isinstance(element, ast.Call)
+            and (self.class_named(element.func) or self.makes_module(element)) is not None
+        ):
             raise FrontendError(f"an nn.ModuleList must be built as {MODULE_LIST_FORM}", comp.elt)
         i = gen.target.id
-        used = any(isinstance(n, ast.Name) and n.id == i for n in ast.walk(comp.elt))
-        return ListElement(comp.elt, i if used else None, gen.iter)
+        used = any(isinstance(n, ast.Name) and n.id == i for n in ast.walk(element))
+        return ListElement(element, i if used else None, gen.iter)
 
     def built_instance(
         self, base: Instance, name: str, value: ast.Call, e: ast.AST, index: str | None = None
@@ -1326,6 +1441,7 @@ class Translator:
         """The module the call value builds for base.name in __init__. index is
         the variable that numbers the modules of an nn.ModuleList, if the call
         uses it: INDEX, in the instance's terms."""
+        value = self.in_made(base.cls, value)
         cls = self.in_class(base.cls, value.func)
         assert cls is not None
 
@@ -1335,8 +1451,15 @@ class Translator:
             params = self.init_params(cls, value)
             thunks = self.bind_thunks(params, list(value.args), keywords_of(value))
             by_name = dict(zip((p.name for p in params), thunks))
+            pairs = {
+                n: (p.name, i) for p in params if p.pair for i, n in enumerate(pair_names(p.name))
+            }
             out = []
             for n in cls.ints:
+                if n in pairs:
+                    param, i = pairs[n]
+                    out.append(by_name[param]()[i])
+                    continue
                 param, fld = cls.sources.get(n, (n, None))
                 t = by_name[param]()
                 out.append(t if fld is None else self.config_field(t, fld, value))
@@ -1530,7 +1653,10 @@ class Translator:
         self.cls = f.cls
         self.in_init = f.cls is not None and f.node.name == "__init__"
         self.self_name = f.node.args.args[0].arg if f.cls is not None else None
-        self.returns_none = v.overload.sig["ret"] == ir.NoneType()
+        self.making = f.makes
+        if f.makes is not None:
+            returned_module(f.node)  # callers must know what it makes
+        self.returns_none = v.overload.sig["ret"] == ir.NoneType() and f.makes is None
         stmts = list(f.node.body)
         if stmts and is_docstring(stmts[0]):
             stmts.pop(0)
@@ -2094,6 +2220,9 @@ class Translator:
             return None
         if self.is_training(e):
             return self.flag(TRAINING)
+        constant = self.class_constant(e)
+        if constant is not None:
+            return constant.value if isinstance(constant.value, bool) else None
         base = self.field_of(e)
         if base is None:
             return None
@@ -2405,6 +2534,13 @@ class Translator:
             # called for what it does. nothing a call can do changes the shape
             # of an array that the caller has: see in_place
             return ir.Let(f"({self.text(s)})", self.term(s.value))
+        if isinstance(s, ast.Return) and self.making is not None:
+            value = s.value
+            made = self.made(value) if isinstance(value, ast.Call) else None
+            if made is None or self.class_named(made.func) is not self.making:
+                name = self.making.name.rpartition(".")[2]
+                raise FrontendError(f"this must return a new module, `{name}(...)`", s)
+            return ir.Return(self.built(value, module=True))
         if isinstance(s, ast.Return):
             ret = self.sig["ret"]
             if (
@@ -2590,6 +2726,11 @@ class Translator:
         if entries is not None:
             # each entry is built, like an attribute of its own
             return ir.Tuple([self.built(v, module=True) for v in entries.values()])
+        f = self.makes_module(value)
+        if f is not None:
+            self.made(value)  # an error if what it makes isn't known
+            args, keywords = list(value.args), keywords_of(value)
+            return self.user_call(f.node.name, f, [], args, keywords, value)
         cls = self.class_named(value.func) if isinstance(value, ast.Call) else None
         if cls is not None:
             return self.construct(cls, value)
@@ -3046,11 +3187,16 @@ class Translator:
         return ir.Opaque(self.text(e), key, t)
 
     def attribute(self, e: ast.Attribute) -> Json:
+        constant = self.class_constant(e)
+        if constant is not None:
+            return self.term(constant)
         cfg = self.config_value(e.value)
         if cfg is not None:
             return self.config_field(cfg, e.attr, e)
         base = self.instance(e.value)
         if base is not None:
+            if e.attr in base.cls.readable:
+                return base.ints[base.cls.ints.index(e.attr)]
             if e.attr in base.cls.attrs:
                 return self.attribute_call(base, e.attr)
             if not base.cls.user:
@@ -3099,6 +3245,17 @@ class Translator:
             raise FrontendError(f"`.{e.attr}` is a method; call it", e)
         callee = self.member(self.stubs.properties, e, "attribute")
         return self.stub_call(callee, [("receiver", self.term(e.value))], {}, e)
+
+    def class_constant(self, e: ast.expr) -> ast.Constant | None:
+        """The value of a class attribute, read from the class or from an
+        instance: Bottleneck.expansion or self.expansion."""
+        if not isinstance(e, ast.Attribute):
+            return None
+        cls = self.class_named(e.value)
+        if cls is None:
+            base = self.instance(e.value)
+            cls = None if base is None else base.cls
+        return None if cls is None else cls.constants.get(e.attr)
 
     def value_kind(self, e: ast.expr) -> str | None:
         """The kind of a value that isn't a shape, if e is one: a stub's
@@ -3191,8 +3348,8 @@ class Translator:
         i, terms = bound[0]
         passed: list[Json] = []
         for p, t in zip(callee.overloads[i].params, terms):
-            if p.items is not None:
-                passed += t  # one argument for each array
+            if p.items is not None or p.pair:
+                passed += t  # one argument for each array, or int
             elif t is not NONE and t is not OPAQUE:
                 passed.append(t)
         return ir.Call(key, list(prefix) + passed)
@@ -3241,6 +3398,8 @@ class Translator:
                 raise BindError(f"`{name}` is given twice")
             bound[matches[0]] = self.arg_thunk(value, params[matches[0]])
         for k, p in enumerate(params):
+            if k not in bound and p.same_as is not None:
+                bound[k] = bound[next(i for i, q in enumerate(params) if q.name == p.same_as)]
             if k not in bound:
                 if p.default is None:
                     raise BindError(f"missing argument `{p.name}`")
@@ -3258,6 +3417,12 @@ class Translator:
             if len(a.elts) != p.items or any(isinstance(x, ast.Starred) for x in a.elts):
                 raise BindError(f"`{p.name}` takes {p.items}, and {len(a.elts)} are given")
             return lambda: [self.term(x) for x in a.elts]
+        if p.pair:
+            if not isinstance(a, (ast.Tuple, ast.List)):
+                return lambda: [self.arg_term(a, p)] * 2
+            if len(a.elts) != 2 or any(isinstance(x, ast.Starred) for x in a.elts):
+                raise BindError(f"`{p.name}` takes an int or a tuple of two")
+            return lambda: [self.arg_term(x, p) for x in a.elts]
         if isinstance(a, ast.Tuple) and not p.shape:
             raise BindError("a tuple isn't expected here")
         return lambda: self.arg_term(a, p)
@@ -3680,6 +3845,65 @@ def all_args(fn: ast.FunctionDef) -> list[ast.arg]:
     a = fn.args
     args = a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg]
     return [x for x in args if x is not None]
+
+
+def returned_module(fn: ast.FunctionDef) -> ast.expr:
+    """What a function that makes a module returns, over its parameters."""
+    env: Env = {}
+    for s in fn.body:
+        if is_docstring(s) or isinstance(s, (ast.Assert, ast.Pass)):
+            continue
+        if isinstance(s, ast.If) and not s.orelse and all(isinstance(x, ast.Raise) for x in s.body):
+            continue
+        if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
+            env[s.targets[0].id] = inlined(s.value, env)
+            continue
+        if isinstance(s, ast.Return) and isinstance(s.value, ast.Call):
+            value = inlined(s.value, env)
+            if sum(1 for _ in ast.walk(value)) <= MAX_INLINED:
+                return value
+        break
+    raise FrontendError(
+        f"`{fn.name}` makes a module, so it can only assign to variables, and then "
+        "`return Module(...)`",
+        fn,
+    )
+
+
+def bound_arguments(fn: ast.FunctionDef, call: ast.Call) -> Env:
+    """The expression that each of fn's parameters is given in a call."""
+
+    def error(message: str) -> FrontendError:
+        return FrontendError(f"`{fn.name}` doesn't take these arguments: {message}", call)
+
+    a = fn.args
+    positional = a.posonlyargs + a.args
+    if a.vararg is not None or a.kwarg is not None:
+        raise error("`*args` and `**kwargs` aren't supported")
+    if any(isinstance(x, ast.Starred) for x in call.args) or any(
+        k.arg is None for k in call.keywords
+    ):
+        raise error("`*` and `**` aren't supported")
+    if len(call.args) > len(positional):
+        raise error("too many positional arguments")
+    env: Env = {p.arg: x for p, x in zip(positional, call.args)}
+    named = {p.arg for p in a.args + a.kwonlyargs}
+    for k in call.keywords:
+        if k.arg not in named:
+            raise error(f"unexpected keyword argument `{k.arg}`")
+        if k.arg in env:
+            raise error(f"`{k.arg}` is given twice")
+        env[k.arg] = k.value
+    defaults = dict(
+        zip([p.arg for p in positional[len(positional) - len(a.defaults) :]], a.defaults)
+    )
+    defaults |= {p.arg: d for p, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None}
+    for p in positional + a.kwonlyargs:
+        if p.arg not in env:
+            if p.arg not in defaults:
+                raise error(f"missing argument `{p.arg}`")
+            env[p.arg] = defaults[p.arg]
+    return env
 
 
 def annotated(fn: ast.FunctionDef) -> bool:

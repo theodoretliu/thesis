@@ -15,6 +15,8 @@ GOAL = Path(__file__).resolve().parents[2] / "examples" / "goal" / "resnet.py"
 
 # the functions and methods that check so far
 PASSING = {
+    "conv3x3",
+    "conv1x1",
     "ResNet.forward",
 }
 

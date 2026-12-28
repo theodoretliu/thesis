@@ -84,6 +84,10 @@ class Param:
     # an Optional[int] or Optional[float] of __init__: a setting. It's always
     # passed, and this is what None is passed as (see Translator.setting)
     witness: Json | None = None
+    # stubs: an int, or a tuple of two, like a size: passed as two ints, named
+    # by pair_names
+    pair: bool = False
+    same_as: str | None = None  # stubs: the parameter whose value is the default
 
 
 @dataclass
@@ -93,6 +97,16 @@ class Overload:
     # stubs: the signature for each choice of which Optional parameters are
     # None, other than none of them
     variants: dict[frozenset[str], Json] = field(default_factory=dict)
+
+
+def is_pair(ann: ast.expr | None) -> bool:
+    """Whether a stub's annotation is `int | tuple[int, int]`."""
+    return ann is not None and ast.unparse(ann) == "int | tuple[int, int]"
+
+
+def pair_names(name: str) -> list[str]:
+    """The two ints a size is passed as: its height and its width."""
+    return [f"{name}_h", f"{name}_w"]
 
 
 def last_name(node: ast.expr) -> str | None:
@@ -304,11 +318,13 @@ def instance_ints(init: ast.FunctionDef | None) -> list[str]:
     if init is None:
         return []
     a = init.args
-    return [
-        arg.arg
-        for arg in (a.posonlyargs + a.args)[1:] + a.kwonlyargs
-        if setting_type(arg.annotation) in ("int", "int?")
-    ]
+    out = []
+    for arg in (a.posonlyargs + a.args)[1:] + a.kwonlyargs:
+        if is_pair(arg.annotation):
+            out += pair_names(arg.arg)
+        elif setting_type(arg.annotation) in ("int", "int?"):
+            out.append(arg.arg)
+    return out
 
 
 def setting_type(ann: ast.expr | None) -> str | None:
@@ -418,6 +434,22 @@ def build_signature(
             )
         ann = arg.annotation
         inner = None if ann is None else optional_inner(ann)
+        same_as = default.id if stub and isinstance(default, ast.Name) else None
+        if same_as is not None:
+            # stride: int = kernel_size: the default is another parameter's value
+            if same_as not in {p.name for p in params}:
+                raise FrontendError(f"{what}'s default must be a parameter before it", arg)
+            default = None
+        if stub and is_pair(ann):
+            lit = None if default is None else default_term(default)
+            pair_default = None if lit is None else [lit, lit]
+            names = pair_names(arg.arg)
+            params.append(
+                Param(arg.arg, arg.arg, kind, pair_default, False, pair=True, same_as=same_as)
+            )
+            ir_params += [[n, ir.IntType()] for n in names]
+            int_params.update(names)
+            continue
         value = None if ann is None or value_kind is None else value_kind(inner or ann)
         if value is not None:
             if default is not None and not is_none(default):
@@ -510,12 +542,16 @@ def build_signature(
                 shape=shape,
                 optional=optional,
                 witness=witness,
+                same_as=same_as,
             )
         )
         ir_params.append([name, typ])
     scope.int_params = int_params
 
     if init and fn.returns is None:
+        ret = ir.NoneType()
+    elif not stub and module_class is not None and module_class(fn.returns) is not None:
+        # the frontend keeps track of the module that a function makes
         ret = ir.NoneType()
     else:
         ret, _ = typ_of(fn.returns, scope, False, "the return type")

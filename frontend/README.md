@@ -229,7 +229,12 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
 - `module(x)` calls `forward`. `self.f(x)` calls an attribute's `forward` or `self`'s method `f`, and
   `self.a.m(x)` calls an attribute's method `m`.
 - A module attribute is built by a constructor call, `self.f = Module(...)`. Its instance dims must be
-  computed from the int parameters of `__init__` (or other such attributes) and its locals.
+  computed from the int parameters of `__init__` (or other such attributes) and its locals. Or a function
+  makes it, `self.f = conv3x3(n, 2 * n)`: one annotated `-> nn.Conv2d` (or another module class), that assigns
+  to variables and then returns `nn.Conv2d(...)`.
+- A class attribute with a number or a bool as value, `expansion: int = 4`, is that value, as `self.expansion` or
+  `Bottleneck.expansion`, if nothing in the file assigns it again. A stub module's int attributes are its
+  arguments: `self.conv.out_channels`.
 - Any other attribute is its expression, evaluated again from the instance dims: `self.d_k = d_model //
   h` makes `self.d_k` the int `d_model // h`.
 - An attribute must be assigned once, at the top level of `__init__`, or inside `if`s on flags, which
@@ -266,7 +271,7 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
   `self.transformer.wte.weight = self.lm_head.weight` work as they would for attributes of `self`. The
   dict itself can't be called or used as a value.
 
-Modules can't be returned or stored in locals yet, and an annotation can't name a module parameter's
+Modules can't be stored in locals yet, and an annotation can't name a module parameter's
 dims. Only direct subclasses of `nn.Module` are checked. See [docs/14-modules.md](../docs/14-modules.md),
 [docs/16-stacks.md](../docs/16-stacks.md) and [docs/21-the-model.md](../docs/21-the-model.md).
 

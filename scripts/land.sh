@@ -60,9 +60,8 @@ run() { # run NAME COMMAND...: quiet, unless it fails
 # prose can't break the checks, so only other changes run them
 if git diff --name-only "$base" HEAD | grep -qvE '^(docs|writeup|spec)/|\.md$'; then
   eval "$(opam env --switch="$primary/checker" --set-switch)"
-  (cd checker && run build dune build && run core-tests dune test --force)
-  (cd frontend && run ruff-format uvx -q ruff format --check . && run ruff uvx -q ruff check . &&
-    run frontend-tests python3 -m unittest discover -s tests -t . && tail -3 "$log/frontend-tests")
+  (cd checker && run build dune build)
+  scripts/test.sh || die "a check failed"
 fi
 [[ -z "$(git status --porcelain)" ]] || { git status --short >&2; die "the checks left files behind"; }
 

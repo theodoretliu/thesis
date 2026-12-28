@@ -2096,3 +2096,125 @@ class PostInit(Checks):
             src.replace("return x", "self.eval()\n                    return x"), "own method"
         )
         self.rejects(src.replace("torch.no_grad()", "open('f')"), "`with` isn't supported")
+
+
+class MadeModules(Checks):
+    """Functions that make a module, and class constants (docs/34, G1 and G2)."""
+
+    HEAD = """
+            def conv3x3(i: int, o: int, stride: int = 1, *, groups: int = 1) -> nn.Conv2d:
+                k = 3
+                return nn.Conv2d(i, o, k, stride=stride, padding=k // 2, groups=groups)
+
+            def twice(i: int) -> nn.Conv2d:
+                return conv3x3(i, 2 * i)
+"""
+
+    def module(self, init, body, params="", ret=""):
+        lines = "\n".join(" " * 20 + s for s in init.split("\n"))
+        return f"""{self.HEAD}
+            class M(nn.Module):
+                expansion: int = 2
+                flag = True
+
+                def __init__(self, c: int, o: int):
+                    super().__init__()
+{lines}
+
+                def forward(self, x: Float[Tensor, "{params}"]) -> Float[Tensor, "{ret}"]:
+                    return {body}
+            """
+
+    def test_functions(self):
+        for init, body, params, ret in [
+            ("self.a = conv3x3(c, o)", "self.a(x)", "b c h w", "b o h w"),
+            ("self.a = conv3x3(o=o, i=c, stride=2)", "self.a(x)", "b c 9 9", "b o 5 5"),
+            ("self.a = twice(c)", "self.a(x)", "b c h w", "b {self.a.out_channels} h w"),
+            ("self.a = twice(c)", "self.a(x)", "b c h w", "b 2*c h w"),
+            ("m = 3 * c\nself.a = twice(m)", "self.a(x)", "b 3*c h w", "b 6*c h w"),
+            ("self.a = conv3x3(c, o * self.expansion)", "self.a(x)", "b c h w", "b o*2 h w"),
+            ("self.a = conv3x3(c, M.expansion)", "self.a(x)", "b c h w", "b 2 h w"),
+            ("self.a = twice(c)", "x if self.flag else self.a(x)", "b c h w", "b c h w"),
+        ]:
+            with self.subTest(init, ret=ret):
+                self.assertEqual(report(self.module(init, body, params, ret)).errors, [])
+
+    def test_function_errors(self):
+        for init, body, params, ret, message in [
+            ("self.a = conv3x3(c, o)", "self.a(x)", "b c h w", "b c h w", "expected c, got o"),
+            ("self.a = conv3x3(c)", "self.a(x)", "b c h w", "b c h w", "missing argument `o`"),
+            ("self.a = conv3x3(c, o, 1, 1)", "self.a(x)", "b c h w", "b o h w", "too many"),
+            ("self.a = conv3x3(4, 6, groups=4)", "x", "n", "n", "Precondition not provable"),
+        ]:
+            with self.subTest(init, message=message):
+                self.rejects(self.module(init, body, params, ret), message)
+
+    def test_bodies(self):
+        for body, message in [
+            ("return nn.Conv2d(n, n, 1)", "this must return a new module, `Linear(...)`"),
+            ("return f(n)", "`f` calls itself"),
+            ("return n", "`f` makes a module, so it can only assign"),
+            ("for _ in range(2):\n    n = n + 1\nreturn nn.Linear(n, n)", "can only assign"),
+            ("return nn.Linear(-1, n)", "Precondition not provable"),
+        ]:
+            lines = "\n".join(" " * 20 + s for s in body.split("\n"))
+            with self.subTest(body):
+                self.rejects(f"""
+                def f(n: int) -> nn.Linear:
+{lines}
+                """, message)  # fmt: skip
+
+    def test_shadowed(self):
+        """A name that a function reads isn't its caller's parameter."""
+        self.rejects(
+            """
+            def f(n: int) -> nn.Linear:
+                return nn.Linear(n, M.k)
+
+            class M(nn.Module):
+                k = 3
+
+                def __init__(self, n: int, M: int):
+                    super().__init__()
+                    self.a = f(n)
+
+                def forward(self, x: Float[Tensor, "b n"]) -> Float[Tensor, "b 3"]:
+                    return self.a(x)
+            """,
+            "`f` uses `M`, which is a parameter of `M.__init__` here",
+        )
+
+    def test_constants(self):
+        for changed in ["self.k = n", "M.k = 5"]:
+            self.rejects(
+                f"""
+                class M(nn.Module):
+                    k: int = 3
+
+                    def __init__(self, n: int):
+                        super().__init__()
+                        {changed}
+                """,
+                "nothing may assign it again",
+            )
+
+    def test_layers(self):
+        for init, body, params, ret in [
+            ("self.a = nn.BatchNorm2d(c)", "self.a(x)", "b c h w", "b c h w"),
+            ("self.a = nn.MaxPool2d(2)", "self.a(x)", "b c 8 7", "b c 4 3"),
+            ("self.a = nn.MaxPool2d(3, 2, 1)", "self.a(x)", "c 8 7", "c 4 4"),
+            ("self.a = nn.AdaptiveAvgPool2d((3, 5))", "self.a(x)", "b c h w", "b c 3 5"),
+            ("self.a = nn.AdaptiveAvgPool2d(1)", "self.a(x)", "c h w", "c 1 1"),
+        ]:
+            with self.subTest(init):
+                self.assertEqual(report(self.module(init, body, params, ret)).errors, [])
+        for init, body, params, ret in [
+            ("self.a = nn.BatchNorm2d(c)", "self.a(x)", "c h w", "c h w"),
+            ("self.a = nn.MaxPool2d(3)", "self.a(x)", "b c 8 7", "b c 4 4"),
+            ("self.a = nn.MaxPool2d(3)", "self.a(x)", "b c 2 7", "b c 1 2"),
+            ("self.a = nn.MaxPool2d(2, padding=2)", "x", "n", "n"),
+            ("self.a = nn.AdaptiveAvgPool2d((3, 5))", "self.a(x)", "b c h w", "b c 5 3"),
+            ("self.a = nn.AdaptiveAvgPool2d((3, 5, 1))", "x", "n", "n"),
+        ]:
+            with self.subTest(init, ret=ret):
+                self.assertNotEqual(report(self.module(init, body, params, ret)).errors, [])

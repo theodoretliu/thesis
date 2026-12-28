@@ -1620,7 +1620,11 @@ class Attributes(unittest.TestCase):
     def test_errors(self):
         for decl, init, msg in [
             ('t: Float[Tensor, "n m"]', "pass", "can only name the instance's dims.*`m`"),
-            ('t: Float[Tensor, "n"] = None', "pass", "class attributes with values"),
+            (
+                't: Float[Tensor, "n"] = None',
+                "pass",
+                "a class attribute's value must be a number or a bool",
+            ),
             ("", "self.w.bias = d", "only supported when `torch.nn.Linear` declares it"),
             ("", "self.w.weight = torch.zeros(n, n)", r"torch.nn.Linear.weight \(assigned\)"),
             ("", "self.w.weight(n)", "`weight` isn't a module, so it can't be called"),
