@@ -3153,6 +3153,15 @@ and match_one (what : string) (typ : typ) (value : arg) (mapping : mapping_type)
    shape a caller could pass. callers are checked against the signature only.
    env holds the functions the body may call. with infer, the body may assume
    sign facts about the parameters, and the result is the requires they add *)
+(* the callees that checking a body looked up. with the body and its signature,
+   they determine the result (see shapecheck.ml's rounds) *)
+let looked_up : (string, callee option) Hashtbl.t = Hashtbl.create 16
+
+let look_up (env : (string * callee) list) (f : string) : callee option =
+  let callee = List.assoc_opt f env in
+  Hashtbl.replace looked_up f callee;
+  callee
+
 let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     constr list =
   let in_fn what f =
@@ -3346,7 +3355,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
         let args = List.map (eval locals) ts in
         try
           opaque_ints (string_of_term t)
-            (match List.assoc_opt f env with
+            (match look_up env f with
             | Some (Sig sg) -> check_sig sg args
             | Some (Overloads sgs) -> check_overload_sigs sgs args
             | None -> raise (TypeError "unknown function"))

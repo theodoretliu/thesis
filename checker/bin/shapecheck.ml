@@ -149,6 +149,21 @@ let check_all ({ env; items } : Ir_json.program) : result list =
       | Sig sg -> Sig (resolve sg)
       | Overloads sgs -> Overloads (List.map resolve sgs) )
   in
+  (* a round only checks again what may have changed since the last: a function
+     whose signature, or that of something it calls, has other requires *)
+  let known = Hashtbl.create 16 in
+  let reuse ~infer env (fd : fundef) check =
+    let same (f, callee) = f = fd.name || List.assoc_opt f env = callee in
+    match Hashtbl.find_opt known (infer, fd.name) with
+    | Some (fd', callees, result) when fd' = fd && List.for_all same callees ->
+        result
+    | _ ->
+        Hashtbl.reset looked_up;
+        let result = check () in
+        let callees = List.of_seq (Hashtbl.to_seq looked_up) in
+        Hashtbl.replace known (infer, fd.name) (fd, callees, result);
+        result
+  in
   (* every function sees every signature, as Python resolves calls when they
      run: callers depend only on signatures, so order doesn't matter. only
      the functions only selects are checked *)
@@ -174,6 +189,7 @@ let check_all ({ env; items } : Ir_json.program) : result list =
         else
           Some
             ( fd.name,
+              reuse ~infer env fd @@ fun () ->
               error_of
                 (if not checked then
                    in_fn (fun () ->
