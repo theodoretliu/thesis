@@ -1,0 +1,494 @@
+{
+ "pilot smoke": {
+  "T1": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "74: in MultiHeadedAttention.forward[n_kv=None]: no stub for the method `.repeat_interleave`"
+   ]
+  },
+  "G1": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "24: in block_causal_mask: unsupported annotation `torch.device` on parameter device"
+   ]
+  },
+  "G2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "212: in GPT.generate, `logits, _ = self(idx_cond)`: GPT.forward[targets=None]: Precondition not provable: t = t if t <= (block_size - n_prefix) else t[0 - (block_size - n_prefix):] >= 1"
+   ]
+  },
+  "L1": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "123: in Attention.forward: in the annotation of parameter freqs_cis: `{self.head_dim // 2}` depends on the flag `head_dim=None`, and a signature can't"
+   ]
+  },
+  "S1": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "R1": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "240: in ResNet[block=BasicBlock,replace_stride_with_dilation=None,avg_down=True].__init__: an nn.Sequential must be built as `nn.Sequential(Module(...), ...)`, where an argument may be `*[Module(...) for _ in range(n)]`:"
+   ]
+  }
+ },
+ "pilot checker": {
+  "T1": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "74: in MultiHeadedAttention.forward[n_kv=None]: no stub for the method `.repeat_interleave`"
+   ]
+  },
+  "G1": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "G2": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "L1": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "S1": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "R1": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "240: in ResNet[block=BasicBlock,replace_stride_with_dilation=None,avg_down=True].__init__: an nn.Sequential must be built as `nn.Sequential(Module(...), ...)`, where an argument may be `*[Module(...) for _ in range(n)]`:"
+   ]
+  }
+ },
+ "pilot python": {
+  "T1": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "74: in MultiHeadedAttention.forward[n_kv=None]: no stub for the method `.repeat_interleave`"
+   ]
+  },
+  "G1": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "61: in CausalSelfAttention.forward: unsupported annotation `Optional[Bool[Tensor, 't t']]` on allowed"
+   ]
+  },
+  "G2": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "L1": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "123: in Attention.forward: in the annotation of parameter freqs_cis: `{self.head_dim // 2}` depends on the flag `head_dim=None`, and a signature can't"
+   ]
+  },
+  "S1": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "R1": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "240: in ResNet[block=BasicBlock,replace_stride_with_dilation=None,avg_down=True].__init__: an nn.Sequential must be built as `nn.Sequential(Module(...), ...)`, where an argument may be `*[Module(...) for _ in range(n)]`:"
+   ]
+  }
+ },
+ "full smoke": {
+  "T2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "71: in MultiHeadedAttention.forward[d_kv=None], `k = self.w_k(key).view(nbatches, -1, self.h, self.d_k).transpose(1, 2)`: torch.nn.Linear.forward: Could not type check: parameter input (array[*B, in_features], given arra"
+   ]
+  },
+  "T3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "236: in Transformer.pool_mask, `return m.reshape(*m.shape[:-1], -1, self.pool).amax(-1) > 0`: torch.Tensor.reshape: can't infer the size -1: b * 1 * (s + 0 + ((0 - s) - (pool * ((0 - s) // pool)))) may not be divisible b"
+   ]
+  },
+  "T4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "23: in attention, `scores = scores + bias`: operator.add: No overload matches the arguments:"
+   ]
+  },
+  "T5": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "51: in MultiHeadedAttention: the annotation of `MultiHeadedAttention.mem_k` can only name the instance's dims (the int parameters of __init__), and `d_k` isn't one"
+   ]
+  },
+  "G3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "73: in CausalSelfAttention.forward[self.flash=True,self.training=True], `y = torch.nn.functional.scaled_dot_product_attention( ...`: torch.nn.functional.scaled_dot_product_attention[attn_mask=None]: Could not type check:"
+   ]
+  },
+  "G4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "163: in GPT._head_logits: `torch.stack` doesn't take these arguments: overload 1: `tensors` takes a tuple or list of arrays, written out; overload 2: `tensors` takes a tuple or list of arrays, written out; overload 3: `t"
+   ]
+  },
+  "G5": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "66: in CausalSelfAttention.forward: `self.qk_norm` can't be computed outside `CausalSelfAttention.__init__`: `GPTConfig.qk_norm` is a flag, not an instance dim, so it's only known in `__init__`"
+   ]
+  },
+  "G6": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "163: in GPT.forward: no stub for the method `.new_zeros`"
+   ]
+  },
+  "L2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "125: in Attention.forward: in the annotation of parameter freqs_cis: `{self.head_dim // 2}` depends on the flag `head_dim=None`, and a signature can't"
+   ]
+  },
+  "L3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "227: in Transformer.forward: an `if` around an attribute's assignment isn't supported yet, except on whether variables are None (`x is None`, `x is not None`) and on flags (a bool parameter of `__init__`, or an attribute"
+   ]
+  },
+  "L4": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "L5": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "211: in MoE.forward: no stub for the method `.nonzero`"
+   ]
+  },
+  "S2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "163: in MambaBlock.forward: `ModelArgs.bidirectional` is a flag, not an instance dim, so it's only known in `__init__`"
+   ]
+  },
+  "S3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "166: in MambaBlock.step: unsupported expression `self.conv1d.bias is not None`"
+   ]
+  },
+  "S4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "221: in VisionMamba.forward, `tokens = tokens + self.rows[:ph, None, :] + self.cols[None, :pw, :]`: operator.add: No overload matches the arguments:"
+   ]
+  },
+  "R2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "42: in SE.forward: `torch.Tensor.mean` doesn't take these arguments: overload 1: unexpected keyword argument `dim`; overload 2: a tuple isn't expected here; overload 3: a tuple isn't expected here"
+   ]
+  },
+  "R3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "204: in ResNet.__init__: `if fpn != 0:` depends on the values of ints, so what `__init__` makes isn't known"
+   ]
+  },
+  "R4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "211: in ResNet.__init__: `(k * k for k in bins)` isn't supported in this `__init__` yet"
+   ]
+  }
+ },
+ "full checker": {
+  "T2": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "T3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "232: in Transformer._pool_mask: no stub for the method `.new_zeros`"
+   ]
+  },
+  "T4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "24: in attention, `scores = scores + bias`: operator.add: No overload matches the arguments:"
+   ]
+  },
+  "T5": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "G3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "73: in CausalSelfAttention.forward[self.flash=True,self.training=True], `y = torch.nn.functional.scaled_dot_product_attention( ...`: torch.nn.functional.scaled_dot_product_attention[attn_mask=None]: Could not type check:"
+   ]
+  },
+  "G4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "181: in GPT.forward: `torch.stack` doesn't take these arguments: overload 1: `tensors` takes a tuple or list of arrays, written out; overload 2: `tensors` takes a tuple or list of arrays, written out; overload 3: `tensor"
+   ]
+  },
+  "G5": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "41: in CausalSelfAttention.__init__: a module can only be created in `__init__`, as `self.name = LayerNorm(...)`"
+   ]
+  },
+  "G6": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "164: in GPT.forward: no stub for the method `.new_zeros`"
+   ]
+  },
+  "L2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "113: in Attention.forward: in the annotation of parameter freqs_cis: `{self.head_dim // 2}` depends on the flag `head_dim=None`, and a signature can't"
+   ]
+  },
+  "L3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "222: in Transformer.__init__: a module can only be created in `__init__`, as `self.name = nn.Linear(...)`"
+   ]
+  },
+  "L4": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "L5": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "213: in MoE.forward: no stub for the method `.scatter`"
+   ]
+  },
+  "S2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "81: in MambaBlock.__init__: `self.bidirectional` can't be computed outside `MambaBlock.__init__`: `ModelArgs.bidirectional` is a flag, not an instance dim, so it's only known in `__init__`"
+   ]
+  },
+  "S3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "156: in MambaBlock.step: tuples are only supported as return types, on parameter state"
+   ]
+  },
+  "S4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "254: in VisionMamba.forward: no stub for the method `.unfold`"
+   ]
+  },
+  "R2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "42: in SE.forward: `torch.Tensor.mean` doesn't take these arguments: overload 1: unexpected keyword argument `dim`; overload 2: a tuple isn't expected here; overload 3: a tuple isn't expected here"
+   ]
+  },
+  "R3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "203: in ResNet.__init__: `if fpn != 0:` depends on the values of ints, so what `__init__` makes isn't known"
+   ]
+  },
+  "R4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "210: in ResNet.__init__: `bins` is a list, which can only be indexed here"
+   ]
+  }
+ },
+ "full python": {
+  "T2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "72: in MultiHeadedAttention.forward[d_kv=None], `k = self.w_k(key).view(nbatches, -1, self.h, self.d_k).transpose(1, 2)`: torch.nn.Linear.forward: Could not type check: parameter input (array[*B, in_features], given arra"
+   ]
+  },
+  "T3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "235: in Transformer._pool_mask: no stub for the method `.new_zeros`"
+   ]
+  },
+  "T4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "23: in attention, `scores = scores + bias`: operator.add: No overload matches the arguments:"
+   ]
+  },
+  "T5": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "52: in MultiHeadedAttention: the annotation of `MultiHeadedAttention.mem_k` can only name the instance's dims (the int parameters of __init__), and `d_k` isn't one"
+   ]
+  },
+  "G3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "73: in CausalSelfAttention.forward[self.flash=True,self.training=True], `y = torch.nn.functional.scaled_dot_product_attention( ...`: torch.nn.functional.scaled_dot_product_attention[attn_mask=None]: Could not type check:"
+   ]
+  },
+  "G4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "183: in GPT.forward: `torch.stack` doesn't take these arguments: overload 1: `tensors` takes a tuple or list of arrays, written out; overload 2: `tensors` takes a tuple or list of arrays, written out; overload 3: `tensor"
+   ]
+  },
+  "G5": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "46: in CausalSelfAttention.__init__: a module can only be created in `__init__`, as `self.name = LayerNorm(...)`"
+   ]
+  },
+  "G6": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "164: in GPT.forward: no stub for the method `.new_zeros`"
+   ]
+  },
+  "L2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "126: in Attention.forward: in the annotation of parameter freqs_cis: `{self.head_dim // 2}` depends on the flag `head_dim=None`, and a signature can't"
+   ]
+  },
+  "L3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "228: in Transformer.forward: an `if` around an attribute's assignment isn't supported yet, except on whether variables are None (`x is None`, `x is not None`) and on flags (a bool parameter of `__init__`, or an attribute"
+   ]
+  },
+  "L4": {
+   "passed": true,
+   "checks": true,
+   "checker": []
+  },
+  "L5": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "212: in MoE.forward: no stub for the method `.nonzero`"
+   ]
+  },
+  "S2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "159: in MambaBlock.forward: `ModelArgs.bidirectional` is a flag, not an instance dim, so it's only known in `__init__`"
+   ]
+  },
+  "S3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "171: in MambaBlock.step: unsupported expression `self.conv1d.bias is not None`"
+   ]
+  },
+  "S4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "248: in VisionMamba.forward, `grid = rearrange(images, \"b c (r p1) (s p2) -> b r s (c p1 p2)\", p1=p, p2=p)`: einops.rearrange('b c (r p1) (s p2) -> b r s (c p1 p2)', p1, p2): Precondition not provable: (r p1) % p1 == 0 ("
+   ]
+  },
+  "R2": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "40: in SE.forward: `torch.Tensor.mean` doesn't take these arguments: overload 1: unexpected keyword argument `dim`; overload 2: a tuple isn't expected here; overload 3: a tuple isn't expected here"
+   ]
+  },
+  "R3": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "204: in ResNet.__init__: `if fpn != 0:` depends on the values of ints, so what `__init__` makes isn't known"
+   ]
+  },
+  "R4": {
+   "passed": true,
+   "checks": false,
+   "checker": [
+    "209: in ResNet.__init__: `(k * k for k in bins)` isn't supported in this `__init__` yet"
+   ]
+  }
+ }
+}
