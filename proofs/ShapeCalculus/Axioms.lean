@@ -40,3 +40,8 @@ info: 'ShapeCalculus.Examples.program_ok' depends on axioms: [propext, Classical
 info: 'ShapeCalculus.Examples.wrong_untypable' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
 #guard_msgs in #print axioms ShapeCalculus.Examples.wrong_untypable
+
+/--
+info: 'ShapeCalculus.Examples.once_untypable' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in #print axioms ShapeCalculus.Examples.once_untypable

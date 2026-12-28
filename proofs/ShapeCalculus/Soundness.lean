@@ -432,6 +432,21 @@ theorem unfold_sat {S : State} {ρ η s d l t} (hw : S.wf) (hs : S.sat ρ η)
 
 /-! ## The main lemma -/
 
+/-- Running c after either branch is running it in both. -/
+theorem split_safe {P R b c₁ c₂ c η K} : ∀ {j},
+    Safe P R j (.run (.ite b (.seq c₁ c) (.seq c₂ c)) η K) →
+    Safe P R j (.run (.seq (.ite b c₁ c₂) c) η K)
+  | 0, _ => trivial
+  | 1, _ => Safe.of_step (by simp [Cfg.final]) fun _ _ => trivial
+  | j + 2, h => by
+    refine Safe.of_step (by simp [Cfg.final]) fun c' hstep => ?_
+    cases hstep
+    refine Safe.of_step (by simp [Cfg.final]) fun c' hstep => ?_
+    cases hstep with
+    | iteT hb => exact (h.2 _ (.iteT hb)).2 _ .seq
+    | iteF hb => exact (h.2 _ (.iteF hb)).2 _ .seq
+    | iteErr hb => exact (h.2 _ (.iteErr hb)).elim
+
 theorem typed_safe {O G P R} {k : Nat} (hfun : ∀ j, j < k → FunsSafe P G R j)
     (hprim : ∀ f s, G f s → P.fn f = none → Conforms (P.prim f) s)
     {S c Q} (h : Typed O G S c Q) :
@@ -489,6 +504,7 @@ theorem typed_safe {O G P R} {k : Nat} (hfun : ∀ j, j < k → FunsSafe P G R j
           (h.sound (hs.assume (hh.1 (Option.some.inj ht'))))
       | assertF _ => cases j <;> trivial
       | assertErr ht' => simp [ht] at ht'
+  | split _ ih => exact fun j hj ρ η K hs hK => split_safe (ih j hj ρ η K hs hK)
   | seq hQ _ _ iha ihb =>
     intro j hj ρ η K hs hK
     cases j with

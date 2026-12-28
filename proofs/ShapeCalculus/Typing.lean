@@ -169,6 +169,10 @@ inductive Typed (O : Oracle) (G : Sigs) : State → Cmd → Post → Prop
   | ite {S Q b c₁ c₂ φ} : b.fact S.env = some φ →
       Typed O G (S.assume φ) c₁ Q → Typed O G (S.assume (.not φ)) c₂ Q →
       Typed O G S (.ite b c₁ c₂) Q
+  /-- Where no one state describes both branches, as when they give an array
+  different ranks, what follows is checked after each. -/
+  | split {S Q b c₁ c₂ c} : Typed O G S (.ite b (.seq c₁ c) (.seq c₂ c)) Q →
+      Typed O G S (.seq (.ite b c₁ c₂) c) Q
   /-- The arguments and requires are checked for some choice σ of f's variables.
   Its body isn't looked at. -/
   | call {S Q x f ys s σ} : G f s → S.wf → σ.scoped s.n S.n → Q.norm.b ≤ S.n →

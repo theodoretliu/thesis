@@ -1,0 +1,722 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1.05in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathpartir}
+\usepackage{booktabs,longtable,array}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}[theorem]{Lemma}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+
+\newcommand{\kw}[1]{\mathsf{#1}}
+\newcommand{\ty}[1]{\mathsf{#1}}
+\newcommand{\rn}[1]{\textsc{#1}}
+\newcommand{\lean}[1]{\texttt{#1}}
+\newcommand{\sem}[1]{[\![#1]\!]}
+\newcommand{\Goes}{\rightsquigarrow}
+\newcommand{\Err}{\kw{err}}
+\newcommand{\cfg}[1]{\langle #1\rangle}
+\newcommand{\arr}[1]{\ty{Arr}[#1]}
+\newcommand{\nil}{\cdot}
+\newcommand{\Nd}{\mathbf{Ndarray}~}
+\newcommand{\Lit}{\mathbf{LiteralInt}~}
+\newcommand{\proves}{\vdash_{\!O}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\title{The Shape Calculus\\\large A corrected theory for the 2020 thesis and the checker that grew from it}
+\author{}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}\noindent
+The 2020 thesis \emph{A Type System for Multidimensional Arrays} gave rules for checking one call
+of a function against the shapes in its type. The checker in this repository now checks whole
+function bodies, with loops, branches and symbolic shapes. This document corrects the thesis's
+rules, gives a core calculus for what the checker does now, with a semantics, and proves it sound:
+a well-typed program, run on arguments that meet its signature, never reaches a shape error, and
+what it returns has the shape it declares. The proof is checked by Lean. Section~\ref{sec:not} says
+what the theorem is not about, which includes the checker's own code.
+\end{abstract}
+
+\section{Summary}
+
+\begin{center}
+\small
+\begin{tabular}{@{}L{0.56\textwidth}L{0.36\textwidth}@{}}
+\toprule
+Statement & Status \\
+\midrule
+Soundness of the calculus (Theorem~\ref{thm:sound}) & Proved in Lean \\
+The machine is never stuck (Theorem~\ref{thm:progress}) & Proved in Lean \\
+Entailment is stable under instantiation (Theorem~\ref{thm:inst}) & Proved in Lean \\
+Matching, with backtracking, gives instances (Theorem~\ref{thm:match}) & Proved in Lean \\
+Indexing and broadcasting symbolic shapes (Theorem~\ref{thm:lists}) & Proved in Lean \\
+Inferred preconditions (Theorem~\ref{thm:infer}) & Proved in Lean \\
+No solver justifies the old loop rules (Theorems~\ref{thm:pad} and~\ref{thm:once}) & Proved in Lean \\
+The checker's algorithm only builds derivations of the calculus (Section~\ref{sec:alg}) & Argued on
+paper, case by case; tested \\
+The checker's code, Z3, the frontend and the stubs are right & Not proved; tested \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent
+Working out the proof found seven places where the checker accepted a program that has a shape
+error, or a wrong return shape. They were fixed in commit \texttt{3cfc728}. Testing the checker against the
+model then found an eighth, the worst of them, which the argument on paper had missed: after some loops the checker could prove
+anything. It was fixed in \texttt{91d2b5e} (Section~\ref{sec:found}). No unsound acceptance is known in the
+checker as of \texttt{8d673e8}, the version tested here.
+
+The Lean development is in \texttt{proofs/}, and the executable model and its tests in
+\texttt{spec/model/}. Names in \lean{typewriter} are Lean's.
+
+\section{The 2020 rules, and what's wrong with them}\label{sec:errata}
+
+\subsection{What the thesis has}
+
+The thesis defines a \emph{big-step, algorithmic} judgement for the application of one function
+type to a list of argument types,
+\[\Gamma,\Sigma,\Pi\vdash_A(\mathit{params},\mathit{ret}),\mathit{args}:\Gamma',\Sigma',\Pi',\tau.\]
+Here $\Gamma$ binds dimension names to an argument's dims, $\Sigma$ binds spreads to lists of
+dims, and $\Pi$ binds parameter names to the arguments' types. Auxiliary judgements check a
+parameter ($\vdash_P$) and a dim ($\vdash_D$), form the return type ($\vdash_R$), and evaluate
+arithmetic ($\vdash_T$) and index lists ($\vdash_L$). $=_B$ says that two shapes broadcast.
+
+There's no small-step relation, no semantics for programs, no rule for a function's body, and no
+soundness claim. So what follows in Section~\ref{sec:errata} is about whether the rules say what the
+thesis's own prose and examples say. Soundness needs the rest of this document.
+
+\subsection{Errata}
+
+Each entry was checked by running the rules \emph{as printed} on its counterexample
+(\texttt{errata.py} in \texttt{spec/model/} enumerates the types that a call can be given), except those
+marked~$\ast$, which are about the rules' form. $[2,3]$ abbreviates $\Nd[2,3]$.
+
+{\footnotesize
+\begin{longtable}{@{}rL{0.26\textwidth}L{0.365\textwidth}L{0.27\textwidth}@{}}
+\toprule
+& Rule & What's wrong, with a counterexample & Correction \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+1 & \rn{TransformListEmpty} & Concludes $[]\rightsquigarrow\ell$ for \emph{any} $\ell$. So
+$\mathrm{Drop}(A,[0])$ of $[5,6,7]$ may be $[6,7]$, $[7]$, $[6]$ or $[]$. &
+$\Pi\vdash_L[]\rightsquigarrow[]$ \\
+2 & \rn{RetNdarrayFullId} & Concludes $\Nd(\mathbf{Id}~i)$: it loses the rest of the shape, $t'$, and
+returns the callee's name $i$ rather than its value. \texttt{dot} of $[2,3]$ and $[3,4]$, declared to
+return $[A,C]$, has the type $\Nd(\mathbf{Id}~A)$. & Conclude $\Nd(\Gamma(i)::t')$ \\
+3 & \rn{RetNdarrayFullInt}$^\ast$ & Stray parentheses: $\Nd()\mathbf{Int}~i::t')$. &
+$\Nd(i::t')$ \\
+4 & \rn{RetNdarrayFullAdd}, \rn{-Mul} & Return the syntax $\mathbf{Add}(e_1,e_2)$. Concatenating
+$[1]$ and $[2]$ gives $\Nd[\mathbf{Add}(1,2)]$, where the thesis says $\Nd[3]$. & Conclude
+$\Nd(e_1+e_2::t')$, and $e_1\times e_2$ \\
+5 & \rn{RetNdarrayFullSpread}, \rn{-Drop}, \rn{-Keep} & Conclude a list of dims, not a type. &
+Conclude $\Nd(\Sigma(n)\mathbin{@}t')$, etc. \\
+6 & $\vdash_R$ & No rule for an \textbf{Id} that names an int parameter, so
+\texttt{zeros(k:~int) -> Ndarray[k]} and \texttt{kmeans} have no result. & If $\Pi(i)=\Lit k$ and
+$k\ge0$, conclude $\Nd(k::t')$ \\
+7 & $\vdash_R$ $^\ast$ & No rules for \texttt{None} or tuples, which the examples \texttt{fit} and
+\texttt{svd} return. & Structural rules \\
+8 & $\vdash_P$ & The prose lets an \textbf{Int} parameter take an int or a literal; no rule does. So
+\texttt{zeros(2)} and \texttt{sum(x, 1)}, which ``type check'', have no derivation. &
+Axioms for $(\mathbf{Int},\mathbf{Int})$ and $(\mathbf{Int},\Lit i)$ \\
+9 & \rn{CheckDimIdNotFound} & Applies when $n\notin\Gamma$, even if $n$ is an int parameter. So it
+overlaps \rn{CheckDimIdFoundInParams}, and wins where that one should fail:
+\texttt{f(n:~int, x:~Ndarray[n])} accepts $f(2,[3])$. & Add $n\notin\Pi$ \\
+10 & \rn{CheckApp} & Nothing compares a parameter $p$ with a dim that an earlier array bound to the
+same name: \texttt{f(x:~Ndarray[n], n:~int)} accepts $f([3],2)$. & If $p\in\Gamma$, prove
+$\Gamma(p)=k$; else bind $p$ \\
+11 & $\vdash_T$ & No rule for an \textbf{Int} inside \textbf{Add} or \textbf{Mul}, which the syntax
+allows. $[A,A+1]$ matches nothing, not even $[2,3]$. & $\Gamma,\Pi\vdash_T\mathbf{Int}~i\to i$ \\
+12 & \rn{TransformId}$^\ast$ & The metavariable $d$ is both a dimension and a name. &
+$\Gamma,\Pi\vdash_T\mathbf{Id}~n\to\Gamma(n)$ \\
+13 & \rn{CheckDimBroadcast} & $=_B$ isn't transitive, and each array is only compared with the
+first. With $x:[{*A}]$ and $y,z:[\mathrm{Broadcast}~A]$, the shapes $[1],[2],[3]$ are accepted,
+but $y+z$ fails. & Compute the broadcast, $\kw{bcast}$ in Section~\ref{sec:alg}, and use
+it for the next one and for the result \\
+14 & \rn{CheckDimSpreadNotFound} & The split is chosen freely, and the result may show it:
+$[{*A},{*B}]\to[{*A}]$ gives $[2,3]$ the types $[]$, $[2]$ and $[2,3]$. ``The'' type isn't
+determined. & Any choice is sound (Theorem~\ref{thm:match}). State the judgement as a relation, and
+an algorithm's order of search separately \\
+15 & $\mathit{drop}$, $\mathit{keep}$ $^\ast$ & Undefined for an index out of range, negative, or
+repeated, though \texttt{sum(x, 5)} is meant to fail and \texttt{sum(x, -1)} to work. &
+Partial functions: require $-r\le i<r$ for rank $r$, and take $i$ modulo $r$ \\
+16 & Equality$^\ast$ & Premises such as $\Gamma(n)=h$ are equality of expressions, but the prose
+means that Z3 proves it. No judgement has the hypotheses that it's proved from, not even that
+dims aren't negative. & A set of facts $\Phi$ in every judgement, and $\Phi\models e=h$ \\
+17 & Dims$^\ast$ & Nothing keeps a dim from being negative: \texttt{Int}~$-1$ is a fine
+dimension. & $\Phi\models0\le e$ for each dim made \\
+18 & $\vdash_A$ $^\ast$ & The output contexts are never used, and passing them to another call would
+bind the callee's names there. & Start each call from empty contexts, and return only
+$\tau$ \\
+19 & \rn{CheckDimSpreadFound}$^\ast$ & $\mathit{len}(\mathit{front})=\mathit{len}(\Sigma(n))$
+follows from $\mathit{front}=\Sigma(n)$. \emph{Harmless.} & Drop it \\
+\end{longtable}}
+
+\noindent
+Two restrictions that the thesis states are lifted here, rather than being errors: arguments may have
+spreads (its example \texttt{f(y)} with $y:[{*C}]$ is checked by Theorem~\ref{thm:match}), and
+bodies are checked.
+
+\section{The core calculus}
+
+\subsection{Syntax}
+
+\[
+\begin{array}{@{}lrcl@{}}
+\text{dims} & d,e &::=& x \mid k\in\mathbb Z \mid d\oplus d \mid \textstyle\prod A \mid |A|
+  \qquad \oplus\in\{+,-,\times,\div,\min,\max\}\\
+\text{shapes} & s &::=& \nil \mid d,s \mid {*A},s\\
+\text{facts} & \varphi &::=& \bot \mid d\le d \mid d<d \mid d=d \mid s=s \mid 0\le s \mid
+  \neg\varphi \mid \varphi\land\varphi \mid \varphi\lor\varphi \mid \varphi\to\varphi\\
+\text{types} & \tau &::=& \arr{s} \mid \ty{Shape}[s] \mid \ty{Int}(d) \mid \ty{Int} \mid \ty{Unit}
+  \mid \tau\times\tau \mid \tau? \mid \ty{List}(d,s)\\
+\text{signatures} & \sigma &::=& \forall\Delta.\ (\bar\tau)\ \kw{requires}\ \bar\varphi\ \to\
+  \exists\Delta'.\ \tau\ \kw{ensures}\ \bar\psi\\
+\text{commands} & c &::=& \kw{skip} \mid c;c \mid x:=r \mid x:=f(\bar y) \mid \kw{return}~y \mid
+  \kw{raise} \mid \kw{assert}~b \mid \kw{if}~b~\{c\}\{c\}\\
+  &&\mid& \kw{for}~x~\kw{in}~[y,z)~\{c\} \mid \kw{break} \mid \kw{continue}\\
+\text{right sides} & r &::=& y \mid k \mid () \mid (y,z) \mid y.1 \mid y.2\\
+\text{tests} & b &::=& y\le z \mid y<z \mid y=z \mid \neg b \mid b\land b \mid b\lor b
+\end{array}
+\]
+
+\noindent
+$x$ is a \emph{dim variable} and ${*A}$ a \emph{list variable}, which stands for any number of dims;
+$\Delta$ declares both. $\ty{Int}(d)$ is the int whose value is $d$, and $\ty{Int}$ one about which
+nothing is known. $\ty{List}(d,s)$ is a list of $d$ arrays of shape $s$. A \emph{program} $P$ gives
+each function name a body or a \emph{primitive}, and $\mathcal G$ gives it a set of signatures. The
+set may be infinite: \texttt{sum} has one for each rank and axis.
+
+\paragraph{What elaborates into this.} The checker has more forms, which are defined by translation:
+\begin{itemize}\setlength\itemsep{1pt}
+\item Nested terms are named by assignments. Integer arithmetic, \texttt{x.shape}, building,
+slicing and concatenating shapes, slicing and stacking arrays, and appending to a list are
+primitives with signatures.
+\item An \texttt{if} \emph{expression} is an $\kw{if}$. So are \texttt{and} and \texttt{or} that call
+something, since an operand runs only if those before it don't decide the value. A test of anything
+but known ints is a primitive that returns 0 or 1.
+\item A loop over a list of modules, whose length isn't known, is a $\kw{for}$ up to an int of which only
+$0\le n$ is known. What the constructor of its modules requires and ensures is under $\kw{if}~0<n$, since with no modules it isn't called.
+\item A module is its constructor's ints. A method is a function with those ints as further
+parameters, whose \texttt{requires} includes what the constructor guarantees. This needs that
+instances come from the constructor and that nothing changes those ints later. The frontend
+rejects what it sees breaking that, and notes a method that it can't check.
+\item A flag or configuration that's a constant is substituted; a function is checked once
+for each value of a flag, and each check is a signature in $\mathcal G$.
+\item \texttt{einsum} and \texttt{einops} patterns, which are constants, become a signature for that pattern.
+\end{itemize}
+
+\subsection{Semantics}
+
+An array is its shape: entries and dtype aren't modelled. Values are
+$v::=\kw{arr}(\bar n)\mid\kw{shp}(\bar k)\mid k\mid()\mid(v,v)\mid\kw{list}(\bar n_1,\ldots,\bar n_m)$,
+with $n\in\mathbb N$ and $k\in\mathbb Z$.
+A primitive $p$ is a set $\mathrm{dom}(p)$ of argument lists and a relation
+$\mathrm{out}(p)$ that has a result for each of them. It's a relation because a result's shape may depend on
+entries, as \texttt{nonzero}'s does.
+
+The machine's configurations are $\cfg{c,\eta,K}$, with locals $\eta$ and a stack $K$; an iteration
+about to be tested, $\cfg{\kw{for}~x~\kw{in}~[i,h)~\{c\},\eta,K}$; a value being returned, $\cfg{v,K}$; and the final
+$\kw{fin}(v)$, $\kw{halt}$ (an exception that isn't a shape error) and $\Err$. Frames are $\kw{seq}(c)$,
+$\kw{loop}(x,c,i,h)$ and $\kw{call}(x,\eta)$. The main rules are in Figure~\ref{fig:sem};
+\lean{Semantics.lean} has all of them.
+
+\begin{figure}[t]
+\small
+\begin{gather*}
+\cfg{c_1;c_2,\,\eta,\,K}\to\cfg{c_1,\,\eta,\,\kw{seq}(c_2)::K}\qquad
+\cfg{\kw{skip},\,\eta,\,\kw{seq}(c)::K}\to\cfg{c,\,\eta,\,K}\\[3pt]
+\inferrule{P(f)=c}{\cfg{x:=f(\bar y),\,\eta,\,K}\to\cfg{c,\,[\overline{i\mapsto\eta(y_i)}],\,\kw{call}(x,\eta)::K}}
+\qquad \cfg{v,\,\kw{call}(x,\eta)::K}\to\cfg{\kw{skip},\,\eta[x\mapsto v],\,K}\\[3pt]
+\inferrule{P(f)=p\\ \eta(\bar y)\in\mathrm{dom}(p)\\ (\eta(\bar y),v)\in\mathrm{out}(p)}
+  {\cfg{x:=f(\bar y),\,\eta,\,K}\to\cfg{\kw{skip},\,\eta[x\mapsto v],\,K}}\qquad
+\inferrule{P(f)=p\\ \eta(\bar y)\notin\mathrm{dom}(p)}{\cfg{x:=f(\bar y),\,\eta,\,K}\to\Err}\\[3pt]
+\inferrule{i<h}{\cfg{\kw{for}~x~\kw{in}~[i,h)\{c\},\eta,K}\to
+  \cfg{c,\,\eta[x\mapsto i],\,\kw{loop}(x,c,i{+}1,h)::K}}\qquad
+\inferrule{i\ge h}{\cfg{\kw{for}~x~\kw{in}~[i,h)\{c\},\eta,K}\to\cfg{\kw{skip},\eta,K}}\\[3pt]
+\cfg{\kw{skip}\text{ or }\kw{continue},\,\eta,\,\kw{loop}(x,c,i,h)::K}\to\cfg{\kw{for}~x~\kw{in}~[i,h)\{c\},\eta,K}\\[3pt]
+\cfg{\kw{break},\,\eta,\,\kw{loop}(\ldots)::K}\to\cfg{\kw{skip},\eta,K}\qquad
+\cfg{\kw{break}\text{ or }\kw{continue},\,\eta,\,\kw{seq}(c)::K}\to\cfg{\kw{break}\text{ or }\kw{continue},\,\eta,\,K}\\[3pt]
+\inferrule{\sem{b}_\eta=\kw{false}}{\cfg{\kw{assert}~b,\,\eta,\,K}\to\kw{halt}}\qquad
+\cfg{\kw{return}~y,\,\eta,\,K}\to\cfg{\eta(y),\,K}\qquad \cfg{v,\,\nil}\to\kw{fin}(v)
+\end{gather*}
+\caption{Small-step semantics (excerpt). Anything else that goes wrong with a kind of value also steps to
+$\Err$: an unbound local, comparing arrays, projecting from an int, or falling off a function's end.}
+\label{fig:sem}
+\end{figure}
+
+\begin{theorem}[Progress, \lean{progress}]\label{thm:progress}
+Every configuration is final or has a step.
+\end{theorem}
+So whatever goes wrong shows as $\Err$, and ``never reaches $\Err$'' loses nothing.
+
+\subsection{Meaning of types, and entailment}
+
+A \emph{valuation} $\rho$ gives each dim variable an int and each list variable a list of ints.
+$\sem{d}_\rho\in\mathbb Z$ and $\sem{s}_\rho\in\mathbb Z^*$ are as expected, with
+$\sem{\prod A}_\rho$ and $\sem{|A|}_\rho$ the product and the length of $\rho(A)$. $\div$ is Euclidean
+division, which is Python's \texttt{//} for a positive divisor. It's total: $k\div0$ is some fixed value. SMT-LIB leaves that value open,
+so what's \texttt{unsat} there holds here too.
+$v\in\sem{\tau}_\rho$ is the obvious relation. For example, $\kw{arr}(\bar n)\in\sem{\arr{s}}_\rho$ iff
+$\sem{s}_\rho=\bar n$. So a dim's being natural comes from the value, and isn't assumed of $\rho$.
+
+\begin{definition}
+$\Phi\models\varphi$ if $\rho\models\varphi$ for every $\rho$ with $\rho\models\Phi$. An \emph{oracle}
+is a relation $\Phi\proves\varphi$ that is included in $\models$.
+\end{definition}
+
+The rules are given for any oracle. This is where the solver enters: $\Phi\proves\varphi$ holds if Z3
+answers \texttt{unsat} for $\Phi\cup\{\neg\varphi\}$, encoded. An \texttt{unknown}, a timeout and a
+cancelled query are all $\not\proves$. They can only make a derivation fail, so
+soundness doesn't depend on what the solver manages to prove, or on the time it's given, but on
+\texttt{unsat} being right. $\models$ is itself an oracle (\lean{semantic}).
+
+\begin{theorem}[Instantiation, \lean{entails\_sub}]\label{thm:inst}
+If $\Phi\models\varphi$ then $\Phi\theta\models\varphi\theta$, for any substitution $\theta$ of dims for dim
+variables and shapes for list variables.
+\end{theorem}
+
+\section{Typing}\label{sec:typing}
+
+A \emph{state} $S=(\Delta;\Phi;\Gamma)$ has the variables in scope, the facts known, and the locals'
+types. The judgement is $S\vdash c\dashv Q$, where the \emph{post} $Q$ gives an exit for each way out
+of $c$: $Q_{\kw{norm}}$, $Q_{\kw{brk}}$, $Q_{\kw{cont}}$ and $Q_{\kw{ret}}$. An \emph{exit} is
+$\exists\Delta'.\,(\Phi';\Gamma')$, whose $\Delta'$ is added to the variables in scope where the
+command starts.
+
+Everything that forgets something goes through one relation. $S$ \emph{goes to} an exit if, for some
+choice of the exit's own variables, the solver proves what it claims:
+\begin{mathpar}
+\inferrule*[right=(goes)]{
+\theta:\Delta'\to\Delta \\ \Phi\proves\varphi\theta\ \ (\varphi\in\Phi')\\
+\Phi\vdash\Gamma(x)\le\Gamma'(x)\theta\ \ (x\in\mathrm{dom}\,\Gamma')}
+{(\Delta;\Phi;\Gamma)\Goes\exists\Delta'.(\Phi';\Gamma')}
+\end{mathpar}
+$\Phi\vdash\tau\le\tau'$ is inclusion: $\arr{s}\le\arr{t}$ if $\Phi\proves s=t$;
+$\ty{Int}(d)\le\ty{Int}(e)$ if $\Phi\proves d=e$; $\ty{Int}(d)\le\ty{Int}$; $\tau\le\tau?$ and
+$\ty{Unit}\le\tau?$; pairs and lists componentwise; and two empty lists whatever their arrays' shapes.
+Joins, invariants, weakening and returns are all instances of \rn{goes}.
+
+\begin{figure}[t]
+\small
+\begin{mathpar}
+\inferrule*[left=skip]{S\Goes Q_{\kw{norm}}}{S\vdash\kw{skip}\dashv Q}\and
+\inferrule*[left=set]{\Gamma\vdash r:\tau\\ S[x:\tau]\Goes Q_{\kw{norm}}}{S\vdash x:=r\dashv Q}\and
+\inferrule*[left=ret]{(\Delta;\Phi;\mathit{result}:\Gamma(y))\Goes Q_{\kw{ret}}}{S\vdash\kw{return}~y\dashv Q}\and
+\inferrule*[left=assert]{S,\varphi_b\Goes Q_{\kw{norm}}}{S\vdash\kw{assert}~b\dashv Q}\and
+\inferrule*[left=seq]{S\vdash c_1\dashv Q[\kw{norm}:=M]\\ M\vdash c_2\dashv Q}{S\vdash c_1;c_2\dashv Q}\and
+\inferrule*[left=if]{S,\varphi_b\vdash c_1\dashv Q\\ S,\neg\varphi_b\vdash c_2\dashv Q}
+  {S\vdash\kw{if}~b~\{c_1\}\{c_2\}\dashv Q}\and
+\inferrule*[left=split]{S\vdash\kw{if}~b~\{c_1;c\}\{c_2;c\}\dashv Q}{S\vdash\kw{if}~b~\{c_1\}\{c_2\};c\dashv Q}\and
+\inferrule*[left=call]{
+(\forall\Delta_f.(\bar\tau)\,\kw{requires}\,\bar\varphi\to\exists\Delta'.\tau\,\kw{ensures}\,\bar\psi)\in\mathcal G(f)\\
+\theta:\Delta_f\to\Delta\\
+\Phi\vdash\Gamma(y_i)\le\tau_i\theta\\ \Phi\proves\varphi_j\theta\\
+(\Delta,\Delta';\ \Phi,\bar\psi\theta;\ \Gamma[x:\tau\theta])\Goes Q_{\kw{norm}}}
+{S\vdash x:=f(\bar y)\dashv Q}\and
+\inferrule*[left=for]{
+\Gamma(y)=\ty{Int}(a)\quad\Gamma(z)=\ty{Int}(b)\quad i\text{ fresh}\\\\
+S\Goes\exists i.\,(I,\ i=0)\\\\
+I,\ 0\le i,\ a+i<b,\ x:\ty{Int}(a+i)\ \vdash\ c\ \dashv\
+\{\kw{norm},\kw{cont}: I[i+1/i];\ \ \kw{brk}: Q_{\kw{norm}};\ \ \kw{ret}: Q_{\kw{ret}}\}\\\\
+I,\ 0\le i,\ b\le a+i,\ (i=0\lor a+i=b)\ \Goes\ Q_{\kw{norm}}}
+{S\vdash\kw{for}~x~\kw{in}~[y,z)~\{c\}\dashv Q}\and
+\inferrule*[left=absurd]{\Phi\proves\bot}{S\vdash c\dashv Q}\and
+\inferrule*[left=weaken]{S\Goes S'\\ S'\vdash c\dashv Q}{S\vdash c\dashv Q}\and
+\inferrule*[left=known]{\Gamma(x)=\arr{s}\\ S,0\le s\vdash c\dashv Q}{S\vdash c\dashv Q}\and
+\inferrule*[left=unfold]{\Phi\proves1\le|s|\\ d,{*A}\text{ fresh}\\ S,\ s=(d,{*A})\vdash c\dashv Q}{S\vdash c\dashv Q}
+\end{mathpar}
+\caption{Typing. $\kw{raise}$ has any post, and $\kw{break}$ and $\kw{continue}$ go to theirs. \rn{unfold} also has
+a mirror image, $s=({*A},d)$, and \rn{known} covers lengths of lists and parts of pairs. $\varphi_b$ is what the
+test $b$ says of the ints it compares.}
+\label{fig:typing}
+\end{figure}
+
+Figure~\ref{fig:typing} has the rules. Three deserve comment.
+
+\paragraph{Call.} The callee's body isn't looked at, and $\theta$ is \emph{any} substitution: how it's found is
+the matcher's business. The existentials $\Delta'$ are fresh at each call, so two calls of
+\texttt{nonzero} give unrelated sizes.
+
+\paragraph{If.} There's no join in the rule. Both branches must go to the same exit, whose existentials
+are the join: where they give a local $\arr{d_1}$ and $\arr{d_2}$, the exit has $\arr{d}$, for a
+variable $d$ of its own, and the facts $\varphi_b\to d=d_1$ and $\neg\varphi_b\to d=d_2$. Choosing
+$\theta(d)=d_1$ in one branch and $d_2$ in the other proves them. If the branches give
+different ranks no such exit exists, and \rn{split} checks what follows once for each.
+
+\paragraph{For.} $I$ is the state at the \emph{start} of iteration $i$, for an arbitrary $i$. A growing array is
+just an $I$ that mentions $i$, such as $x:\arr{n+i}$. The premises are, in order: it holds before the
+loop, at $i=0$ and \emph{outside} the loop, where it isn't known that there are any iterations; an iteration
+takes it from $i$ to $i+1$, whether it ends normally or by $\kw{continue}$; and what follows the loop
+holds at its last $i$, and at every $\kw{break}$, which goes to the same exit.
+
+\subsection{Programs}
+
+A signature $\sigma$ gives the body's initial state, $(\Delta;\bar\varphi;\,\overline{i:\tau_i})$, and its post:
+$\kw{ret}$ is $\exists\Delta'.(\bar\psi;\mathit{result}:\tau)$ and the others are impossible. The variables
+$\Delta$ are \emph{rigid} in the body: nothing is known of them but $\bar\varphi$, and that's why one check covers every
+caller. $\vdash_{\mathcal G}P$ if each body is typed against each of its signatures, all of them in
+scope, and each primitive \emph{conforms} to each of its own:
+
+\begin{definition}[\lean{Conforms}]
+$p$ conforms to $\sigma$ if, for every $\rho\models\bar\varphi$ and $\bar v\in\sem{\bar\tau}_\rho$,
+we have $\bar v\in\mathrm{dom}(p)$, and for every $(\bar v,v)\in\mathrm{out}(p)$ some $\rho'$ that agrees with $\rho$
+on $\Delta$ has $\rho'\models\bar\psi$ and $v\in\sem{\tau}_{\rho'}$.
+\end{definition}
+
+\section{Metatheory}
+
+\begin{theorem}[Soundness, \lean{soundness}]\label{thm:sound}
+Let $\vdash_{\mathcal G}P$ for some oracle, let $\sigma\in\mathcal G(f)$ be as above and $P(f)=c$, and let
+$\rho\models\bar\varphi$ and $\bar v\in\sem{\bar\tau}_\rho$. If
+$\cfg{c,\,[\overline{i\mapsto v_i}],\,\nil}\to^*r$ then
+\begin{enumerate}\setlength\itemsep{0pt}
+\item $r\ne\Err$;
+\item $r$ is final or has a step; and
+\item if $r=\kw{fin}(v)$ then $v\in\sem{\tau}_{\rho'}$ for some $\rho'\models\bar\psi$ that agrees with $\rho$ on
+$\Delta$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}[How the proof goes (all of it is in \lean{Soundness.lean})]
+A configuration is \emph{safe for $k$ steps} if it isn't $\Err$, returns only allowed values, and each
+successor is safe for $k-1$. A stack \emph{accepts} $Q$ at $\rho$ for $k$ steps if resuming it, in each of the
+four ways, from any state that satisfies that exit is safe. The main lemma, \lean{typed\_safe}, is:
+\begin{quote}
+if $S\vdash c\dashv Q$, $\eta\in\sem{S}_\rho$, $K$ accepts $Q$ at $\rho$ for $k$ steps, and every function
+is safe at its signatures for fewer than $k$ steps, then $\cfg{c,\eta,K}$ is safe for $k$ steps.
+\end{quote}
+It's by induction on the derivation. \rn{goes} is sound because substitution commutes with evaluation,
+$\sem{e\theta}_\rho=\sem{e}_{\rho\circ\theta}$ (\lean{Dim.sub\_ev} and its analogues), and since what's in
+scope only depends on the variables in scope (\lean{State.sat.agree}). \rn{for} has an inner induction on $k$,
+for all $i$ (\lean{iter\_safe}). \rn{call} uses the assumption about functions at a smaller $k$, and
+\lean{funs\_safe} discharges that by induction on $k$, which is what allows recursion. The step index is
+as in Appel and McAllester's model~\cite{appel01}; there are no recursive types here, and it only serves recursion
+and loops.
+\end{proof}
+
+What's assumed is in the statement: the oracle's soundness, and the primitives' conformance. The development has no
+\texttt{sorry} and adds no axiom. Its build fails if \lean{\#print axioms} ever lists more than Lean's
+\lean{propext}, \lean{Classical.choice} and \lean{Quot.sound} for any theorem here.
+
+The hypotheses can be met. \lean{Examples.lean} proves that \texttt{zeros}, \texttt{cat}, matrix product over any
+batch shape and \texttt{nonzero} conform to their signatures, and gives derivations for a stack of $n$ layers, of type
+$[{*B},m,k]\to[{*B},m,k]$, and for a loop that pads $[m]$ to $[m+\max(0,n)]$ (\lean{program\_ok}).
+
+\begin{theorem}[Inferred preconditions, \lean{inferred\_sound}]\label{thm:infer}
+Let $\mathit{inf}$ give each signature any further facts, and let $\mathcal G^+$ add them to its
+\textup{\textsf{requires}}. If every body is typed against its own signature in $\mathcal G^+$, with
+$\mathcal G^+$ in scope, then the conclusion of Theorem~\ref{thm:sound} holds for arguments that also satisfy
+$\mathit{inf}(\sigma)$.
+\end{theorem}
+So it doesn't matter how facts are found. What matters is that the last round is a
+complete check against the final signatures. The proof is Theorem~\ref{thm:sound}, and that conformance
+survives a stronger \textsf{requires}.
+
+\begin{theorem}[A loop needs its base case, \lean{wrong\_untypable}]\label{thm:pad}
+Let $f$ be $\kw{for}~i~\kw{in}~[0,n)~\{x:=\kw{cat}(x,\kw{zeros}(1))\};\kw{return}~x$, with
+$x:[n]$ and $0\le n\le1$. No oracle, and no signatures for other functions, make $f:[n+1]$ derivable.
+\end{theorem}
+For $n=0$ it returns $[0]$ (\lean{pad\_run}). The checker accepted this when it compared the
+invariant with the value before the loop only inside the loop, where $n=1$.
+
+\begin{theorem}[A guess has no sizes, \lean{once\_untypable}]\label{thm:once}
+Let $f$ be $x:=\kw{zeros}(1);\kw{for}~i~\kw{in}~[0,2)~\{x:=\kw{zeros}(0)\};\kw{return}~x$. For $k\ne0$, no oracle,
+and no signatures for other functions, make $f:[k]$ derivable.
+\end{theorem}
+It returns $[0]$ (\lean{once\_run}). The checker accepted $f:[5]$. The first iteration takes $[1]$ to $[0]$, so it
+guessed $[1-i]$, and took each dim of a guess to be natural. In the step from $i$ to $i+1$ that gave $0\le1-(i+1)$, so
+$i=0$, and there the guess is right. After the loop it gave $0\le1-2$, from which all follows. \rn{known} gives
+$0\le s$ only for the type of a local, which has a value. The type that a step has to reach isn't one yet, so in the
+calculus the fact isn't there to use. The code did something that no rule allows.
+
+\section{The algorithm}\label{sec:alg}
+
+The rules leave open how to find $\theta$, joins and invariants. This section says how the checker
+(\texttt{checker/src/typing.ml}) does, and why each result is a derivation. Theorems~\ref{thm:match} and~\ref{thm:lists}
+are proved in Lean, about functions written to follow the checker's. The other arguments are on paper,
+and nothing here is a proof about the OCaml.
+
+\subsection{Calls}
+
+\paragraph{Matching.} This replaces $\vdash_P$ and $\vdash_D$. $\kw{match}_\beta(p,s)$ gives every extension of the bindings
+$\beta$ under which the pattern $p$ is the shape $s$:
+\begin{mathpar}
+\inferrule{e\text{ bound by }\beta\\ \Phi\proves e\beta=d\\ \beta'\in\kw{match}_\beta(p,s)}{\beta'\in\kw{match}_\beta((e,p),(d,s))}\and
+\inferrule{x\notin\beta\\ \beta'\in\kw{match}_{\beta[x\mapsto d]}(p,s)}{\beta'\in\kw{match}_\beta((x,p),(d,s))}\and
+\inferrule{A\notin\beta\\ \beta'\in\kw{match}_{\beta[A\mapsto s_1]}(p,s_2)}{\beta'\in\kw{match}_\beta(({*A},p),s_1s_2)}\and
+\inferrule{\beta(A)=s_1'\\ \Phi\proves s_1'=s_1\text{ item by item}\\ \beta'\in\kw{match}_\beta(p,s_2)}{\beta'\in\kw{match}_\beta(({*A},p),s_1s_2)}
+\end{mathpar}
+Item by item, a list variable only equals itself. An int parameter $n:\ty{Int}$ is the pattern
+$\ty{Int}(n)$, so it's bound or compared like a dim, which is the correction of errata 9 and 10.
+
+\begin{theorem}[\lean{matchArgs\_sound}, \lean{call\_matched}]\label{thm:match}
+Every $\beta$ that matching the arguments gives satisfies the premises of \rn{call} about them. So a
+call is typed if some match is found and its \textup{\textsf{requires}} are proved.
+\end{theorem}
+
+The checker takes the first match, trying first the split that leaves as many dims as the rest of the pattern needs,
+and doesn't try another if a \textsf{requires} then fails. Both choices only lose programs. If nothing matches, it
+applies \rn{unfold} to a list variable that's provably non-empty, up to 8 times. One that's provably empty is dropped.
+
+\paragraph{List functions.} \texttt{Drop}, \texttt{Keep}, \texttt{SetAt}, \texttt{Permute} and the like
+aren't in the calculus. They're worked out at the call from the items $A$ is bound to, which picks a member of
+the function's family of signatures. An index is resolved from the left if each item before it
+is a single dim, and from the right for a negative one; if a list variable is in the way, it's an error.
+
+Broadcasting aligns shapes from the right. Two dims give $\kw{if}~x=1~\kw{then}~y~\kw{else}~x$, if it's
+proved that $x=y$, $x=1$ or $y=1$. A list variable broadcasts with itself, or with 1s that are proved
+to be no more than what they're against.
+
+\begin{theorem}[\lean{resolve\_sound}, \lean{list\_fns\_sound}, \lean{Bcast.sound}]\label{thm:lists}
+For every $\rho\models\Phi$: a resolved index is the run-time one; dropping, replacing or reading there has the
+symbolic result; and a symbolic broadcast evaluates to numpy's broadcast of the shapes.
+\end{theorem}
+\texttt{Permute}, \texttt{Swap}, \texttt{Keep} and \texttt{InsertAt} aren't proved.
+
+\paragraph{Sizes of $-1$.} For \texttt{reshape(x, -1, k)} the unknown size $q$ is solved for from
+$\prod A=q\cdot r$. The signature it stands for has \textsf{requires} $0<r$ and $r\cdot(\prod A\div r)=\prod A$. A
+$-1$ that's read back from a shape is an int, and not a size.
+
+\paragraph{Asserted facts.} After a call, its \textsf{ensures} are assumed. One that's provably false in
+code that can run is reported, since the call always fails; this rejects more, so it needs no
+argument. A fact the checker can't state is dropped.
+
+\subsection{Branches}
+
+Where branches differ in a dim, the join is $\kw{if}~\varphi_b~\kw{then}~d_1~\kw{else}~d_2$, an expression of the
+solver's, which is the variable $d$ above with its two facts. What a branch assumed is
+kept as $\varphi_b\to\varphi$. If the ranks differ, \rn{split} is used, nested at most 4 deep.
+
+\subsection{Loops}
+
+The checker guesses $I$ and then checks it. For $\kw{for}$ it takes the locals that the body sets, and tries in order:
+\begin{enumerate}\setlength\itemsep{2pt}
+\item \emph{Regular.} It runs the body once at $i=0$ and reads off how much each dim changed, $\delta$. The
+guess is $d_0+i\cdot\delta$. It then proves the three premises of \rn{for}: the guess at $0$ is the value before,
+\emph{with nothing assumed about the loop running}; an arbitrary iteration takes $i$ to $i+1$, at its end and at every
+$\kw{continue}$; and the value after is the guess at $\max(0,b-a)$. A guess's dims are only names for expressions. They're
+taken to be natural where a local has that type, by \rn{known}: at the start of the arbitrary iteration, and after the
+loop once the guess is proved.
+\item \emph{Peeled.} The first iteration may be unlike the others, as when it creates a cache. Then $I$ is the
+value before the loop at $i=0$, and a guess from the second iteration at $i\ge1$. As an exit, that's a variable $d$ with
+the facts $i=0\to d=d_0$ and $1\le i\to d=d_1+(i-1)\delta$. The first iteration is
+checked separately, with its $\kw{continue}$s, and the guess at $1$ is compared with what it leaves, assuming
+one iteration. Ranks must be the same at $0$ and later.
+\item \emph{Irregular.} An int that changes in some other way is forgotten ($\ty{Int}$), and it starts again.
+\end{enumerate}
+For a loop of unknown length, the dims that the body changes are forgotten, and only $d_0\le d$ or $d_0<d$ is kept
+if every iteration proves it.
+
+A loop that may be left by $\kw{break}$ has the normal exit and each $\kw{break}$ as ways out. A dim that's
+$d_0$ at all of them stays; one that's always at least, or always greater, is a new variable with
+that fact; and any other is just new. A list variable must be the same at every way out. A
+way out whose facts are contradictory is skipped, by \rn{absurd}. Nothing is assumed of the value at the normal exit, which
+may never be reached.
+
+If the facts are satisfiable before a loop and not after it, the loop is an error. A derivation
+never needs that check. It's there in case the code strays from the rules again.
+
+In each case the result is an instance of \rn{for}, with \rn{weaken} for what's forgotten.
+
+\subsection{Ints whose value isn't known}\label{sec:unknown}
+
+An int like \texttt{int(x.sum())} gets a fresh variable $u$, and nothing is known of it. If it's used as a size,
+$0\le u$ is needed and can't be proved, and no caller could prove it either. The checker assumes it and reports it:
+``\texttt{f assumes g(n) >= 0}''. In the calculus that's an $\kw{assert}~0\le u$ that isn't in the
+program. So for such a function the theorem is about the program with the asserts added: the result is sound
+\emph{relative to the notes}. Two ints computed from the same source text and values are taken to be equal, which
+assumes the same expression gives the same int.
+
+\subsection{Inference, and recursion}
+
+A body may use a fact about its parameters that it can't prove, if the fact has one of a few forms: $0\le n$,
+$1\le n$, $a\le b$, or $b$ divides $a$. The fact becomes one of its \textsf{requires}, and callers have to prove it or
+infer it in turn. Rounds repeat until one adds nothing, and that one is the check that Theorem~\ref{thm:infer}
+needs. After 20 rounds a last one is made with inference off.
+
+A round doesn't check a body again if its signature, and those of the functions it looked up, are what they were.
+That's the same derivation, since a derivation depends on nothing else.
+
+A recursive function is checked with its own signature in scope. That's partial correctness: the
+theorem says what's returned \emph{if} something is.
+
+\subsection{Unsound cases that this work turned up}\label{sec:found}
+
+At commit \texttt{e4c846d} the checker accepted a counterexample for each of these. Proving the calculus sound led to 1 to 7, and
+testing (Section~\ref{sec:test}) to 8. 1 to 3 are violations of a premise of \rn{for}, and 8 of \rn{known}.
+\begin{enumerate}\setlength\itemsep{1pt}
+\item The guess at $i=0$ was compared with the value before the loop where the loop was known to run (Theorem~\ref{thm:pad}).
+\item Leaving a loop of unknown length without a $\kw{break}$ wasn't among its ways out.
+\item A $\kw{continue}$ in a peeled first iteration was ignored.
+\item An int of unknown value was taken to be a valid size, with no report.
+\item In \texttt{a and b}, what $b$ asserts was kept even where $b$ didn't run.
+\item A \textsf{BroadcastsTo} fact that can't be shown for the known dims was assumed as $\bot$, from which all follows.
+\item A $-1$ read back from a shape was taken to be a dim, so $0\le-1$.
+\item A loop's guessed dims were taken to be natural before the guess was proved, and after a loop that may not get
+there (Theorem~\ref{thm:once}).
+\end{enumerate}
+1 to 4 and 8 can be reached from Python; 5 to 7 were shown in the checker's input language. All are fixed. The
+eighth is a warning about this section: an earlier draft of it argued that loops were right, and didn't
+mention that assumption, because the rules don't have it. An argument about what the code does can miss what the code does besides.
+
+\section{What the theorem doesn't say}\label{sec:not}
+
+Theorem~\ref{thm:sound} is about the calculus. The gaps between it and ``\texttt{shapecheck} said ok, so this
+model has no shape errors'' are:
+
+\begin{center}\small
+\begin{tabular}{@{}L{0.20\textwidth}L{0.37\textwidth}L{0.35\textwidth}@{}}
+\toprule
+Gap & Evidence now & What would close it \\
+\midrule
+The OCaml checker builds derivations of the calculus & Section~\ref{sec:alg}'s arguments; differential
+testing with the model (Section~\ref{sec:test}) & Have it print the derivation ($\theta$s, joins and invariants), and
+check that with a small verified checker. The rules are already in the right form \\ \addlinespace
+Z3's \texttt{unsat} is right, and the encoding is faithful & Z3's own testing. The model decides entailment by enumeration,
+and doesn't share the encoding & Proof certificates, checked outside Z3. Nonlinear arithmetic makes this hard \\ \addlinespace
+The Python frontend elaborates Python correctly & Its tests, which reject what isn't
+supported & A semantics for the subset of Python, and a proof or a differential test
+against the interpreter \\ \addlinespace
+The stubs are right: \lean{Conforms} & \texttt{frontend/tests/fuzz\_stubs.py} compares them with torch on random calls
+& More of the same. torch has no formal specification to prove it from \\ \addlinespace
+Callers from outside pass what's annotated, and meet inferred \textsf{requires} & Reported as notes & Run-time
+checks at the boundary, such as jaxtyping's \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent
+It also says nothing of errors that aren't about shapes: dtypes and devices, memory, contiguity for
+\texttt{view}, \texttt{assert}s that fail, and termination.
+
+\paragraph{Aliasing and mutation.} In the calculus a local is only changed by assigning it, and arrays are values. In
+Python an array can be resized in place through another name, and a list appended to. In-place operations
+such as \texttt{x += y} are checked to keep the shape, so another name for the array stays right, and a list that's appended to
+can't have a second name. Attributes are assumed to
+be what the constructor made them. The theorem relies on all of this.
+
+\section{What's lost}
+
+The checker rejects some programs that never go wrong, for several reasons:
+\begin{itemize}\setlength\itemsep{1pt}
+\item \emph{Undecidability.} With $\times$, entailment is validity in nonlinear integer arithmetic, which is undecidable
+by Matiyasevich's theorem. $\prod A$ is a product too. Every algorithm with a sound oracle misses some
+facts, so a program may be rejected or accepted depending on the solver's version and time limit.
+\item \emph{Lists.} $s=t$ is only proved item by item, so ${*A},{*B}={*B},{*A}$ isn't
+proved from $|A|=0\lor|B|=0$, though it follows. $\prod$ and $|\cdot|$ of one variable are related only by
+$|A|=0\to\prod A=1$, and by unfolding.
+\item \emph{Search.} The first match, the few shapes of invariant, and the few forms of inferred fact.
+\item \emph{Ranks.} A local has one rank after a loop, and in every iteration.
+\item \emph{Entries.} An int read from an array has no relation to anything else.
+\end{itemize}
+
+\section{Testing}\label{sec:test}
+
+\texttt{spec/model/calculus.py} implements the machine and the rules, with the algorithms above, on a fragment of the
+checker's input language: arrays, ints, calls to 26 primitives and to a checked function, $\kw{if}$, $\kw{for}$, loops of unknown
+length, $\kw{break}$, $\kw{continue}$, $\kw{assert}$ and existentials. It has no tuples, shapes as values, modules or inference, and lists
+of arrays can be run but not typed.
+Its oracle enumerates every valuation in a box: dims to 3, ints from $-1$ to 3, and list variables of up to
+two dims to 2. So it decides $\models$ there, with nothing in common with the checker's use of Z3.
+
+\texttt{fuzz.py} makes random programs that are mostly well-typed, and gives them to both. What either accepts is run in the box. A
+program is also given \emph{near misses}: return types and \textsf{ensures} that fit some of its runs and not others, so any
+acceptance is a bug. Some of these say something only about the parameters, which shows a fact that was assumed without
+reason. The box means that these runs test the rules, and not large sizes.
+
+\begin{center}\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+Random programs, of one or two functions & 80{,}000 \\
+Functions & 120{,}261 \\
+\quad accepted by both & 63{,}045 \\
+\quad accepted only by the model & 9{,}745 \\
+\quad accepted only by the checker & 2{,}871 \\
+\quad rejected by both & 44{,}600 \\
+Runs of what the checker accepts & 2{,}876{,}758 \\
+Runs of what the model accepts & 3{,}214{,}904 \\
+Near misses, all to be rejected & 406{,}398 \\
+\textbf{Counterexamples, to either} & \textbf{0} \\
+Internal failures of the checker & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent
+Neither side goes wrong, and the disagreements are cases that one of them doesn't support or can't find. The commonest ones where only the
+checker accepts are lists, which the model can't type, and loops whose invariant the model doesn't guess. Where only the
+model accepts, it's mostly the checker not guessing the invariant, or rejecting code after a $\kw{return}$ and calls that always
+fail. 119 near misses were accepted with an inferred \textsf{requires} that rules out their bad runs, which is right. 25 functions
+were accepted with an assumption, and weren't run. Runs that made a size outside the box were skipped, and aren't in the counts.
+Of the same programs, the first 2{,}000 for each of the ten seeds give 430 counterexamples to the checker of \texttt{e4c846d}, before any fix, and 21 to that of
+\texttt{b2345c1}, whose only known hole is 8.
+
+\paragraph{Would it notice?} The first version of the fuzzer had no near misses. It found nothing in
+the checker of the time, and also nothing in 48{,}000 programs with the checker from before the seven fixes. So its
+silence meant little. The generator above is measured by \texttt{mutants.py}, which breaks one rule of the current checker at a time and
+counts the programs until an unsound acceptance:
+
+\begin{center}\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+Mutant & Programs \\
+\midrule
+for: no check of the value before the loop & 700 \\
+for: nor of the one before a peeled loop & 5{,}775 \\
+for: a continue in a peeled first iteration & 175 \\
+loop: the way out without a break & 2{,}825 \\
+an int that isn't known is a size & 7{,}525 \\
+and, or: every operand's facts are kept & 25 \\
+for: a break changes nothing & 75 \\
+for: a guessed size is natural & 650 \\
+for: a peeled loop always runs & 700 \\
+for: the normal end exists in spite of a break & 650 \\
+for: the invariant isn't checked & 175 \\
+if: the else branch isn't joined & 1{,}250 \\
+a call's requires isn't checked & 125 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent
+The first six bring back holes 1 to 5, and ``a guessed size is natural'' brings back 8. Holes 6 and 7 are outside the fragment, and have only
+the checker's regression tests. Each count is from one seed, so it's rough. Getting here took three changes to the generator, since at
+first four mutants survived 20{,}000 programs; the last change is the one that found hole 8.
+
+The counts are the same without the check that a loop doesn't contradict what's known before it. With hole 8 back,
+9{,}000 programs have 14 unsound acceptances without that check and 7 with it: it can't see a wrong guess that contradicts nothing,
+as when the number of iterations is unknown.
+
+\section{Related work}
+
+Xi and Pfenning's indexed types~\cite{xi98} check array bounds with linear constraints over ints, and have the same
+split between typing rules and a constraint solver. Liquid Types~\cite{rondon08} infer refinements from a fixed set of
+qualifiers with an SMT solver, as Section~\ref{sec:alg} does for preconditions, in a much more
+general setting. Remora~\cite{slepak14} types rank-polymorphic arrays, with shapes as indices in the style of Dependent ML, and has a soundness theorem
+for a functional core language. The calculus here has less polymorphism, and adds statements and loops. Hattori, Kobayashi and
+Sato~\cite{hattori23} infer refined tensor shapes and insert run-time checks where that fails, and prove
+properties of gradual typing for it. PEP~646~\cite{pep646} puts one list variable per shape in Python's own types, without
+arithmetic. Amin and Rompf~\cite{amin17} prove soundness with definitional interpreters; the proof here has a small-step
+machine, and its step-indexed safety plays the role of their fuel.
+
+\begin{thebibliography}{9}\small
+\bibitem{amin17} N. Amin and T. Rompf. Type soundness proofs with definitional interpreters. \emph{POPL}, 2017.
+\bibitem{appel01} A. W. Appel and D. McAllester. An indexed model of recursive types for foundational proof-carrying
+code. \emph{ACM TOPLAS} 23(5):657--683, 2001.
+\bibitem{hattori23} M. Hattori, N. Kobayashi and R. Sato. Gradual tensor shape checking. \emph{ESOP}, LNCS 13990, 2023.
+\bibitem{pep646} PEP 646: Variadic generics. \url{https://peps.python.org/pep-0646/}.
+\bibitem{rondon08} P. M. Rondon, M. Kawaguchi and R. Jhala. Liquid types. \emph{PLDI}, 159--169, 2008.
+\bibitem{slepak14} J. Slepak, O. Shivers and P. Manolios. An array-oriented language with static rank polymorphism.
+\emph{ESOP}, LNCS 8410, 27--46, 2014.
+\bibitem{xi98} H. Xi and F. Pfenning. Eliminating array bound checking through dependent types. \emph{PLDI}, 249--257, 1998.
+\end{thebibliography}
+
+\end{document}

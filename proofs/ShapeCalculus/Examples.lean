@@ -180,8 +180,13 @@ def padBody : Cmd :=
 def padSig : Sig := ⟨2, [.arr [d (v 0)], .int (v 1)], [], 0, [],
   .arr [d (.bin .add (v 0) (.bin .max (.lit 0) (v 1)))]⟩
 
+/-- `x = zeros(1)`; `for i in range(0, 2): x = zeros(0)`; `return x` -/
+def onceBody : Cmd :=
+  .seq (.set 1 (.lit 0)) (.seq (.set 2 (.lit 1)) (.seq (.set 3 (.lit 2)) (.seq
+    (.call 0 0 [2]) (.seq (.loop 4 1 3 (.call 0 0 [1])) (.ret 0)))))
+
 def P : Program where
-  fn := fun | 10 => some stackBody | 11 => some padBody | _ => none
+  fn := fun | 10 => some stackBody | 11 => some padBody | 12 => some onceBody | _ => none
   prim := fun | 0 => zeros | 1 => cat | 2 => matmul | _ => nonzero
 
 /-- The primitives' signatures and the two functions'. -/
@@ -455,5 +460,37 @@ theorem wrong_untypable (O : Oracle) (G' : Sigs) (hG : G' 11 wrongSig) :
   obtain ⟨ρ', ha, _, hv⟩ := h _ rfl
   have h0 : ρ'.d 0 = 0 := ((ha 0 (by simp [wrongSig])).1).symm
   simp [wrongSig, Ty.has, evS, Item.ev, Dim.ev, Op.ap, nats, h0] at hv
+
+/-! ## A guess has no sizes until it's checked
+
+After its first iteration onceBody's x has gone from [1] to [0], which suggests
+[1 - i]. The checker assumed 0 <= 1 - (i + 1) of that guess while it checked that
+an iteration leads to it, so i = 0, and there it does; and then 0 <= 1 - 2, after
+which it could prove anything. `known` gives a sign only to the type of a local,
+which has a value. So that step has no derivation, and nor has any other: -/
+
+def onceSig (k : Int) : Sig := ⟨0, [], [], 0, [], .arr [d (.lit k)]⟩
+
+theorem once_run : Steps P (.run onceBody (bind []) .nil) (.fin (.arr [0])) := by
+  have z : ∀ n : Nat, (P.prim 0).dom [.int n] ∧ (P.prim 0).out [.int n] (.arr [n]) := by
+    intro n; simp [P, zeros, Prim.ofFun]
+  refine .step .seq <| .step (.set rfl) <| .step .skipSeq <| .step .seq <| .step (.set rfl) <|
+    .step .skipSeq <| .step .seq <| .step (.set rfl) <| .step .skipSeq <| .step .seq <|
+    .step (.callPrim rfl rfl (z 1).1 (z 1).2) <| .step .skipSeq <| .step .seq <|
+    .step (.loop rfl rfl) <| .step (.iterMore (by decide)) <|
+    .step (.callPrim rfl rfl (z 0).1 (z 0).2) <| .step .skipLoop <|
+    .step (.iterMore (by decide)) <| .step (.callPrim rfl rfl (z 0).1 (z 0).2) <|
+    .step .skipLoop <| .step (.iterDone (by decide)) <| .step .skipSeq <|
+    .step (.ret rfl) <| .step .retNil .refl
+
+theorem once_untypable (O : Oracle) (G' : Sigs) (k : Int) (hk : k ≠ 0)
+    (hG : G' 12 (onceSig k)) : ¬ ProgramOk O G' P := by
+  intro h
+  let ρ : Valn := ⟨fun _ => 0, fun _ => []⟩
+  obtain ⟨_, _, h⟩ := soundness h (f := 12) hG rfl (ρ := ρ) .nil
+    (by simp [onceSig]) once_run
+  obtain ⟨ρ', _, _, hv⟩ := h _ rfl
+  simp [onceSig, Ty.has, evS, Item.ev, Dim.ev, nats] at hv
+  exact hk hv
 
 end ShapeCalculus.Examples

@@ -4,6 +4,7 @@ A machine-checked proof that a well-typed program, called with arguments that me
 never reaches a shape error, and that what it returns has the declared shape. The calculus is the core of the
 checker: dims and lists of dims as variables, bodies checked once for every caller, `requires`, `ensures` and
 existentials, `if`, loops whose arrays grow, `break`, `continue`, recursion, tuples and lists of arrays.
+[`writeup/theory.pdf`](../writeup/theory.pdf) presents it, and says how it relates to the checker.
 
 ## Checking it
 
@@ -31,7 +32,7 @@ build fails if it's ever more than Lean's own `propext`, `Classical.choice` and 
 | `Matching.lean` | Matching parameters against arguments, as a function that backtracks over spreads; the call rule that uses it |
 | `ListFns.lean` | Indexing, `Drop` and `SetAt` of shapes with list variables; broadcasting |
 | `Inference.lean` | Inferred preconditions: the last round's check is enough |
-| `Examples.lean` | Primitives proved to conform; two programs proved well-typed; a wrong signature that no solver can justify |
+| `Examples.lean` | Primitives proved to conform; two programs proved well-typed; two wrong signatures that the checker once accepted, and that no solver can justify |
 
 ## What it assumes
 
