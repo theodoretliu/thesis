@@ -1,0 +1,6 @@
+name = "shape-calculus"
+version = "0.1.0"
+defaultTargets = ["ShapeCalculus"]
+
+[[lean_lib]]
+name = "ShapeCalculus"
