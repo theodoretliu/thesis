@@ -2691,6 +2691,75 @@ class Specialised(Checks):
         self.rejects(src, "in f")
 
 
+class MoreStubs(Checks):
+    """What agents used while editing the goal models (docs/37), and more like
+    it. tests/fuzz_stubs.py compares the stubs with torch."""
+
+    def test_strings(self):
+        """A stub names the strings it's right for."""
+        for call, message in [
+            ('F.pad(x, (1, 2), mode="constant")', None),
+            ("F.pad(x, (1, 2))", None),
+            ('F.pad(x, (1, 2), mode="reflect")', '`mode` takes "constant"'),
+            ("F.pad(x, (1, 1))", "in f"),
+            ("F.pad(x, (1, 2, 0, 0))", None),
+            ("F.pad(x, (0, 0, 1, 2))", "in f"),
+        ]:
+            src = f"""
+            def f(x: Float[Tensor, "b n"]) -> Float[Tensor, "b n+3"]:
+                return {call}
+            """
+            with self.subTest(call):
+                if message is None:
+                    self.assertEqual(report(src).errors, [])
+                else:
+                    self.rejects(src, message)
+
+    def test_reduction(self):
+        src = """
+            def f(x: Float[Tensor, "b n"], y: Float[Tensor, "b n"]) -> Float[Tensor, "b n"]:
+                return F.mse_loss(x, y, reduction="none")
+            """
+        self.assertEqual(report(src).errors, [])
+        self.rejects(src.replace('"none"', '"sum"'), "in f")
+
+    def test_ceil_mode(self):
+        """It gives a strided convolution's size for odd images too."""
+        src = """
+            class Down(nn.Module):
+                def __init__(self, c: int):
+                    super().__init__()
+                    self.pool = nn.AvgPool2d(2, 2, ceil_mode=True)
+                    self.conv = nn.Conv2d(c, c, 3, stride=2, padding=1)
+
+                def forward(self, x: Float[Tensor, "b c h w"]) -> Float[Tensor, "b c _ _"]:
+                    return self.pool(x) + self.conv(x)
+            """
+        self.assertEqual(report(src).errors, [])
+        self.rejects(src.replace(", ceil_mode=True", ""), "in Down.forward")
+
+    def test_device_parameter(self):
+        src = """
+            def f(n: int, device: torch.device, dtype: Optional[torch.dtype] = None) -> Float[Tensor, "n"]:
+                return torch.zeros(n, device=device, dtype=dtype)
+
+            def g(x: Float[Tensor, "n"]) -> Float[Tensor, "n"]:
+                return x + f(x.size(0), x.device)
+            """
+        self.assertEqual(report(src).errors, [])
+        self.rejects(src.replace("x.size(0), x.device", "x.size(0), 3"), "takes a `torch.device`")
+        self.rejects(src.replace("f(x.size(0),", "f(x.size(0) + 1,"), "in g")
+
+    def test_annotated_optional_local(self):
+        src = """
+            def f(x: Float[Tensor, "n"], y: Optional[Float[Tensor, "n"]] = None) -> Float[Tensor, "n"]:
+                z: Optional[Float[Tensor, "n"]] = None if y is None else y * 2
+                return x if z is None else x + z
+            """
+        self.assertEqual(report(src).errors, [])
+        self.rejects(src.replace('"n"]] = None if', '"n+1"]] = None if'), "in f")
+
+
 class Unsound(Checks):
     """Wrong code that once checked, found by working out the theory."""
 

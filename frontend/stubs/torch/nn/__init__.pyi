@@ -79,9 +79,8 @@ class BatchNorm2d(Module):
         assert num_features >= 1
     def forward(self, input: Float[Tensor, "b num_features h w"]) -> Float[Tensor, "b num_features h w"]: ...
 
-# approximate="tanh" isn't stubbed: stubs can't take strings yet
 class GELU(Module):
-    def __init__(self) -> None: ...
+    def __init__(self, approximate: Literal["none", "tanh"] = "none") -> None: ...
     def forward(self, input: Float[Tensor, "*A"]) -> Float[Tensor, "*A"]: ...
 
 # each group of in_channels // groups channels makes out_channels // groups.
@@ -143,10 +142,125 @@ class MaxPool2d(Module):
         assert dilation * (kernel_size - 1) + 1 <= h + 2 * padding
         assert dilation * (kernel_size - 1) + 1 <= w + 2 * padding
 
+class LeakyReLU(Module):
+    def __init__(self, negative_slope: float = 0.01, inplace: bool = False) -> None: ...
+    def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
+
+class ELU(Module):
+    def __init__(self, alpha: float = 1.0, inplace: bool = False) -> None: ...
+    def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
+
+class Mish(Module):
+    def __init__(self, inplace: bool = False) -> None: ...
+    def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
+
+class Hardswish(Module):
+    def __init__(self, inplace: bool = False) -> None: ...
+    def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
+
+class ReLU6(Module):
+    def __init__(self, inplace: bool = False) -> None: ...
+    def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
+
+class Softplus(Module):
+    def __init__(self, beta: float = 1.0, threshold: float = 20.0) -> None: ...
+    def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
+
+class LogSigmoid(Module):
+    def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
+
+class Dropout1d(Module):
+    def __init__(self, p: float = 0.5, inplace: bool = False) -> None: ...
+    def forward(self, input: Shaped[Tensor, "b c l"]) -> Shaped[Tensor, "b c l"]: ...
+
+class Dropout2d(Module):
+    def __init__(self, p: float = 0.5, inplace: bool = False) -> None: ...
+    def forward(self, input: Shaped[Tensor, "b c h w"]) -> Shaped[Tensor, "b c h w"]: ...
+
+class Softmax(Module):
+    def __init__(self, dim: int) -> None: ...
+    def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]:
+        assert -max(rank(A), 1) <= dim and dim < max(rank(A), 1)
+
+# normalized_shape is one dim, the last: torch allows several
+class RMSNorm(Module):
+    weight: Float[Tensor, "normalized_shape"]
+    def __init__(self, normalized_shape: int, eps: float = 1e-5, elementwise_affine: bool = True) -> None:
+        assert normalized_shape >= 0
+    def forward(self, input: Float[Tensor, "*B normalized_shape"]) -> Float[Tensor, "*B normalized_shape"]: ...
+
+# while training, torch also rejects a group with one value (see BatchNorm2d)
+class GroupNorm(Module):
+    num_groups: int
+    num_channels: int
+    def __init__(self, num_groups: int, num_channels: int, eps: float = 1e-5, affine: bool = True) -> None:
+        assert num_groups >= 1 and num_channels >= 1
+        assert num_groups * (num_channels // num_groups) == num_channels
+    def forward(self, input: Float[Tensor, "b num_channels *D"]) -> Float[Tensor, "b num_channels *D"]:
+        assert prod(D) >= 1 and b >= 1
+
+# also takes [b, c]
+class BatchNorm1d(Module):
+    num_features: int
+    weight: Float[Tensor, "num_features"]
+    bias: Float[Tensor, "num_features"]
+    def __init__(self, num_features: int, eps: float = 1e-5, momentum: float = 0.1, affine: bool = True, track_running_stats: bool = True) -> None:
+        assert num_features >= 1
+    @overload
+    def forward(self, input: Float[Tensor, "b num_features l"]) -> Float[Tensor, "b num_features l"]: ...
+    @overload
+    def forward(self, input: Float[Tensor, "b num_features"]) -> Float[Tensor, "b num_features"]: ...
+
+# with ceil_mode, a last window that starts in the image counts, though it ends
+# outside. (the min is the window count for either mode.) ceil_mode is a bool,
+# declared an int so that it's an instance dim, 0 or 1
+class AvgPool2d(Module):
+    def __init__(self, kernel_size: int, stride: int = kernel_size, padding: int = 0, ceil_mode: int = 0, count_include_pad: bool = True) -> None:
+        assert kernel_size >= 1 and stride >= 1
+        assert 0 <= padding and 2 * padding <= kernel_size
+    @overload
+    def forward(self, input: Shaped[Tensor, "b c h w"]) -> Shaped[Tensor, "b c min((h+2*padding-kernel_size+ceil_mode*(stride-1))//stride+1,(h+padding-1)//stride+1) min((w+2*padding-kernel_size+ceil_mode*(stride-1))//stride+1,(w+padding-1)//stride+1)"]:
+        assert c >= 1 and h >= 1 and w >= 1
+        assert kernel_size <= h + 2 * padding + ceil_mode * (stride - 1)
+        assert kernel_size <= w + 2 * padding + ceil_mode * (stride - 1)
+    @overload
+    def forward(self, input: Shaped[Tensor, "c h w"]) -> Shaped[Tensor, "c min((h+2*padding-kernel_size+ceil_mode*(stride-1))//stride+1,(h+padding-1)//stride+1) min((w+2*padding-kernel_size+ceil_mode*(stride-1))//stride+1,(w+padding-1)//stride+1)"]:
+        assert c >= 1 and h >= 1 and w >= 1
+        assert kernel_size <= h + 2 * padding + ceil_mode * (stride - 1)
+        assert kernel_size <= w + 2 * padding + ceil_mode * (stride - 1)
+
+class ConvTranspose2d(Module):
+    in_channels: int
+    out_channels: int
+    groups: int
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0, output_padding: int = 0, groups: int = 1, bias: bool = True) -> None:
+        assert in_channels >= 1 and out_channels >= 1 and kernel_size >= 1 and stride >= 1 and padding >= 0
+        assert 0 <= output_padding and output_padding < stride and groups >= 1
+        assert groups * (in_channels // groups) == in_channels
+        assert groups * (out_channels // groups) == out_channels
+    def forward(self, input: Float[Tensor, "b in_channels h w"]) -> Float[Tensor, "b out_channels (h-1)*stride-2*padding+kernel_size+output_padding (w-1)*stride-2*padding+kernel_size+output_padding"]:
+        assert h >= 1 and w >= 1
+        assert (h - 1) * stride - 2 * padding + kernel_size + output_padding >= 1
+        assert (w - 1) * stride - 2 * padding + kernel_size + output_padding >= 1
+
+class Upsample(Module):
+    def __init__(self, *, scale_factor: int, mode: Literal["nearest", "bilinear", "bicubic"] = "nearest") -> None:
+        assert scale_factor >= 1
+    def forward(self, input: Shaped[Tensor, "b c h w"]) -> Shaped[Tensor, "b c h*scale_factor w*scale_factor"]:
+        assert c >= 1 and h >= 1 and w >= 1
+
+class AdaptiveAvgPool1d(Module):
+    def __init__(self, output_size: int) -> None:
+        assert output_size >= 0
+    def forward(self, input: Float[Tensor, "b c l"]) -> Float[Tensor, "b c output_size"]:
+        assert c >= 1 and l >= 1
+
 class AdaptiveAvgPool2d(Module):
     def __init__(self, output_size: int | tuple[int, int]) -> None:
         assert output_size_h >= 0 and output_size_w >= 0
     @overload
-    def forward(self, input: Float[Tensor, "b c h w"]) -> Float[Tensor, "b c output_size_h output_size_w"]: ...
+    def forward(self, input: Float[Tensor, "b c h w"]) -> Float[Tensor, "b c output_size_h output_size_w"]:
+        assert c >= 1 and h >= 1 and w >= 1
     @overload
-    def forward(self, input: Float[Tensor, "c h w"]) -> Float[Tensor, "c output_size_h output_size_w"]: ...
+    def forward(self, input: Float[Tensor, "c h w"]) -> Float[Tensor, "c output_size_h output_size_w"]:
+        assert c >= 1 and h >= 1 and w >= 1

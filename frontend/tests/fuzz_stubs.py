@@ -17,9 +17,11 @@ import random
 import re
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange, reduce, repeat
 
@@ -29,6 +31,7 @@ from shapecheck.translate import load_stubs
 HEADER = """\
 import math
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange, reduce, repeat
 from jaxtyping import Float
@@ -147,6 +150,69 @@ def pattern() -> Call:
     )
 
 
+def reduction() -> Call:
+    calls = """a.max() | a.min() | a.max(D K)[0] | a.min(D K)[1] | torch.max(a, D K)[0]
+        | a.std(D K) | a.var(D K) | a.prod(D K) | torch.std(a) | a.logsumexp(D K) | a.argmin(D)
+        | a.squeeze(D) | a.flip(D) | torch.roll(a, 2, D) | a.repeat_interleave(N, dim=D)
+        | torch.index_select(a, D, torch.zeros(0).long()) | a.cumprod(D) | a.sort(D)[0]
+        | a.argsort(dim=D) | a.topk(N, D)[1] | F.normalize(a, dim=D) | F.glu(a, D)
+        | torch.squeeze(a, D) | F.one_hot((a * 0).long(), N) | a.isnan() | F.leaky_relu(a, 0.2)"""
+    call = pick(calls.split("|")).strip()
+    call = call.replace(" K", pick(["", ", keepdim=True", ", keepdim=False"]))
+    call = re.sub(r"\bD\b", lambda _: str(dim()), call)
+    return [shape()], re.sub(r"\bN\b", lambda _: str(random.randint(0, 3)), call)
+
+
+def repeated() -> Call:
+    s = shape()
+    n = max(len(s) + pick([-1, 0, 0, 0, 1]), 0)
+    sizes = ", ".join(str(random.randint(0, 3)) for _ in range(n))
+    return [s], pick([f"a.repeat({sizes})", f"torch.eye({pick(SIZES)}, {pick(SIZES)})"])
+
+
+def padded() -> Call:
+    s = shape()
+    sizes = [random.randint(0, 3) for _ in range(pick([2, 2, 4, 4, 6]))]
+    mode = pick(["", "", ", value=1.0", ', mode="constant"', ', mode="reflect"'])
+    return [s], f"F.pad(a, {tuple(sizes)}{mode})"
+
+
+def compared() -> Call:
+    s = shape()
+    name = pick(["mse_loss", "l1_loss", "smooth_l1_loss", "huber_loss"])
+    name = pick([name, "binary_cross_entropy", "binary_cross_entropy_with_logits"])
+    reduction = pick(["", ', reduction="none"', ', reduction="sum"'])
+    return [s, pick([s, s, broadcastable(s)])], f"F.{name}(a, b{reduction})"
+
+
+def image_module() -> Call:
+    """A module's forward, through a class, since they're made in __init__."""
+    k, s, p = random.randint(0, 4), random.randint(0, 3), random.randint(0, 2)
+    c = pick([1, 2, 4])
+    calls = f"""AvgPool2d({k}, {s}, {p}) | AvgPool2d({k}, {s}, {p}, ceil_mode=True)
+        | AvgPool2d({k}, ceil_mode=True) | AvgPool2d({k}, {s}, {p}, True)
+        | MaxPool2d({k}, {s}, {p}) | ConvTranspose2d({c}, {k}, {k}, {s}, {p})
+        | ConvTranspose2d({c}, 4, {k}, {s}, {p}, output_padding={p}, groups={pick([1, 2])})
+        | GroupNorm({pick([0, 1, 2, 3])}, {c}) | Upsample(scale_factor={s}) | BatchNorm2d({c})
+        | Conv2d({c}, 4, {k}, {s}, {p}) | AdaptiveAvgPool2d(({s}, {p})) | Softmax({dim()})
+        | BatchNorm1d({c}) | AdaptiveAvgPool1d({s}) | RMSNorm({c}) | LayerNorm({c})"""
+    x = [pick(SIZES), pick([c, c, c, 3]), pick([*SIZES, 7, 8]), pick([*SIZES, 7, 8])]
+    if random.random() < 0.3:
+        x = x[: pick([2, 3])] if random.random() < 0.5 else x[1:]
+    return [x], f"nn.{pick(calls.split('|')).strip()}(a)"
+
+
+def resized() -> Call:
+    size = pick([f"({pick(SIZES)}, {pick(SIZES)})", str(random.randint(0, 3))])
+    calls = [
+        f"F.interpolate(a, size={size})",
+        f'F.interpolate(a, size={size}, mode="bilinear")',
+        f"F.interpolate(a, scale_factor={random.randint(0, 3)})",
+        f"F.adaptive_avg_pool2d(a, {size})",
+    ]
+    return [shape(pick([3, 4, 4, 4]))], pick(calls)
+
+
 def numbers() -> Call:
     calls = """torch.arange(N, N) | torch.arange(N, N, N) | torch.zeros(N, N) | a[N:N] | a[:, N:N]
         | torch.zeros(N // M) | torch.zeros(N % M + 2) | a[N:N:N] | a[N] | a[..., N:]
@@ -173,6 +239,8 @@ def attention() -> Call:
 CALLS = [
     one_array, along_a_dim, along_a_dim, permutation, two_arrays, two_arrays, product, product,
     new_shape, new_shape, joined, image, pattern, numbers, numbers, loss, attention,
+    reduction, reduction, reduction, repeated, padded, compared,
+    image_module, image_module, resized,
 ]  # fmt: skip
 
 
@@ -180,21 +248,38 @@ def annotation(s) -> str:
     return f'Float[Tensor, "{" ".join(map(str, s))}"]'
 
 
+def function(name, params, returns, call) -> str:
+    """A function that makes the call. A module's is a class named after it."""
+    body = f"y = {call}" if returns is None else f"return {call}"
+    if not call.startswith("nn."):
+        return f"def {name}({params}) -> {returns}:\n    {body}\n"
+    made = call[: -len("(a)")]
+    return (
+        f"class {name}(nn.Module):\n    def __init__(self):\n        super().__init__()\n"
+        f"        self.f = {made}\n\n    def forward(self, {params}) -> {returns}:\n"
+        f"        {body.replace(made, 'self.f')}\n"
+    )
+
+
 def main() -> int:
     seed, count = (int(x) for x in [*sys.argv[1:], "0", "400"][:2])
     random.seed(seed)
-    modules = dict(torch=torch, F=F, math=math, rearrange=rearrange, reduce=reduce, repeat=repeat)
+    modules = dict(
+        torch=torch, nn=nn, F=F, math=math, rearrange=rearrange, reduce=reduce, repeat=repeat
+    )
     source, expected = [HEADER], {}
     for i in range(count):
         shapes, call = pick(CALLS)()
         arrays = {n: torch.rand(s) for n, s in zip("abcd", shapes)}
         params = ", ".join(f"{n}: {annotation(s)}" for n, s in zip("abcd", shapes))
         try:
-            given = list(eval(call, {**modules, **arrays}).shape)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                given = list(eval(call.replace(")(a)", ").eval()(a)"), {**modules, **arrays}).shape)
         except Exception as e:
             if "index 0 is out of bounds" in str(e):
                 continue  # gather's index is one of values, not of shapes
-            source.append(f"def raises{i}({params}) -> None:\n    y = {call}\n")
+            source.append(function(f"raises{i}", params, None, call))
             expected[f"raises{i}"] = (shapes, call, str(e).splitlines()[0])
             continue
         declared = {f"right{i}": given}
@@ -202,13 +287,15 @@ def main() -> int:
             j = random.randrange(len(given))
             declared[f"wrong{i}"] = [d + (k == j) for k, d in enumerate(given)]
         for name, s in declared.items():
-            source.append(f"def {name}({params}) -> {annotation(s)}:\n    return {call}\n")
+            source.append(function(name, params, annotation(s), call))
             expected[name] = (shapes, call, f"gives {given}, and {s} is declared")
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "calls.py"
         path.write_text("\n".join(source))
         report = check_file(path, load_stubs([DEFAULT_STUBS]), checker_path())
-    checked = set(report.passed) - {n for n in expected if f" {n} assumes " in str(report.notes)}
+    parts = collections.Counter(n.split(".")[0] for n in report.passed)
+    passed = {n for n in expected if parts[n] == (2 if expected[n][1].startswith("nn.") else 1)}
+    checked = passed - {n for n in expected if f" {n} assumes " in str(report.notes)}
     bad = [n for n in expected if n in checked and not n.startswith("right")]
     for name in bad:
         shapes, call, why = expected[name]
@@ -216,7 +303,7 @@ def main() -> int:
     missed = collections.Counter(
         re.sub(r"-?\d+", "N", expected[n][1])
         for n in expected
-        if n.startswith("right") and n not in report.passed
+        if n.startswith("right") and n not in passed
     )
     kinds = collections.Counter(re.sub(r"\d", "", n) for n in expected)
     print(f"seed {seed}: {dict(kinds)}, {len(bad)} wrongly checked")

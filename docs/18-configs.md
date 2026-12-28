@@ -104,7 +104,7 @@ part of the class invariant, so neither `forward` infers anything.
 
 ## Other changes
 
-- **Stubs:** `nn.GELU`, without `approximate`, since stubs can't take strings yet.
+- **Stubs:** `nn.GELU`.
 - **Notes:** a dataclass is no longer "skipped" with a note. Its annotated methods still are.
 
 ## Tests

@@ -454,6 +454,9 @@ same syntax as user code, plus what library signatures need and jaxtyping can't 
       ) -> Float[Tensor, "*B out_features"]: ...
   ```
 
+A parameter that takes a string is `Literal["mean", "sum"]`, with the strings that the stub is right for. Another
+string is an error, since it may change the shape: `reduction="none"` has an overload of its own.
+
 The shipped stubs cover common torch functions, `Tensor` methods, `torch.nn.functional`, the modules
 `nn.Linear`, `nn.Embedding`, `nn.LayerNorm`, `nn.Dropout`, `nn.ReLU` and `nn.GELU`, `nn.Parameter`,
 `math.sqrt`/`math.log`, `F.scaled_dot_product_attention`, and Python's operators. `x.size()` and

@@ -88,6 +88,7 @@ class Param:
     # by pair_names
     pair: bool = False
     same_as: str | None = None  # stubs: the parameter whose value is the default
+    strings: list[str] | None = None  # stubs: it takes one of these, and isn't passed
 
 
 @dataclass
@@ -242,6 +243,16 @@ def optional_inner(ann: ast.expr) -> ast.expr | None:
             return ann.left
         if is_none(ann.left):
             return ann.right
+    return None
+
+
+def literal_strings(ann: ast.expr) -> list[str] | None:
+    """The strings of Literal["a", "b"], if the annotation is one."""
+    if not (isinstance(ann, ast.Subscript) and last_name(ann.value) == "Literal"):
+        return None
+    elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+    if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in elts):
+        return [e.value for e in elts]
     return None
 
 
@@ -449,6 +460,13 @@ def build_signature(
             )
             ir_params += [[n, ir.IntType()] for n in names]
             int_params.update(names)
+            continue
+        strings = literal_strings(ann) if stub and ann is not None else None
+        if strings is not None:
+            if default is not None and default.value not in strings:
+                raise FrontendError(f"{what}'s default isn't one of its strings", arg)
+            chosen = None if default is None else OPAQUE
+            params.append(Param(arg.arg, arg.arg, kind, chosen, False, strings=strings))
             continue
         value = None if ann is None or value_kind is None else value_kind(inner or ann)
         if value is not None:

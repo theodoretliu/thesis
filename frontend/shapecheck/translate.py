@@ -68,6 +68,7 @@ from .signatures import (
     build_signature,
     instance_ints,
     is_none,
+    optional_inner,
     pair_names,
     setting_type,
     typ_of,
@@ -1003,6 +1004,7 @@ class Translator:
                 module_class=self.module_class,
                 config_class=self.config_class,
                 nones=nones,
+                value_kind=self.stubs.kind,
                 resolve=lambda e: self.dim_value(f, e),
             )
             if f.cls is not None and f.cls.ints:
@@ -2136,7 +2138,11 @@ class Translator:
     def body(self, f: Function, v: Variant, case: Case) -> list[Json]:
         params = v.overload.params
         present = [p for p in params if p.name not in v.nones]
-        self.locals = {p.name: p.ir_name for p in present if p.module is None and p.config is None}
+        self.locals = {
+            p.name: p.ir_name
+            for p in present
+            if p.module is None and p.config is None and p.value is None
+        }
         self.module_locals = {
             p.name: Instance(p.module, [ir.Var(n) for n in p.ints])
             for p in present
@@ -2150,7 +2156,7 @@ class Translator:
             n for c in self.config_locals.values() for n in c.cls.passed
         }
         self.nones = set(v.nones)
-        self.value_locals = {}
+        self.value_locals = {p.name: p.value for p in present if p.value is not None}
         self.masks = {a.arg for a in all_args(f.node) if is_bool_array(a.annotation)}
         self.lists = set()
         self.permuted = {}
@@ -2267,15 +2273,13 @@ class Translator:
                 if returned:
                     return out, True
                 continue
-            if (
-                isinstance(s, ast.Assign)
-                and len(s.targets) == 1
-                and isinstance(s.targets[0], ast.Name)
-                and self.static_none(s.value)
-            ):
+            targets = s.targets if isinstance(s, ast.Assign) else []
+            if isinstance(s, ast.AnnAssign) and s.value and optional_inner(s.annotation):
+                targets = [s.target]
+            if len(targets) == 1 and isinstance(targets[0], ast.Name) and self.static_none(s.value):
                 # x = None, or another variable that's None: known statically,
                 # like a None parameter
-                name = s.targets[0].id
+                name = targets[0].id
                 self.assign(name)
                 del self.locals[name]
                 self.nones.add(name)
@@ -3045,7 +3049,10 @@ class Translator:
                 return self.set_attribute(s.target, s.value)
             if not isinstance(s.target, ast.Name) or s.value is None:
                 raise FrontendError("only annotated assignments `x: T = ...` are supported", s)
-            typ, _ = typ_of(s.annotation, self.scope, True, s.target.id)
+            inner = optional_inner(s.annotation)
+            if self.stubs.kind(inner or s.annotation) is not None:
+                return self.stmt(ast.copy_location(ast.Assign([s.target], s.value), s))
+            typ, _ = typ_of(inner or s.annotation, self.scope, True, s.target.id)
             t = self.term(s.value)
             p = self.permutation(s.value)
             name = self.assign(s.target.id)
@@ -4114,6 +4121,10 @@ class Translator:
         and for a module parameter it's the instance's dims."""
         if isinstance(a, tuple):
             return a[1]
+        if p is not None and p.strings is not None:
+            if isinstance(a, ast.Constant) and a.value in p.strings:
+                return OPAQUE
+            raise BindError(f"`{p.name}` takes " + " or ".join(f'"{s}"' for s in p.strings))
         if p is not None and p.value is not None:
             named = isinstance(a, ast.Constant) and isinstance(a.value, str)
             if is_none(a) or self.value_kind(a) == p.value:
