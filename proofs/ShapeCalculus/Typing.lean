@@ -17,6 +17,11 @@ structure Oracle where
   proves : List Fact → Fact → Prop
   sound : ∀ {Φ φ}, proves Φ φ → ∀ ρ : Valn, (∀ ψ ∈ Φ, ψ.holds ρ) → φ.holds ρ
 
+/-- Entailment itself is an oracle, so the assumption can be met. -/
+def semantic : Oracle where
+  proves Φ φ := ∀ ρ : Valn, (∀ ψ ∈ Φ, ψ.holds ρ) → φ.holds ρ
+  sound h := h
+
 /-- A function's type. Its variables below n are universal, and the next ex are
 existential: `ensures` and `ret` may use them. -/
 structure Sig where

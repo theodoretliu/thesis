@@ -1,4 +1,6 @@
 import ShapeCalculus.Examples
+import ShapeCalculus.Inference
+import ShapeCalculus.ListFns
 
 /-!
 The build fails if a theorem comes to depend on anything but Lean's own axioms.
@@ -8,6 +10,26 @@ The build fails if a theorem comes to depend on anything but Lean's own axioms.
 info: 'ShapeCalculus.soundness' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
 #guard_msgs in #print axioms ShapeCalculus.soundness
+
+/--
+info: 'ShapeCalculus.inferred_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in #print axioms ShapeCalculus.inferred_sound
+
+/--
+info: 'ShapeCalculus.call_matched' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in #print axioms ShapeCalculus.call_matched
+
+/--
+info: 'ShapeCalculus.list_fns_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in #print axioms ShapeCalculus.list_fns_sound
+
+/--
+info: 'ShapeCalculus.Bcast.sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in #print axioms ShapeCalculus.Bcast.sound
 
 /--
 info: 'ShapeCalculus.Examples.program_ok' depends on axioms: [propext, Classical.choice, Quot.sound]

@@ -28,6 +28,9 @@ build fails if it's ever more than Lean's own `propext`, `Classical.choice` and 
 | `Semantics.lean` | Programs, the small-step machine, and that it's never stuck (`progress`) |
 | `Typing.lean` | The oracle, the typing rules, and what's assumed of a stub (`Conforms`) |
 | `Soundness.lean` | `soundness` |
+| `Matching.lean` | Matching parameters against arguments, as a function that backtracks over spreads; the call rule that uses it |
+| `ListFns.lean` | Indexing, `Drop` and `SetAt` of shapes with list variables; broadcasting |
+| `Inference.lean` | Inferred preconditions: the last round's check is enough |
 | `Examples.lean` | Primitives proved to conform; two programs proved well-typed; a wrong signature that no solver can justify |
 
 ## What it assumes

@@ -11,12 +11,6 @@ base case was checked, with the run that shows why it must be.
 
 namespace ShapeCalculus.Examples
 
-open Classical in
-/-- Entailment itself is an oracle, so the assumption can be met. -/
-noncomputable def semantic : Oracle where
-  proves Φ φ := ∀ ρ : Valn, (∀ ψ ∈ Φ, ψ.holds ρ) → φ.holds ρ
-  sound h := h
-
 /-! ## Primitives -/
 
 /-- A primitive that returns f of its arguments, where it's defined. -/
