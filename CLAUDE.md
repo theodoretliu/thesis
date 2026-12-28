@@ -50,3 +50,22 @@ check. `examples/goal/resnet.py` (ResNet) is the current one
 `frontend/tests/test_goal.py`, `test_gpt_goal.py`, `test_llama_goal.py`,
 `test_mamba_goal.py` and `test_resnet_goal.py` ratchet which of their functions check: when one starts
 checking, add it to `PASSING`.
+
+## Landing on main
+
+Several sessions and agents work on this repository at once, and all land on
+`main` without PRs. So:
+
+- Work on a branch, and in a worktree of your own (`git worktree add`) if
+  another session is using this checkout. Don't commit on `main`, and don't
+  switch branches or touch files in another session's worktree.
+- Stage files by name, never with `git add -A` or `git add .`: that once
+  committed another agent's worktree.
+- Land with `scripts/land.sh "Title" "Body"`, and no other way. It takes a
+  lock, merges `origin/main`, runs every check on the result, and pushes one
+  commit. If it reports a conflict or a failed check, nothing landed: fix it
+  on your branch and run it again. Never force-push.
+- Land at semantic checkpoints: a feature with its tests and docs, not a
+  snapshot of work in progress.
+- The next free number in `docs/` is taken by whoever lands first. Renumber
+  yours if `main` has it already.
