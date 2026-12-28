@@ -2273,6 +2273,53 @@ class Unsound(Checks):
             with self.subTest(message):
                 self.rejects(src, message)
 
+    def test_a_guessed_size_may_not_exist(self):
+        """What a loop would leave after some iteration isn't known to be a
+        size if that iteration may not run, or not end."""
+        for body, inferred in [
+            # there may be no iteration, and then a may be 0
+            (
+                """
+                    y = x
+                    for i in range(n):
+                        if i == 0:
+                            assert a >= 1
+                            y = torch.zeros(a - 1)
+                    return torch.zeros(a - 1)
+                """,
+                ["n >= 1"],
+            ),
+            # the first iteration always breaks
+            (
+                """
+                    for i in range(a):
+                        x = torch.cat((x, torch.zeros(1)))
+                        if i == 0:
+                            x = torch.cat((x, torch.zeros(1)))
+                            break
+                    return torch.zeros(a - 1)
+                """,
+                ["a >= 1"],
+            ),
+        ]:
+            with self.subTest(body):
+                head = 'def f(x: Float[Tensor, "a"], a: int, n: int) -> Float[Tensor, "a-1"]:\n'
+                body = textwrap.indent(textwrap.dedent(body), "    ")
+                self.accepts(head + body, {"f": inferred})
+        # x[1:] of an empty array is empty: it isn't one shorter
+        for result, declared in [("x", "a-n"), ("torch.zeros(a - n)", "k")]:
+            with self.subTest(result):
+                self.rejects(
+                    f"""
+                    def f(x: Float[Tensor, "a"], a: int, n: int) -> Float[Tensor, "{declared}"]:
+                        assert a >= 1 and n >= 0
+                        for i in range(n):
+                            x = x[1:]
+                        return {result}
+                    """,
+                    "`x` must keep its shape in the loop",
+                )
+
     def test_a_break_where_more_is_known(self):
         """What's known where a loop is left, like that *S is empty, doesn't
         change which dims are compared."""

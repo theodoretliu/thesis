@@ -2632,10 +2632,20 @@ let define_int ?(label = "") (e : Z3.Expr.expr) : string =
   if label <> "" then Hashtbl.replace Z3utils.dim_labels name label;
   name
 
+(* a value that the code has where this is called, so its dims are natural *)
+let rec assume_sizes : arg -> unit = function
+  | Dimensions l | Sizes l | Arrays (Some l) ->
+      List.iter
+        (fun d -> if not (Z3utils.is_list_var d) then Z3utils.assume_dim d)
+        l
+  | Tuple l -> List.iter assume_sizes l
+  | Arrays None | Maybe _ | Int | SymInt _ | LiteralInt _ -> ()
+
 (* a loop's carried value at the start of iteration i, given its value before
    the loop and after one iteration: dims and ints that changed grow by the
    same amount each time, a constant or one of amounts (terms from before the
-   loop). it's a guess, which checking iteration i proves *)
+   loop). it's a guess, which checking iteration i proves. until then nothing
+   is known of its dims, not even that they're natural (see assume_sizes) *)
 let rec growth (amounts : Z3.Expr.expr list) (before : arg) (after : arg) :
     (Z3.Expr.expr -> arg) option =
   let ctx = Z3utils.ctx in
@@ -2675,7 +2685,7 @@ let rec growth (amounts : Z3.Expr.expr list) (before : arg) (after : arg) :
             Option.map
               (fun f i ->
                 let e = f i in
-                let d = Z3utils.add_to_solver e in
+                let d = Z3utils.possible_dim e in
                 if not (Hashtbl.mem Z3utils.dim_labels d) then
                   Hashtbl.replace Z3utils.dim_labels d (string_of_expr e);
                 d)
@@ -3786,6 +3796,8 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                     ];
                   if not (satisfiable ()) then None
                   else
+                    (* it starts with these *)
+                    let () = List.iter assume_sizes values in
                     let var =
                       match first with
                       | Some a ->
@@ -3957,11 +3969,31 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                 (List.combine carried values)
                 guessed
             in
-            let finish (leave, left) values =
-              if not (leaves body) then values
-              else (
-                leave values;
+            (* after the loop, given the values at its normal end, which are
+               before's if never, where that's possible. with a break, there
+               may be no normal end, even if the loop runs *)
+            let finish (leave, left) ?never before values =
+              if leaves body then (
+                let where c f =
+                  Z3utils.scoped (fun () ->
+                      Z3utils.add [ c ];
+                      f ())
+                in
+                (match never with
+                | None -> leave values
+                | Some never ->
+                    where never (fun () -> leave before);
+                    where (Z3.Boolean.mk_not ctx never) (fun () -> leave values));
                 left ())
+              else
+                let after =
+                  match never with
+                  | None -> values
+                  | Some never ->
+                      here (fun () -> List.map2 (merge never) before values)
+                in
+                List.iter assume_sizes after;
+                after
             in
             (* each iteration changes them alike *)
             let regular before =
@@ -3974,7 +4006,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                   (* the guess was made where the loop runs, and it may not *)
                   starts_as "the loop" before (at zero);
                   check ~leave zero at;
-                  finish exits (at count)
+                  finish exits before (at count)
             in
             (* the first iteration is unlike the others, as when it sets a
                position that the others advance by one *)
@@ -4013,12 +4045,9 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                         at
                   in
                   let never = Z3.Arithmetic.mk_le ctx count zero in
-                  let after =
-                    if Z3utils.prove (Z3.Boolean.mk_not ctx never) then at count
-                    else
-                      here (fun () -> List.map2 (merge never) before (at count))
-                  in
-                  finish exits after
+                  if Z3utils.prove (Z3.Boolean.mk_not ctx never) then
+                    finish exits before (at count)
+                  else finish exits ~never before (at count)
             in
             (* an int that changes some other way, like a count of what the
                body found, is only known to be an int *)

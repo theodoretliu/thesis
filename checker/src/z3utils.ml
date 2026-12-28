@@ -149,6 +149,13 @@ let add_to_solver (e : Z3.Expr.expr) =
   define new_var_name e;
   new_var_name
 
+(* a name for what may turn out to be a dim, e.g. a loop's guess at one.
+   nothing has that size yet, so it isn't known to be natural *)
+let possible_dim (e : Z3.Expr.expr) : string =
+  let name = mk_string () in
+  define name e;
+  name
+
 (* the unique integer value the solver's assertions force e to take, if any *)
 let determined_int : Z3.Expr.expr -> int option =
   remember (fun e ->
