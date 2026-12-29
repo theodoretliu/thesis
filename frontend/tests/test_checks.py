@@ -794,10 +794,12 @@ class Settings(Checks):
             """,
             "C.__init__[e=None]: `e` is None here",
         )
-        # a signature is the same in every case, so it can't be over one
+        # a signature that's over it is another in each case, so each is a class
         self.rejects(
             self.GROUPED.replace('Float[Tensor, "b t"]', 'Float[Tensor, "b t {self.kv_heads}"]'),
-            "depends on the flag",
+            "in Grouped[kv_heads=None].forward",
+            "matching heads",
+            "in Grouped[kv_heads=given].forward",
         )
 
     def test_reassigned_default(self):
@@ -2620,19 +2622,19 @@ class Specialised(Checks):
                 "n = i\nxs = []\nfor _ in range(o):\n    xs.append(nn.Linear(n, 2 * n))\n"
                 "    n = 2 * n\nself.net = nn.Sequential(*xs)",
                 "b 8*i",
-                "isn't the same in each iteration",
+                "what this makes depends on `o`",
             ),
             (
                 "xs = []\nfor n in [i, 3, 5]:\n    xs.append(nn.Linear(n, n))\n"
                 "self.net = nn.Sequential(*xs[:1])",
                 "b i",
-                "in M.__init__",
+                None,
             ),
             (
                 "xs = []\nfor a, b in [(i, 3), (3, 5)]:\n    xs.append(nn.Linear(a, b))\n"
                 "self.net = nn.Sequential(*xs)",
                 "b 5",
-                "isn't supported in this `__init__` yet",
+                None,
             ),
             (
                 "n = 4\nxs = [nn.Linear(i, n)]\nfor _ in range(o):\n"
@@ -2668,10 +2670,14 @@ class Specialised(Checks):
                     self.rejects(src, message)
 
     def test_an_int_that_decides(self):
-        self.rejects(
-            self.module(self.CLASS, "if i > 3:\n    i = 3\nself.net = c(i, o)"),
-            "depends on the values of ints",
-        )
+        init = "if i > 3:\n    i = 3\nself.net = c(i, o)"
+        # x has the i that's given, not what it's reassigned
+        self.rejects(self.module(self.CLASS, init), "expected i = 3 if 3 < i else i, got i")
+        # one that decides which modules there are makes another class
+        init = "self.net = nn.Sequential(c(i, 4), nn.Linear(4, o)) if e > 0 else c(i, o)"
+        src = self.module("c: Type[A], e: int = 0", init)
+        self.assertEqual(report(src).errors, [])
+        self.rejects(src.replace("nn.Linear(4, o)", "nn.Linear(4, 4)"), "in M.forward[e>0]")
 
     def test_optional_ints(self):
         src = self.module("c: Type[A], h: Optional[int] = None", """
@@ -2850,6 +2856,236 @@ class SeveralDims(Checks):
                     """,
                     message,
                 )
+
+
+class Structure(Checks):
+    """Modules made of lists of different modules, whose methods are unrolled
+    (docs/42). See also tests/fuzz_unroll.py, which compares random ones with
+    torch."""
+
+    NET = """
+        from typing import Tuple
+
+        class Net(nn.Module):
+            def __init__(self, d: int, mult: Tuple[int, ...], blocks: int = 1):
+                super().__init__()
+                self.levels = len(mult)
+                self.blocks = blocks
+                self.down = nn.ModuleList()
+                last = d
+                for i in range(self.levels):
+                    level = nn.Module()
+                    level.block = nn.ModuleList()
+                    for j in range(blocks):
+                        level.block.append(nn.Linear(last, d * mult[i]))
+                        last = d * mult[i]
+                    self.down.append(level)
+                self.up = nn.ModuleList()
+                for i in reversed(range(self.levels)):
+                    level = nn.Module()
+                    level.block = nn.ModuleList()
+                    for j in range(blocks):
+                        level.block.append(nn.Linear(last + d * mult[i], d * mult[i]))
+                        last = d * mult[i]
+                    self.up.insert(0, level)
+                self.out = nn.Linear(last, d)
+
+            def forward(self, x: Float[Tensor, "b d"], k: int = 0) -> Float[Tensor, "b d"]:
+                FORWARD
+
+        def small(d: int) -> Net:
+            return Net(d, (1, 2))
+
+        def large() -> Net:
+            return Net(8, (1, 2, 2, 3), blocks=2)
+        """
+    FORWARD = """
+                hs = [x]
+                for i in range(self.levels):
+                    for j in range(self.blocks):
+                        hs.append(self.down[i].block[j](hs[-1]))
+                h = hs[-1]
+                for i in reversed(range(self.levels)):
+                    for j in range(self.blocks):
+                        h = self.up[i].block[j](torch.cat([h, hs.pop()], dim=1))
+                return self.out(h)
+"""
+
+    def net(self, forward: str) -> str:
+        body = textwrap.indent(textwrap.dedent(forward).strip("\n"), " " * 16).strip()
+        return self.NET.replace("FORWARD", body)
+
+    def test_skip_connections(self):
+        src = self.net(self.FORWARD)
+        self.assertEqual(report(src).errors, [])
+        for old, new, message in [
+            ("hs.pop()", "hs[0]", "blocks=1,mult=[1,2]].forward"),
+            ("hs.pop()", "hs.pop(0)", "only the last item can be popped yet"),
+            ("range(self.blocks):\n                        h =", "range(3):\n                        h =",
+             "`self.up[i].block[j]` is out of range"),
+            ("self.up.insert(0, level)", "self.up.append(level)", "(i=1, j=0)"),
+            ("hs = [x]", "hs = []", "is out of range: `hs` has 0 items here"),
+            ("return self.out(h)", "hs.pop()\n                hs.pop()\n                return self.out(h)",
+             "`hs.pop()` fails"),
+        ]:  # fmt: skip
+            with self.subTest(new):
+                self.assertIn(old, src)
+                self.rejects(src.replace(old, new), message)
+
+    def test_values_decide(self):
+        """It's checked for the values that the file gives."""
+        src = self.net(self.FORWARD)
+        self.rejects(src[: src.index("        def small")], "what this makes depends on")
+        self.rejects(
+            src.replace("def small(d: int)", "def small(d: int, m: int)").replace(
+                "(1, 2))", "(1, m))"
+            ),
+            "its value must be written out here",
+        )
+
+    def test_lists(self):
+        """A list's item keeps its value, whatever happens to the list."""
+        a, b = "self.down[0].block[0](x)", "self.down[1].block[0](self.down[0].block[0](x))"
+        first = "return self.up[0].block[0](torch.cat([x, xs[0]], dim=1))"  # as wide as x
+        for lines, message in [
+            (f"xs = [{a}, {b}]", None),
+            (f"xs = [{b}, {a}]", "in Net.forward"),
+            (f"xs = [{b}, {a}]\nxs = [xs[1], xs[0]]", None),
+            (f"xs = [{a}, {b}]\nxs = [xs[1], xs[0]]", "in Net.forward"),
+            (f"xs = [{b}, {a}]\nxs = xs[::-1]", None),
+            (f"xs = [{a}, {b}]\ny = xs.pop()\nxs.append(y)\nxs.pop()", None),
+            # both branches leave as many items
+            (f"xs = [{b}]\nif k > 2:\n    xs = [{a}]\nelse:\n    xs = [x]", None),
+            (f"xs = [{a}]\nif k > 2:\n    xs = [{b}]", "in Net.forward"),
+            (f"xs = [{b}]\nif k > 2:\n    xs = [{a}, x]", "isn't known here, after an `if`"),
+            # it may not run
+            (f"xs = [{b}]\nfor _ in range(k):\n    xs = [{a}]", "in Net.forward"),
+            (f"xs = [{b}]\nys = xs\nxs.append({a})\nxs = ys", "a second name"),
+            (f"xs = [{a}]\nfor y in xs:\n    xs.append(y)", "this loop changes `xs`"),
+            (f"xs = [y for y in [{a}, {b}]]", None),
+        ]:
+            src = self.net(f"{lines}\n{first}").replace(
+                "def large() -> Net:\n            return Net(8, (1, 2, 2, 3), blocks=2)", ""
+            ).replace("last + d * mult[i]", "2 * d if i == 0 else last")  # fmt: skip
+            src = src.replace(
+                "nn.Linear(2 * d if i == 0 else last, d * mult[i])", "nn.Linear(2 * d, d)"
+            )
+            with self.subTest(lines):
+                if message is None:
+                    self.assertEqual(report(src).errors, [])
+                else:
+                    self.rejects(src, message)
+
+    def test_different_modules(self):
+        src = """
+        class M(nn.Module):
+            def __init__(self, c: int):
+                super().__init__()
+                self.lateral = nn.ModuleList([nn.Linear(c * e, 7) for e in (1, 2, 4)])
+                self.last = nn.ModuleList([nn.Linear(7, 3), nn.ReLU()])
+
+            def forward(self, x: Float[Tensor, "b 2*c"]) -> Float[Tensor, "b 3"]:
+                x = self.lateral[1](x)
+                for f in self.last:
+                    x = f(x)
+                return x
+        """
+        self.assertEqual(report(src).errors, [])
+        self.rejects(src.replace("lateral[1]", "lateral[2]"), "in M.forward")
+        self.rejects(src.replace("lateral[1]", "lateral[3]"), "is out of range")
+
+    def test_pairs_and_slices(self):
+        """enumerate, zip and slices of what the caller gives."""
+        src = """
+        from typing import Tuple
+
+        class M(nn.Module):
+            def __init__(self, dims: Tuple[int, ...]):
+                super().__init__()
+                self.net = nn.ModuleList()
+                for i, (a, b) in enumerate(list(zip(dims[:-1], dims[1:]))):
+                    self.net.append(nn.Linear(a, b))
+
+            def forward(self, x: Float[Tensor, "b 3"]) -> Float[Tensor, "b 7"]:
+                for f in self.net:
+                    x = f(x)
+                return x
+
+        def make() -> M:
+            return M((3, 5, 7))
+        """
+        self.assertEqual(report(src).errors, [])
+        self.rejects(src.replace("dims[1:]", "dims[:-1]"), "in M.forward")
+        self.rejects(src.replace("(3, 5, 7)", "(3, 7, 5)"), "in M.forward")
+
+    def test_optional_sizes(self):
+        """{self.o} is one size in each class."""
+        src = """
+        class M(nn.Module):
+            def __init__(self, i: int, o: Optional[int] = None, twice: bool = False):
+                super().__init__()
+                o = i if o is None else o
+                self.o = 2 * o if twice else o
+                self.net = nn.Linear(i, self.o)
+
+            def forward(self, x: Float[Tensor, "b i"]) -> Float[Tensor, "b {self.o}"]:
+                return self.net(x)
+
+        class N(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.one = M(3)
+                self.two = M(3, 5, twice=True)
+
+            def forward(self, x: Float[Tensor, "b 3"]) -> Float[Tensor, "b 10"]:
+                return self.two(self.one(x))
+        """
+        src = "from typing import Optional\n" + textwrap.dedent(src)
+        self.assertEqual(report(src).errors, [])
+        self.rejects(src.replace("b 10", "b 5"), "in N.forward")
+
+    def test_asserted_not_none(self):
+        src = """
+        from typing import Optional
+
+        def f(x: Float[Tensor, "b"], t: Optional[Float[Tensor, "b"]] = None) -> Float[Tensor, "b"]:
+            assert t is not None
+            return x + t
+
+        def g(x: Float[Tensor, "b"]) -> Float[Tensor, "b"]:
+            return f(x, x)
+        """
+        self.assertEqual(report(src).errors, [])
+        self.rejects(src.replace("f(x, x)", "f(x)"), "`t` is None here, and `f` always raises then")
+        # it's needed for what comes before the assert too
+        early = src.replace("assert t is not None", "x = x + t\n            assert t is not None")
+        self.assertEqual(report(early).errors, [])
+
+    def test_whole_floats(self):
+        for scale, message in [("2.0", None), ("2", None), ("2.5", "must be a whole number")]:
+            src = f"""
+            def f(x: Float[Tensor, "b c h w"]) -> Float[Tensor, "b c 2*h 2*w"]:
+                return F.interpolate(x, scale_factor={scale}, mode="nearest")
+            """
+            with self.subTest(scale):
+                if message is None:
+                    self.assertEqual(report(src).errors, [])
+                else:
+                    self.rejects(src, message)
+
+    def test_inferred_facts_agree(self):
+        """After an assert that e is 0, e >= 1 isn't inferred to prove what
+        needs c >= 1."""
+        src = """
+        def f(x: Float[Tensor, "b c h w"], e: int) -> Float[Tensor, "b h w"]:
+            assert e == 0
+            return x.amax(1)
+
+        def g(x: Float[Tensor, "b c h w"]) -> Float[Tensor, "b h w"]:
+            assert x.shape[1] >= 1
+            return f(x, 0)
+        """
+        self.assertEqual(report(src).errors, [])
 
 
 class OptionalLayers(Checks):
@@ -3241,7 +3477,11 @@ class Unsound(Checks):
             ('x: Float[Tensor, "n"]', "x.flatten(1)", "rank(A) = 0 >= 1"),
             ('x: Float[Tensor, "n 0"]', "x.argmax(-1)", "A[dim] = 0 >= 1"),
             ('x: Float[Tensor, "n 0"]', "x.amax(-1)", "A[dim] = 0 >= 1"),
-            ('x: Float[Tensor, "b 3 1 1"]', "F.max_pool2d(x, 2)", "kernel_size = 2 <= h = 1"),
+            (
+                'x: Float[Tensor, "b 3 1 1"]',
+                "F.max_pool2d(x, 2)",
+                "kernel_size = 2 <= h + (2 * padding) = 1",
+            ),
             ('x: Float[Tensor, "8 8"]', "F.max_pool2d(x, 2)", "No overload"),
             ('x: Float[Tensor, "a b c 8 8"]', "F.avg_pool2d(x, 2)", "No overload"),
             (

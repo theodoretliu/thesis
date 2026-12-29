@@ -944,7 +944,7 @@ def checkFn (g : Guess κ) (inst : Nat → κ → Option Sig) (s : Sig) (body : 
     Except String (List Obl) := do
   let c := s.entryC
   check c.distinct "scope"
-  let (o, _) ← flow ⟨g, inst, s.exitC, s.n⟩ 1000 c.learn body hs
+  let (o, _) ← flow ⟨g, inst, s.exitC, s.n⟩ 10000 c.learn body hs
   check (o.norm.isEmpty && o.brk.isEmpty && o.cont.isEmpty) "the end of the body can be reached"
   return o.obls
 

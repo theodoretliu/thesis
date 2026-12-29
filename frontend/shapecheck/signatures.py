@@ -90,6 +90,7 @@ class Param:
     pair: bool = False
     same_as: str | None = None  # stubs: the parameter whose value is the default
     strings: list[str] | None = None  # stubs: it takes one of these, and isn't passed
+    whole: bool = False  # stubs: int | float, for a number that has to be whole here
 
 
 @dataclass
@@ -534,6 +535,9 @@ def build_signature(
             # None here: not a parameter of this signature, so its shape binds nothing
             params.append(Param(arg.arg, arg.arg, kind, default_value, False, optional))
             continue
+        whole = stub and ann is not None and ast.unparse(ann) == "int | float"
+        if whole:
+            ann = ann.left
         elts = tuple_elements(ann) if stub else None
         if elts is not None:
             # tensors: tuple[T, U] is an array parameter for each
@@ -562,6 +566,7 @@ def build_signature(
                 optional=optional,
                 witness=witness,
                 same_as=same_as,
+                whole=whole,
             )
         )
         ir_params.append([name, typ])

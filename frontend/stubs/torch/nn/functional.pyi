@@ -89,17 +89,25 @@ def cross_entropy(
 
 # stride defaults to the kernel size. a batch may be empty, but nothing else
 @overload
-def max_pool2d(input: Shaped[Tensor, "c h w"], kernel_size: int) -> Shaped[Tensor, "c h//kernel_size w//kernel_size"]:
-    assert c >= 1 and kernel_size >= 1 and kernel_size <= h and kernel_size <= w
+def max_pool2d(input: Shaped[Tensor, "c h w"], kernel_size: int, stride: int = kernel_size, padding: int = 0) -> Shaped[Tensor, "c (h+2*padding-kernel_size)//stride+1 (w+2*padding-kernel_size)//stride+1"]:
+    assert c >= 1 and h >= 1 and w >= 1 and kernel_size >= 1 and stride >= 1
+    assert 0 <= padding and 2 * padding <= kernel_size
+    assert kernel_size <= h + 2 * padding and kernel_size <= w + 2 * padding
 @overload
-def max_pool2d(input: Shaped[Tensor, "n c h w"], kernel_size: int) -> Shaped[Tensor, "n c h//kernel_size w//kernel_size"]:
-    assert c >= 1 and kernel_size >= 1 and kernel_size <= h and kernel_size <= w
+def max_pool2d(input: Shaped[Tensor, "n c h w"], kernel_size: int, stride: int = kernel_size, padding: int = 0) -> Shaped[Tensor, "n c (h+2*padding-kernel_size)//stride+1 (w+2*padding-kernel_size)//stride+1"]:
+    assert c >= 1 and h >= 1 and w >= 1 and kernel_size >= 1 and stride >= 1
+    assert 0 <= padding and 2 * padding <= kernel_size
+    assert kernel_size <= h + 2 * padding and kernel_size <= w + 2 * padding
 @overload
-def avg_pool2d(input: Shaped[Tensor, "c h w"], kernel_size: int) -> Shaped[Tensor, "c h//kernel_size w//kernel_size"]:
-    assert c >= 1 and kernel_size >= 1 and kernel_size <= h and kernel_size <= w
+def avg_pool2d(input: Shaped[Tensor, "c h w"], kernel_size: int, stride: int = kernel_size, padding: int = 0) -> Shaped[Tensor, "c (h+2*padding-kernel_size)//stride+1 (w+2*padding-kernel_size)//stride+1"]:
+    assert c >= 1 and h >= 1 and w >= 1 and kernel_size >= 1 and stride >= 1
+    assert 0 <= padding and 2 * padding <= kernel_size
+    assert kernel_size <= h + 2 * padding and kernel_size <= w + 2 * padding
 @overload
-def avg_pool2d(input: Shaped[Tensor, "n c h w"], kernel_size: int) -> Shaped[Tensor, "n c h//kernel_size w//kernel_size"]:
-    assert c >= 1 and kernel_size >= 1 and kernel_size <= h and kernel_size <= w
+def avg_pool2d(input: Shaped[Tensor, "n c h w"], kernel_size: int, stride: int = kernel_size, padding: int = 0) -> Shaped[Tensor, "n c (h+2*padding-kernel_size)//stride+1 (w+2*padding-kernel_size)//stride+1"]:
+    assert c >= 1 and h >= 1 and w >= 1 and kernel_size >= 1 and stride >= 1
+    assert 0 <= padding and 2 * padding <= kernel_size
+    assert kernel_size <= h + 2 * padding and kernel_size <= w + 2 * padding
 
 def elu(input: Shaped[Tensor, "*A"], alpha: float = 1.0) -> Shaped[Tensor, "*A"]: ...
 def selu(input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
@@ -161,7 +169,7 @@ def binary_cross_entropy_with_logits(input: Shaped[Tensor, "*A"], target: Shaped
 def interpolate(input: Shaped[Tensor, "b c h w"], size: int | tuple[int, int], *, mode: Literal["nearest", "nearest-exact", "bilinear", "bicubic", "area"] = "nearest") -> Shaped[Tensor, "b c size_h size_w"]:
     assert b >= 0 and c >= 1 and h >= 1 and w >= 1 and size_h >= 1 and size_w >= 1
 @overload
-def interpolate(input: Shaped[Tensor, "b c h w"], *, scale_factor: int, mode: Literal["nearest", "nearest-exact", "bilinear", "bicubic", "area"] = "nearest") -> Shaped[Tensor, "b c h*scale_factor w*scale_factor"]:
+def interpolate(input: Shaped[Tensor, "b c h w"], *, scale_factor: int | float, mode: Literal["nearest", "nearest-exact", "bilinear", "bicubic", "area"] = "nearest") -> Shaped[Tensor, "b c h*scale_factor w*scale_factor"]:
     assert c >= 1 and h >= 1 and w >= 1 and scale_factor >= 1
 @overload
 def adaptive_avg_pool2d(input: Shaped[Tensor, "b c h w"], output_size: int | tuple[int, int]) -> Shaped[Tensor, "b c output_size_h output_size_w"]:

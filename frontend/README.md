@@ -278,6 +278,10 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
   (`downsample: Optional[Callable[[Float[Tensor, "b i"]], Float[Tensor, "b o"]]]`), a list of ints or bools, and
   flags, and may build modules in a method that changes `self`. It's checked for each of the choices, as classes like
   `ResNet[block=A]`. See [docs/36-resnet.md](../docs/36-resnet.md).
+- Lists may hold different modules, `nn.Module()` may hold others, and `forward` may keep a list of arrays that it
+  appends to and pops from, as a U-Net does. If how many there are depends on a parameter, like `mults:
+  Tuple[int, ...]`, the class is checked for the values that the file gives it, e.g. in `def small() -> UNet: return
+  UNet(64, (1, 2))`. See [docs/42-structure.md](../docs/42-structure.md).
 
 Elsewhere, modules can't be stored in locals yet, and an annotation can't name a module parameter's
 dims. Only direct subclasses of `nn.Module` are checked. See [docs/14-modules.md](../docs/14-modules.md),
@@ -477,6 +481,11 @@ The shipped stubs cover common torch functions, `Tensor` methods, `torch.nn.func
 itself as `target`. `torch.dtype` and `torch.device` are kinds of values, with the dtypes as constants, and
 the creation functions take `dtype` and `device`. `nn.ModuleList` and `nn.ModuleDict` have no stubs; the
 frontend handles them. A call with no stub is an error, never an unknown shape.
+
+`tests/fuzz_cases.py` and `tests/fuzz_unroll.py` compare the checker's answers for
+random modules with torch's: the first for layers that depend on settings, the
+second for lists of different modules. Run them after changing `conditions.py`,
+`specialise.py` or `unroll.py`.
 
 `tests/fuzz_stubs.py` compares the stubs with torch on random calls. Run it after
 changing one (it needs torch, so `unittest` leaves it out):

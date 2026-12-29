@@ -36,8 +36,6 @@ Now a comparison of ints that are fixed once a module is made splits a method in
 
 ## Limitations
 
-- A specialised class, whose constructor takes classes or lists ([docs/36](36-resnet.md)), still needs to know which
-  modules it makes: `if se_ratio != 0:` there is an error.
-- An annotation can't depend on a condition: neither `{self.width}`, for `self.width = c.emb if c.emb != 0 else c.dim`, nor a size
-  that depends on whether an `Optional` setting is `None`.
+- An annotation can't depend on a condition on an int, like `{self.width}` for `self.width = c.emb if c.emb != 0 else c.dim`.
+  One that depends on whether a setting is `None` can, since [docs/42](42-structure.md).
 - The conditions count towards the 4 flags that a function may test.

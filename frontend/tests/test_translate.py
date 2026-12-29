@@ -1708,7 +1708,6 @@ class Loops(unittest.TestCase):
             ),
             (["return self.layers(x)"], "`self.layers` isn't a module"),
             (["return torch.relu(self.layers)"], "`self.layers` is an nn.ModuleList"),
-            (["for layer in self.lit:", "    pass", "return x"], "must be built as"),
         ]:
             body = "\n        ".join(lines)
             with self.subTest(body):
@@ -1728,7 +1727,6 @@ class C(nn.Module):
     def __init__(self, n: int, d: int):
         super().__init__()
         self.layers = nn.ModuleList([L(d) for _ in range(n)])
-        self.lit = nn.ModuleList([L(d), L(d)])
 
     def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
         {body}

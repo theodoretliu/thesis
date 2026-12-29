@@ -1296,9 +1296,13 @@ let facts_for (e : Z3.Expr.expr) : (Z3.Expr.expr * constr) list option =
   if Z3utils.prove e then Some []
   else
     Option.bind !inference (fun inf ->
+        (* one that contradicts what's known would prove anything, like
+           n >= 1 after an assert that n == 0 *)
         let open_facts =
           List.filter
-            (fun (_, c) -> not (List.mem c inf.inferred))
+            (fun (f, c) ->
+              (not (List.mem c inf.inferred))
+              && not (Z3utils.prove (Z3.Boolean.mk_not Z3utils.ctx f)))
             inf.candidates
         in
         let suffice facts =
@@ -2051,8 +2055,8 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
             | Error _ -> false
           in
           match c with
-          | Le (a, Id _) -> is [ 0; 1 ] a
-          | Lt (a, Id _) -> is [ 0 ] a
+          | Le (a, (Id _ | Prod _)) -> is [ 0; 1 ] a
+          | Lt (a, (Id _ | Prod _)) -> is [ 0 ] a
           | _ -> false
         in
         List.iter
@@ -3630,8 +3634,8 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             None
         | Raise -> None
         | Never message ->
+            (* no Dead step: what precedes it, like an assert, may be why *)
             if satisfiable () then here (fun () -> raise (TypeError message));
-            Derivation.note Dead;
             None
         | Break names ->
             !on_break

@@ -244,7 +244,7 @@ class ConvTranspose2d(Module):
         assert (w - 1) * stride - 2 * padding + kernel_size + output_padding >= 1
 
 class Upsample(Module):
-    def __init__(self, *, scale_factor: int, mode: Literal["nearest", "bilinear", "bicubic"] = "nearest") -> None:
+    def __init__(self, *, scale_factor: int | float, mode: Literal["nearest", "bilinear", "bicubic"] = "nearest") -> None:
         assert scale_factor >= 1
     def forward(self, input: Shaped[Tensor, "b c h w"]) -> Shaped[Tensor, "b c h*scale_factor w*scale_factor"]:
         assert c >= 1 and h >= 1 and w >= 1

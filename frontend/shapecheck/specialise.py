@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Union
 
+from . import conditions
 from .signatures import FrontendError, is_none, last_name, optional_inner
 
 if TYPE_CHECKING:
@@ -35,6 +37,7 @@ MAX_SPECIALISATIONS = 64
 # a loop over a constant range is unrolled, if its iterations differ, up to
 MAX_UNROLLED = 64
 SEQUENTIAL = "torch.nn.Sequential"
+MODULE_LIST, MODULE = "torch.nn.ModuleList", "torch.nn.Module"
 # loops over these only see modules and parameters that exist already
 WALKS = {"modules", "named_modules", "children", "parameters", "named_parameters"}
 
@@ -79,7 +82,33 @@ class MethodValue:
     fn: ast.FunctionDef
 
 
-Value = Union[ast.expr, ClassValue, ListValue, ListParam, FunctionParam, MethodValue]
+@dataclass(eq=False)
+class Modules:
+    """An nn.ModuleList. It's changed in place, like Python's, so what's made
+    of it sees what's appended later."""
+
+    items: list[Any]
+
+
+@dataclass(eq=False)
+class Space:
+    """nn.Module(), which only holds the modules it's assigned."""
+
+    attrs: dict[str, Any]
+
+
+Value = Union[
+    ast.expr, ClassValue, ListValue, ListParam, FunctionParam, MethodValue, Modules, Space
+]
+
+
+@dataclass(eq=False)
+class Kept:
+    """An `if` that stays one, and what each branch makes, as in Run.out."""
+
+    test: ast.expr
+    body: list[tuple[str | None, Any, ast.stmt]]
+    orelse: list[tuple[str | None, Any, ast.stmt]]
 
 
 class NeedChoice(Exception):
@@ -88,6 +117,15 @@ class NeedChoice(Exception):
     def __init__(self, key: str, options: list[str]):
         super().__init__(key)
         self.key, self.options = key, options
+
+
+class NeedValue(Exception):
+    """What __init__ makes depends on the values of these parameters, so it's
+    run for those that each caller gives."""
+
+    def __init__(self, names: list[str]):
+        super().__init__(", ".join(names))
+        self.names = names
 
 
 class Raises(Exception):
@@ -111,6 +149,11 @@ class Leaf:
     lengths: dict[str, tuple[int, bool]] = field(default_factory=dict)
     raises: Raises | None = None
     name: str = ""
+    conditions: dict[str, bool] = field(default_factory=dict)  # what it's chosen for
+    # the attributes that methods can be run on: numbers, lists of them, and
+    # modules, each by the name of the attribute that it's assigned to
+    statics: dict[str, Any] = field(default_factory=dict)
+    fixed: dict[str, Value] = field(default_factory=dict)  # by parameter
 
     def key(self) -> str:
         """The same for runs that a call needn't tell apart."""
@@ -160,10 +203,17 @@ class Generic:
     # the methods that __init__ runs, whose statements are in its body
     inlined: set[str] = field(default_factory=set)
     leaves: list[Leaf] = field(default_factory=list)
+    # the parameters that decide the sizes in its methods' annotations
+    sizes: list[str] = field(default_factory=list)
+    # the conditions on ints that decide what it makes, by their keys
+    tests: dict[str, ast.expr] = field(default_factory=dict)
+    # what running it for some parameters' values, written out, gave: the
+    # runs, or more parameters whose values it needs
+    fixed: dict[tuple[tuple[str, str], ...], Node | Leaf | list[str]] = field(default_factory=dict)
 
     def raising(self) -> list[Leaf]:
         """The runs that always raise."""
-        out, todo = [], [self.tree]
+        out, todo = [], [self.tree, *(t for t in self.fixed.values() if not isinstance(t, list))]
         while todo:
             t = todo.pop(0)
             if isinstance(t, Node):
@@ -179,11 +229,12 @@ CONTAINERS = {"List", "list", "Sequence", "Tuple", "tuple"}
 
 class Specialiser:
     def __init__(self, t: Translator, tree: ast.Module):
-        self.t = t
+        self.t, self.tree = t, tree
         self.generics: dict[str, Generic] = {}
         self.names: set[str] = set()  # the specialisations
         # self.x = an nn.Sequential made here, whatever the file imports
         t.aliases["(Sequential)"] = SEQUENTIAL
+        t.aliases["(ModuleList)"] = MODULE_LIST
         self.classes = {
             n.name: n for n in tree.body if isinstance(n, ast.ClassDef) and t.is_module_def(n)
         }
@@ -217,11 +268,17 @@ class Specialiser:
             class_constants(node, self.t.assigned_attributes),
             methods,
         )
+        g.sizes = self.sizes_depend(g)
         if any(p.kind != "plain" for p in params):
+            return g
+        if g.sizes:
             return g
         for n in ast.walk(init):
             if not isinstance(n, ast.Call):
                 continue
+            q = self.t.qualname(n.func)
+            if q == MODULE or (q == MODULE_LIST and n.args and isinstance(n.args[0], ast.List)):
+                return g  # its methods are run on what it makes
             if any(isinstance(x, ast.Starred) and isinstance(x.value, ast.Name) for x in n.args):
                 if self.t.qualname(n.func) == SEQUENTIAL:
                     return g
@@ -229,6 +286,52 @@ class Specialiser:
             if called is not None and self.makes(g, called):
                 return g
         return None
+
+    def sizes_depend(self, g: Generic) -> list[str]:
+        """The parameters that decide a size that a method's annotation has:
+        for {self.width}, those that may be None and the bools that the
+        attribute depends on. A signature states one size, so there's another
+        class for each choice of them."""
+        read = set()
+        for m in g.methods.values():
+            params = [a.annotation for a in ast.walk(m.args) if isinstance(a, ast.arg)]
+            for ann in [m.returns, *params]:
+                for c in ast.walk(ann) if ann is not None else ():
+                    if isinstance(c, ast.Constant) and isinstance(c.value, str):
+                        read |= set(re.findall(r"\{[^}]*\bself\.(\w+)", c.value))
+        if not read:
+            return []
+        # what each name depends on, directly or through what it's assigned
+        on: dict[str, set[str]] = {
+            p.arg.arg: {p.arg.arg}
+            for p in g.params
+            if p.kind == "plain"
+            and p.arg.annotation is not None
+            and (p.optional or last_name(p.arg.annotation) == "bool")
+        }
+
+        def names(e: ast.AST) -> set[str]:
+            return {n.id for n in ast.walk(e) if isinstance(n, ast.Name)} | {
+                f"self.{n.attr}" for n in ast.walk(e) if isinstance(n, ast.Attribute)
+            }
+
+        def under(e: ast.AST) -> set[str]:
+            return set().union(*(on.get(n, ()) for n in names(e)))
+
+        def visit(stmts: list[ast.stmt], tests: set[str]) -> None:
+            for s in stmts:
+                if isinstance(s, ast.If):
+                    visit(s.body, tests | under(s.test))
+                    visit(s.orelse, tests | under(s.test))
+                elif isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None:
+                    found = tests | under(s.value)
+                    for t in s.targets if isinstance(s, ast.Assign) else [s.target]:
+                        for n in names(t) - {g.self_name}:
+                            on[n] = on.get(n, set()) | found
+
+        visit(g.init.body, set())
+        found = set().union(*(on.get(f"self.{a}", ()) for a in read))
+        return [p.arg.arg for p in g.params if p.arg.arg in found]
 
     def param(self, arg: ast.arg, default: ast.expr | None) -> Param:
         ann = arg.annotation
@@ -307,27 +410,62 @@ class Specialiser:
 
     # ---- running __init__ for every choice ----
 
-    def run(self, g: Generic, e: ast.AST) -> Node | Leaf:
+    def run(
+        self, g: Generic, e: ast.AST, given: Callable[[str], Value] | None = None
+    ) -> Node | Leaf | None:
+        """The runs of g's __init__. If they need the values of parameters,
+        they're for what given gives, and None without it."""
         if g.tree is not None:
             return g.tree
+        if () not in g.fixed:
+            try:
+                return self.run_for(g, e, {})
+            except NeedValue as need:
+                g.fixed[()] = need.names
+        fixed: dict[str, Value] = {}
+        key: tuple[tuple[str, str], ...] = ()
+        while isinstance(found := g.fixed[key], list):
+            if given is None:
+                return None
+            fixed.update({n: given(n) for n in found})
+            key = tuple((n, show(v)) for n, v in fixed.items())
+            if key not in g.fixed:
+                try:
+                    g.fixed[key] = self.run_for(g, e, fixed)
+                except NeedValue as need:
+                    g.fixed[key] = need.names
+                except FrontendError as err:
+                    if g.error is not err:
+                        raise
+                    self.t.unroll_errors.append((f"{g.node.name}.__init__", err))
+                    raise self.unknown(g, e) from None
+        return found
+
+    def unknown(self, g: Generic, e: ast.AST) -> FrontendError:
+        return FrontendError(f"what `{g.node.name}.__init__` makes isn't known (see its error)", e)
+
+    def run_for(self, g: Generic, e: ast.AST, fixed: dict[str, Value]) -> Node | Leaf:
         name = g.node.name
         if g.error is not None:
-            raise FrontendError(f"what `{name}.__init__` makes isn't known (see its error)", e)
+            raise self.unknown(g, e)
         if g.running:
             raise FrontendError(f"`{name}` is made of itself", e)
         g.running = True
         try:
-            tree = self.explore(g, {}, [0])
+            tree = self.explore(g, {}, [0], fixed)
         except FrontendError as err:
             g.error = err
             raise
         finally:
             g.running = False
-        self.label(g, tree, {}, {})
-        g.tree = tree
+        self.label(g, tree, {}, {}, [f"{n}={show(v)}" for n, v in fixed.items()])
+        if not fixed:
+            g.tree = tree
         return tree
 
-    def explore(self, g: Generic, choices: dict[str, str], count: list[int]) -> Node | Leaf:
+    def explore(
+        self, g: Generic, choices: dict[str, str], count: list[int], fixed: dict[str, Value]
+    ) -> Node | Leaf:
         try:
             count[0] += 1
             if count[0] > 4 * MAX_SPECIALISATIONS:
@@ -336,11 +474,11 @@ class Specialiser:
                     f"{MAX_SPECIALISATIONS} are checked",
                     g.init,
                 )
-            return Run(self, g, choices).leaf()
+            return Run(self, g, choices, fixed).leaf()
         except NeedChoice as need:
             key, names = need.key, need.options
         assert key not in choices
-        options = {o: self.explore(g, {**choices, key: o}, count) for o in names}
+        options = {o: self.explore(g, {**choices, key: o}, count, fixed) for o in names}
         # a choice that makes no difference, like None for a class that __init__
         # then replaces by its default
         trees = list(options.values())
@@ -349,14 +487,19 @@ class Specialiser:
         return Node(key, options)
 
     def label(
-        self, g: Generic, t: Node | Leaf, path: dict[str, str], known: dict[str, Leaf]
+        self,
+        g: Generic,
+        t: Node | Leaf,
+        path: dict[str, str],
+        known: dict[str, Leaf],
+        fixed: list[str],
     ) -> None:
         """Name each class that's left, like ResNet[block=Bottleneck]."""
         if isinstance(t, Node):
             for o, child in t.options.items():
-                self.label(g, child, {**path, t.choice: o}, known)
+                self.label(g, child, {**path, t.choice: o}, known, fixed)
             return
-        parts = []
+        parts = list(fixed)
         for p in g.params:
             n = p.arg.arg
             entries = {int(k[len(n) + 1 : -1]): o for k, o in path.items() if k.startswith(n + "[")}
@@ -365,6 +508,7 @@ class Specialiser:
                 parts.append(f"{n}=[{','.join(shown)}]")
             elif n in path:
                 parts.append(f"{n}={path[n]}")
+        parts += [conditions.label(k, o == "True") for k, o in path.items() if k in g.tests]
         t.name = f"{g.node.name}[{','.join(parts)}]" if parts else g.node.name
         if t.raises is not None:
             return
@@ -382,9 +526,19 @@ class Specialiser:
         """A call to g's class with these arguments, as one to the
         specialisation that they select."""
         name = g.node.name
-        tree = self.run(g, call)
+        tree = self.run(g, call, lambda p: caller.constant(env[p], p, name, call))
 
         def static(key: str) -> str:
+            if key in g.tests:
+                given = {}
+                for n in ast.walk(g.tests[key]):
+                    if isinstance(n, ast.Name):
+                        base, _, i = n.id.partition("[")
+                        v = self.item(env[base], int(i[:-1]), base, call) if i else env[base]
+                        given[n.id] = expr_of(v, call)
+                test = replace_names(g.tests[key], given)
+                holds = truth(test)
+                return str(caller.decide(test, name, call) if holds is None else holds)
             p = next((p for p in g.params if key == p.arg.arg), None)
             if p is None:
                 # an entry of a list of bools
@@ -427,7 +581,7 @@ class Specialiser:
             given[arg.arg] = expr_of(v, call)
         # its asserts, and each `if ...: raise`, with these arguments
         for s in tree.body:
-            if isinstance(s, (ast.If, ast.Assert)):
+            if is_need(s):
                 test = replace_names(s.test, given)
                 holds = truth(test)
                 if holds is isinstance(s, ast.If):
@@ -498,8 +652,65 @@ class Specialiser:
                 for s in g.node.body
                 if not (isinstance(s, ast.FunctionDef) and s.name in g.inlined)
             ]
+            if any(isinstance(v, (Modules, Space)) for v in leaf.statics.values()):
+                node.body = [
+                    self.unrolled(g, leaf, s) if isinstance(s, ast.FunctionDef) else s
+                    for s in node.body
+                ]
             out.append(node)
         return out
+
+    def changed(self, g: Generic) -> set[str]:
+        """The attributes that are assigned after g's __init__, or by name in
+        what isn't a method of the class that has them."""
+        out = set()
+        for node in self.tree.body:
+            methods = [
+                m
+                for m in (node.body if isinstance(node, ast.ClassDef) else [])
+                if isinstance(m, ast.FunctionDef) and (m.args.posonlyargs + m.args.args)
+            ]
+            own = {}  # what's assigned to self, in a class that isn't g's
+            for m in methods:
+                me = (m.args.posonlyargs + m.args.args)[0].arg
+                for n in ast.walk(m):
+                    if isinstance(n, ast.Attribute) and node is not g.node:
+                        if isinstance(n.value, ast.Name) and n.value.id == me:
+                            own[id(n)] = n
+            made = {
+                id(n)
+                for m in methods
+                if node is g.node and (m.name == "__init__" or m.name in g.inlined)
+                for n in ast.walk(m)
+            }
+            out |= {
+                n.attr
+                for n in ast.walk(node)
+                if isinstance(n, ast.Attribute)
+                and isinstance(n.ctx, (ast.Store, ast.Del))
+                and id(n) not in made
+                and id(n) not in own
+            }
+        return out
+
+    def unrolled(self, g: Generic, leaf: Leaf, fn: ast.FunctionDef) -> ast.FunctionDef:
+        """A method, run on the modules that leaf made."""
+        if fn.name == "__init__" or fn.decorator_list and not fn.args.args:
+            return fn
+        from .unroll import Unroller
+
+        # an attribute that something else assigns isn't what __init__ left
+        changed = self.changed(g)
+        statics = {k: v for k, v in leaf.statics.items() if k not in changed}
+        try:
+            return Unroller(self.t, statics).method(fn)
+        except FrontendError as err:
+            name = f"{leaf.name}.{fn.name}"
+            self.t.unroll_errors.append((name, err))
+            # what calls it relies on its signature; it's an error already
+            failed = copy.copy(fn)
+            failed.body = [at(ast.Raise(None, None), fn.body[0])]
+            return failed
 
     def rewrite(self, fn: ast.FunctionDef) -> ast.FunctionDef:
         """fn, with its calls to generic classes as calls to specialisations."""
@@ -536,10 +747,70 @@ class Evaluator:
     def __init__(self, sp: Specialiser):
         self.sp = sp
         self.env: dict[str, Value] = {}
+        self.loose: set[str] = set()  # loops' variables that stand for themselves
 
     def ask(self, name: str) -> str:
         """The caller's choice for a bool that it doesn't know."""
         raise FrontendError(f"`{name}` must be True or False here, for what it's passed to")
+
+    def paired(self, e: ast.expr) -> list[Value] | None:
+        """The items of an enumerate(...) or a zip(...), if e is one, perhaps
+        in a reversed(list(...))."""
+        if not (isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and not e.keywords):
+            return None
+        name = e.func.id
+        if name in self.env or not e.args:
+            return None
+        if name in ("reversed", "list", "tuple") and len(e.args) == 1:
+            items = self.paired(e.args[0])
+            return items if items is None or name != "reversed" else items[::-1]
+        if name not in ("enumerate", "zip") or (name == "enumerate" and len(e.args) != 1):
+            return None
+        parts = []
+        for x in e.args:
+            inner = self.paired(x)
+            if inner is not None:
+                parts.append(inner)
+                continue
+            v = self.eval(x)
+            if isinstance(v, ListParam):
+                self.needs([v])
+            if isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "range":
+                bounds = [number_of(a) for a in v.args]
+                if any(type(b) is not int for b in bounds):
+                    self.needs(v.args)
+                    return None
+                v = ListValue([at(ast.Constant(i), x) for i in range(*bounds)])
+            items = v.elts if isinstance(v, ast.Tuple) else getattr(v, "items", None)
+            if not isinstance(items, list) or any(isinstance(i, ast.Starred) for i in items):
+                return None
+            parts.append(items)
+        if name == "enumerate":
+            return [ListValue([at(ast.Constant(i), e), x]) for i, x in enumerate(parts[0])]
+        return [ListValue(list(xs)) for xs in zip(*parts)]
+
+    def constant(self, v: Value, p: str, name: str, e: ast.AST) -> Value:
+        """The value given to a parameter p, which has to be known, since what
+        the class called name makes depends on it."""
+        items = v.elts if isinstance(v, ast.Tuple) else v.items if isinstance(v, ListValue) else [v]
+        if all(isinstance(x, ast.Constant) or number_of(x) is not None for x in items):
+            return v if items == [v] else ListValue(list(items))
+        self.needs(items)
+        raise FrontendError(
+            f"what `{name}` is made of depends on `{p}`, so its value must be written out here", e
+        )
+
+    def needs(self, values: list[Any]) -> None:
+        """Ask for the values of the parameters in some that must be known."""
+
+    def decide(self, test: ast.expr, name: str, e: ast.AST) -> bool:
+        """The caller's choice for a test of ints that decides what the class
+        called name makes."""
+        raise FrontendError(
+            f"whether `{ast.unparse(test)}` decides what `{name}` is made of, so it must be "
+            "known here",
+            e,
+        )
 
     def attribute(self, e: ast.Attribute) -> Value | None:
         return None
@@ -562,7 +833,20 @@ class Evaluator:
             return self.eval_attribute(e)
         if isinstance(e, ast.Subscript):
             v = self.eval(e.value)
+            if isinstance(e.slice, ast.Slice):
+                return self.eval_slice(v, e)
             i = self.eval(e.slice)
+            if isinstance(v, ast.Tuple) and all(isinstance(x, ast.Constant) for x in v.elts):
+                v = ListValue(list(v.elts))
+            if isinstance(v, Modules):
+                v = ListValue(v.items)
+            if isinstance(v, (ListParam, ListValue)) and isinstance(i, ast.expr):
+                n = number_of(i)
+                if n is None:
+                    self.needs([i])
+                elif type(n) is int and n < 0 and isinstance(v, ListValue):
+                    if not any(isinstance(x, ast.Starred) for x in v.items):
+                        i = at(ast.Constant(n + len(v.items)), e)
             if isinstance(v, (ListParam, ListValue)):
                 if not (isinstance(i, ast.Constant) and type(i.value) is int and i.value >= 0):
                     raise FrontendError(
@@ -585,7 +869,21 @@ class Evaluator:
         if isinstance(e, ast.UnaryOp):
             return fold(at(ast.UnaryOp(e.op, self.expr(e.operand)), e))
         if isinstance(e, ast.BinOp):
-            return fold(at(ast.BinOp(self.expr(e.left), e.op, self.expr(e.right)), e))
+            left, right = self.eval(e.left), self.eval(e.right)
+            lists = (ListValue, ListParam, ast.Tuple)
+            if isinstance(e.op, ast.Add) and any(isinstance(v, lists) for v in (left, right)):
+                parts = [
+                    v.items if isinstance(v, ListValue) else v.elts
+                    for v in (left, right)
+                    if isinstance(v, (ListValue, ast.Tuple))
+                ]
+                if len(parts) == 2:
+                    items = [*parts[0], *parts[1]]
+                    if any(isinstance(v, ast.Tuple) for v in (left, right)):
+                        return at(ast.Tuple(items, ast.Load()), e)
+                    return ListValue(items)
+                self.needs([left, right])
+            return fold(at(ast.BinOp(expr_of(left, e), e.op, expr_of(right, e)), e))
         if isinstance(e, ast.BoolOp):
             # the value is one of the operands: the first that decides it, or
             # the last
@@ -629,6 +927,10 @@ class Evaluator:
         if found is not None:
             return found
         v = self.eval(e.value)
+        if isinstance(v, Space):
+            if e.attr not in v.attrs:
+                raise FrontendError(f"`{ast.unparse(e)}` isn't assigned yet", e)
+            return v.attrs[e.attr]
         if isinstance(v, ClassValue):
             node = self.sp.classes.get(v.name)
             if node is not None:
@@ -641,8 +943,34 @@ class Evaluator:
         whole = self.sp.class_value(e)
         return whole or at(ast.Attribute(expr_of(v, e), e.attr, ast.Load()), e)
 
+    def eval_slice(self, v: Value, e: ast.Subscript) -> Value:
+        """v[a:b:c], of a list or tuple whose items are known."""
+        items = v.elts if isinstance(v, ast.Tuple) else getattr(v, "items", None)
+        if isinstance(v, ListParam):
+            self.needs([v])
+        given = [e.slice.lower, e.slice.upper, e.slice.step]
+        values = [None if x is None else self.expr(x) for x in given]
+        parts = [number_of(x) for x in values]
+        known = isinstance(items, list) and not any(isinstance(x, ast.Starred) for x in items)
+        if known:
+            self.needs([x for x in values if x is not None])
+        if not known or any(type(p) is not int for p, x in zip(parts, given) if x is not None):
+            raise FrontendError(f"which items `{ast.unparse(e)}` has isn't known here", e)
+        part = items[slice(*parts)]
+        if isinstance(v, ast.Tuple):
+            return at(ast.Tuple(part, ast.Load()), e)
+        return type(v)(part)
+
     def eval_compare(self, e: ast.Compare) -> Value:
         values = [self.eval(x) for x in [e.left, *e.comparators]]
+        if len(e.ops) == 1 and isinstance(e.ops[0], (ast.In, ast.NotIn)):
+            x, xs = values
+            items = xs.elts if isinstance(xs, (ast.Tuple, ast.List)) else None
+            items = xs.items if isinstance(xs, ListValue) else items
+            if items is not None and all(isinstance(v, ast.Constant) for v in [x, *items]):
+                found = any(x.value == v.value for v in items)
+                return boolean(found == isinstance(e.ops[0], ast.In), e)
+            self.needs([x, *(items or [xs])])
         if len(e.ops) == 1 and isinstance(e.ops[0], (ast.Is, ast.IsNot)):
             a, b = values
             none = [isinstance(x, ast.expr) and is_none(x) for x in values]
@@ -686,11 +1014,27 @@ class Evaluator:
             raise FrontendError(f"`{ast.unparse(e)}` isn't supported in this `__init__` yet", e)
         gen = e.generators[0]
         saved = dict(self.env)
+        over = self.eval(gen.iter)
+        items = over.elts if isinstance(over, ast.Tuple) else None
+        items = over.items if isinstance(over, ListValue) else items
+        if items is not None and not gen.ifs:
+            if not any(isinstance(x, ast.Starred) for x in items):
+                # what it's over is written out, and so is what it makes
+                out = []
+                for x in items:
+                    self.env[gen.target.id] = x
+                    out.append(self.eval(e.elt))
+                self.env = saved
+                return ListValue(out)
         self.free(gen.target.id, e)
         try:
             over = self.eval(gen.iter)
             elt = self.expr(e.elt)
             ifs = [self.expr(x) for x in gen.ifs]
+        except Irregular as err:
+            self.env = saved
+            self.needs([over])
+            raise FrontendError(f"`{ast.unparse(e)}` isn't supported: {err}", e) from None
         finally:
             self.env = saved
         new = ast.comprehension(gen.target, expr_of(over, e), ifs, 0)
@@ -703,6 +1047,7 @@ class Evaluator:
     def free(self, name: str, e: ast.AST) -> None:
         """Let name stand for itself, as a loop's variable."""
         self.env.pop(name, None)
+        self.loose.add(name)
         for v in self.env.values():
             if isinstance(v, ast.expr) and any(
                 isinstance(n, ast.Name) and n.id == name for n in ast.walk(v)
@@ -743,12 +1088,27 @@ class Evaluator:
         if isinstance(e.func, ast.Name) and e.func.id not in self.env and len(e.args) == 1:
             if e.func.id == "len":
                 v = self.eval(e.args[0])
-                if isinstance(v, (ListValue, ListParam)):
+                if isinstance(v, ast.Tuple):
+                    v = ListValue(list(v.elts))
+                if isinstance(v, (ListValue, ListParam, Modules)):
                     return self.length(v, e)
             if e.func.id in ("list", "tuple") and not e.keywords:
                 v = self.eval(e.args[0])
+                if isinstance(v, ast.Tuple):
+                    v = ListValue(list(v.elts))
+                if e.func.id == "tuple" and isinstance(v, ListValue):
+                    if all(isinstance(x, ast.Constant) for x in v.items):
+                        return at(ast.Tuple(list(v.items), ast.Load()), e)
                 if isinstance(v, (ListValue, ListParam)):
                     return ListValue(list(v.items)) if isinstance(v, ListValue) else v
+        if not e.keywords:
+            q = self.sp.t.qualname(e.func)
+            if q == MODULE and not e.args:
+                return Space({})
+            if q == MODULE_LIST and len(e.args) <= 1:
+                v = self.eval(e.args[0]) if e.args else ListValue([])
+                if isinstance(v, ListValue):
+                    return Modules(list(v.items))
         args: list[Any] = []
         for x in e.args:
             args += self.spliced(x) if isinstance(x, ast.Starred) else [self.eval(x)]
@@ -766,8 +1126,9 @@ class Evaluator:
         return fold(at(ast.Call(func, exprs, keywords), e))
 
     def length(self, v: ListValue | ListParam, e: ast.AST) -> Value:
-        if isinstance(v, ListValue) and not any(isinstance(x, ast.Starred) for x in v.items):
-            return at(ast.Constant(len(v.items)), e)
+        if isinstance(v, (ListValue, Modules)):
+            if not any(isinstance(x, ast.Starred) for x in v.items):
+                return at(ast.Constant(len(v.items)), e)
         raise FrontendError("the length of this list isn't known", e)
 
 
@@ -792,9 +1153,11 @@ class Outside(Evaluator):
 class Run(Evaluator):
     """One run of a class's __init__, given the choices so far."""
 
-    def __init__(self, sp: Specialiser, g: Generic, choices: dict[str, str]):
+    def __init__(
+        self, sp: Specialiser, g: Generic, choices: dict[str, str], fixed: dict[str, Value]
+    ):
         super().__init__(sp)
-        self.g, self.choices = g, choices
+        self.g, self.choices, self.fixed = g, choices, fixed
         self.attributes: dict[str, Value] = {}
         self.out: list[tuple[str | None, Any, ast.stmt]] = []
         self.lengths: dict[str, tuple[int, bool]] = {}
@@ -816,6 +1179,59 @@ class Run(Evaluator):
             return self.choose(name, ["True", "False"])
         return super().ask(name)
 
+    def needs(self, values: list[Any]) -> None:
+        free = self.loose - self.env.keys()
+        if any(isinstance(n, ast.Name) and n.id in free for v in values for n in walk(v)):
+            raise Irregular("what this loop makes depends on which iteration it is")
+        params = {p.arg.arg: p for p in self.g.params}
+        names = [v.name for v in values if isinstance(v, ListParam)]
+        for v in values:
+            for n in walk(v):
+                if isinstance(n, ast.Name):
+                    name = n.id[4:-1] if n.id.startswith("len(") else n.id.partition("[")[0]
+                    if name in params and not self.flag(n.id):
+                        names.append(name)
+        names = [n for n in dict.fromkeys(names) if n not in self.fixed]
+        if names:
+            raise NeedValue(names)
+
+    def ints(self) -> set[str]:
+        """The ints that __init__ is given."""
+        out = {
+            p.arg.arg
+            for p in self.g.params
+            if p.kind == "plain"
+            and p.arg.annotation is not None
+            # an Optional one is an int too, once that it isn't None is known
+            and (not p.optional or self.choices.get(p.arg.arg) == GIVEN)
+            and last_name(optional_inner(p.arg.annotation) or p.arg.annotation) == "int"
+        }
+        lists = [p.arg.arg for p in self.g.params if p.kind == "ints"]
+        return out | {f"{n}[{i}]" for n in lists for i in range(self.lengths.get(n, (0,))[0])}
+
+    def known(self) -> dict[str, bool]:
+        return {k: o == "True" for k, o in self.choices.items() if k in self.g.tests}
+
+    def test(self, e: ast.expr) -> bool | ast.expr:
+        t = super().test(e)
+        found = None if isinstance(t, bool) else conditions.of_test(t, self.ints())
+        if found is not None:
+            value = conditions.implied(found[0], self.known())
+            if value is not None:
+                return value == found[2]
+        return t
+
+    def decide(self, test: ast.expr, name: str, e: ast.AST) -> bool:
+        found = conditions.of_test(test, self.ints())
+        if found is None:
+            return super().decide(test, name, e)
+        key, base, holds = found
+        value = conditions.implied(key, self.known())
+        if value is None:
+            self.g.tests[key] = base
+            value = self.choose(key, ["True", "False"]) == "True"
+        return value == holds
+
     def flag(self, name: str) -> bool:
         """Whether name is a bool that __init__ is given."""
         base = name.partition("[")[0]
@@ -834,19 +1250,37 @@ class Run(Evaluator):
                 name = ListParam(n, p.kind[:-1])
             elif p.kind == "function":
                 name = FunctionParam(n)
+            name = self.fixed.get(n, name)
+            ann = optional_inner(p.arg.annotation) or p.arg.annotation if p.arg.annotation else None
+            if isinstance(name, ListValue) and isinstance(ann, ast.Subscript):
+                if last_name(ann.value) in ("tuple", "Tuple"):
+                    # it can't change, so it can have several names
+                    name = at(ast.Tuple(list(name.items), ast.Load()), p.arg)
             self.env[n] = name
+        for p in self.g.params:
+            if p.arg.arg in self.g.sizes and p.arg.arg not in self.fixed:
+                self.choose(p.arg.arg, [NONE_OPTION, GIVEN] if p.optional else ["True", "False"])
         try:
             self.block(self.g.init.body)
         except Raises as r:
             return Leaf(raises=r)
         finally:
             self.g.inlined |= self.inlined
-        leaf = Leaf(body=self.body(), lengths=self.lengths)
+        known = self.known()
+        asserts = [
+            at(ast.Assert(t if known[k] else at(ast.UnaryOp(ast.Not(), t), t), None), t)
+            for k, t in self.g.tests.items()
+            if k in known
+        ]
+        statics: dict[str, Any] = {}
+        body = asserts + self.body(statics)
+        leaf = Leaf(lengths=self.lengths, conditions=known)
+        leaf.body, leaf.statics, leaf.fixed = body, statics, self.fixed
         used = {n.id for s in leaf.body for n in ast.walk(s) if isinstance(n, ast.Name)}
         top = Outside(self.sp, set())
         for p in self.g.params:
             n = p.arg.arg
-            if n in self.choices and self.choices[n] != GIVEN:
+            if n in self.fixed or (n in self.choices and self.choices[n] != GIVEN):
                 continue  # its value is written out
             if p.kind == "class":
                 continue
@@ -932,6 +1366,8 @@ class Run(Evaluator):
             return None
         if e.attr in self.attributes:
             v = self.attributes[e.attr]
+            if isinstance(v, (Modules, Space)):
+                return v
             if isinstance(v, ast.Call):
                 # a module, or an int that's only known to be one: the one made
                 self.referred.add(e.attr)
@@ -984,27 +1420,75 @@ class Run(Evaluator):
 
     # ---- statements ----
 
-    def body(self) -> list[ast.stmt]:
+    def body(self, statics: dict[str, Any]) -> list[ast.stmt]:
         """The statements that remain: an attribute is assigned the last value
-        it was given. A module made for nothing is still made."""
-        last = {attr: i for i, (attr, _, _) in enumerate(self.out) if attr is not None}
-        used: set[int] = set()
-        for i, (attr, x, _) in enumerate(self.out):
-            if attr is None and isinstance(x, ast.stmt) or last.get(attr) == i:
-                used |= {id(n) for n in ast.walk(x) if n is not x or attr is not None}
-        out: list[ast.stmt] = []
-        for i, (attr, x, s) in enumerate(self.out):
-            if attr is None and isinstance(x, ast.stmt):
-                out.append(x)
-                continue
-            if attr is None or last[attr] != i:
-                if not isinstance(x, ast.Call) or id(x) in used:
+        it was given. A module made for nothing is still made. statics is
+        filled with what methods may use (see Leaf)."""
+        names: dict[int, str] = {}  # each module's attribute
+
+        def flat(path: str, v: Any, s: ast.stmt) -> Any:
+            """Assign the modules in v to attributes called after where they
+            are, like down[0].block[1], and give what's where."""
+            if isinstance(v, Modules) and not any(isinstance(x, ast.Starred) for x in v.items):
+                return Modules([flat(f"{path}[{i}]", x, s) for i, x in enumerate(v.items)])
+            if isinstance(v, Space):
+                return Space({k: flat(f"{path}.{k}", x, s) for k, x in v.attrs.items()})
+            if isinstance(v, Modules):
+                func = at(ast.Name("(ModuleList)", ast.Load()), s)
+                x = v.items[0].value if len(v.items) == 1 else at(ast.List(v.items, ast.Load()), s)
+                v = at(ast.Call(func, [x], []), s)
+            if not isinstance(v, ast.expr):
+                raise FrontendError(f"`self.{path}` isn't a module", s)
+            if id(v) not in names:
+                names[id(v)] = path
+                target = ast.Attribute(at(ast.Name(self.g.self_name, ast.Load()), s), path)
+                target.ctx = ast.Store()
+                where = v if isinstance(v, ast.Call) else s
+                out.append(at(ast.Assign([at(target, s)], v), where))
+            return ast.Attribute(ast.Name(self.g.self_name, ast.Load()), names[id(v)], ast.Load())
+
+        def emit(entries: list[tuple[str | None, Any, ast.stmt]]) -> None:
+            nonlocal out
+            last = {attr: i for i, (attr, _, _) in enumerate(entries) if attr is not None}
+            used: set[int] = set()
+            for i, (attr, x, _) in enumerate(entries):
+                if attr is None and isinstance(x, (ast.stmt, Kept)) or last.get(attr) == i:
+                    used |= {id(n) for n in walk(x) if n is not x or attr is not None}
+            for i, (attr, x, s) in enumerate(entries):
+                if isinstance(x, Kept):
+                    outer, bodies = out, []
+                    for branch in (x.body, x.orelse):
+                        out = []
+                        emit(branch)
+                        bodies.append(out)
+                    out = outer
+                    if any(bodies):
+                        body = bodies[0] or [at(ast.Pass(), s)]
+                        out.append(at(ast.If(x.test, body, bodies[1]), s))
                     continue
-                attr = f"(made on line {s.lineno})"
-            target = at(
-                ast.Attribute(at(ast.Name(self.g.self_name, ast.Load()), s), attr, ast.Store()), s
-            )
-            out.append(at(ast.Assign([target], x), s))
+                if attr is None and isinstance(x, ast.stmt):
+                    out.append(x)
+                    continue
+                if attr is not None and last[attr] == i and isinstance(x, (Modules, Space)):
+                    statics[attr] = flat(attr, x, s)
+                    continue
+                if attr is None or last[attr] != i:
+                    if not isinstance(x, ast.Call) or id(x) in used:
+                        continue
+                    attr = f"(made on line {s.lineno})"
+                me = at(ast.Name(self.g.self_name, ast.Load()), s)
+                target = at(ast.Attribute(me, attr, ast.Store()), s)
+                out.append(at(ast.Assign([target], x), s))
+
+        out: list[ast.stmt] = []
+        emit(self.out)
+        for attr, v in self.attributes.items():
+            if isinstance(v, ast.Tuple):
+                v = ListValue(list(v.elts))
+            if isinstance(v, ast.Constant) or (
+                isinstance(v, ListValue) and all(isinstance(x, ast.Constant) for x in v.items)
+            ):
+                statics[attr] = v
         return out
 
     def block(self, stmts: list[ast.stmt]) -> Value | None:
@@ -1023,6 +1507,15 @@ class Run(Evaluator):
         if (isinstance(s, ast.Assign) and len(s.targets) == 1) or (
             isinstance(s, ast.AnnAssign) and s.value is not None
         ):
+            targets = s.targets if isinstance(s, ast.Assign) else [s.target]
+            if isinstance(targets[0], ast.Tuple) and isinstance(s.value, ast.Tuple):
+                if any(isinstance(x, ast.List) for x in s.value.elts):
+                    # last, layers = d, []: a list that's made here
+                    values = [self.eval(x) for x in s.value.elts]
+                    lists = [x for x, v in zip(s.value.elts, values) if isinstance(v, ListValue)]
+                    if all(isinstance(x, ast.List) for x in lists):
+                        self.assign(targets[0], ListValue(values), s)
+                        return None
             value = self.eval(s.value)
             if isinstance(value, ListValue) and not isinstance(s.value, (ast.List, ast.ListComp)):
                 copied = isinstance(s.value, (ast.BinOp, ast.Subscript, ast.Call))
@@ -1072,12 +1565,32 @@ class Run(Evaluator):
             self.env[xs.id] = ListValue(v.items + [self.eval(x) for x in items])
             return None
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
+            f = s.value.func
+            if isinstance(f, ast.Name) and f.id == "print" and f.id not in self.env:
+                return None
+            if isinstance(f, ast.Attribute) and f.attr in ("append", "insert", "extend"):
+                xs = self.eval(f.value)
+                if isinstance(xs, Modules) and not s.value.keywords:
+                    self.grow(xs, f.attr, [self.eval(x) for x in s.value.args], s)
+                    return None
             v = self.eval(s.value)
             if isinstance(v, ast.expr) and is_none(v):
                 return None
             self.out.append((None, at(ast.Expr(expr_of(v, s)), s), s))
             return None
         raise FrontendError(f"`{first_line(s)}` isn't supported in this `__init__` yet", s)
+
+    def grow(self, xs: Modules, how: str, args: list[Any], s: ast.stmt) -> None:
+        """xs.append(x), xs.insert(i, x) or xs.extend(ys)."""
+        known = not any(isinstance(x, ast.Starred) for x in xs.items)
+        if how == "append" and len(args) == 1:
+            xs.items.append(args[0])
+        elif how == "extend" and len(args) == 1 and isinstance(args[0], (Modules, ListValue)):
+            xs.items += args[0].items
+        elif how == "insert" and len(args) == 2 and known and type(number_of(args[0])) is int:
+            xs.items.insert(number_of(args[0]), args[1])
+        else:
+            raise FrontendError(f"`{first_line(s)}` isn't supported in this `__init__` yet", s)
 
     def method_of(self, e: ast.expr) -> MethodValue | None:
         """The method that e calls, if it's run here."""
@@ -1110,9 +1623,14 @@ class Run(Evaluator):
             self.attributes[target.attr] = value
             if isinstance(value, FunctionParam):
                 value = at(ast.Name(value.name, ast.Load()), s)
-            if isinstance(value, ast.expr):
+            if isinstance(value, (ast.expr, Modules, Space)):
                 self.out.append((target.attr, value, s))
             return
+        if isinstance(target, ast.Attribute):
+            base = self.eval(target.value)
+            if isinstance(base, Space):
+                base.attrs[target.attr] = value
+                return
         if isinstance(target, ast.Tuple) and isinstance(value, (ast.Tuple, ListValue)):
             items = value.elts if isinstance(value, ast.Tuple) else value.items
             if len(items) == len(target.elts):
@@ -1138,12 +1656,101 @@ class Run(Evaluator):
             for n in ast.walk(test):
                 if isinstance(n, ast.Name) and self.flag(n.id) and n.id not in self.choices:
                     self.choose(n.id, ["True", "False"])
+            if self.residual(s, test):
+                return None
+            test = self.structural(test, s)
+        return self.block(s.body if test else s.orelse)
+
+    def residual(self, s: ast.If, test: ast.expr) -> bool:
+        """Keep an `if` on ints that only decides which attributes there are,
+        or what ints are, for the translator, which checks each case. False,
+        having done nothing, if it decides more than that."""
+        found = conditions.of_test(test, self.ints())
+        if found is None:
+            return False
+        before = self.snapshot()
+        calls = list(self.calls)
+        ends = []
+        for stmts in (s.body, s.orelse):
+            mark = len(self.out)
+            try:
+                if self.block(stmts) is not None:
+                    self.restore(before)
+                    return False
+                stop = None
+            except Raises as r:
+                stop = r
+            except Irregular:
+                self.restore(before)
+                raise
+            self.calls = calls
+            ends.append((stop, *self.snapshot(), mark))
+            self.restore(before)
+        (stop1, env1, attrs1, out1, lengths1, mark), (stop2, env2, attrs2, out2, lengths2, _) = ends
+        if stop1 is not None and stop2 is not None:
+            raise stop1
+        if stop1 is not None or stop2 is not None:
+            # what follows only runs in the other case
+            stop = stop1 or stop2
+            fails = test if stop1 is not None else fold(at(ast.UnaryOp(ast.Not(), test), test))
+            why = stop.stmt if isinstance(stop.stmt, ast.Raise) else at(ast.Raise(None, None), s)
+            self.restore(
+                (env2, attrs2, out2, lengths2) if stop1 else (env1, attrs1, out1, lengths1)
+            )
+            self.out.insert(mark, (None, at(ast.If(fails, [why], []), s), s))
+            return True
+        merged = []
+        for old, a, b in ((before[0], env1, env2), (before[1], attrs1, attrs2)):
+            new = {}
+            for n in [*a, *(n for n in b if n not in a)]:
+                if n in a and n in b and dump(a[n]) == dump(b[n]):
+                    new[n] = a[n]
+                    continue
+                pair = [a.get(n), b.get(n)]
+                if all(is_int(v) for v in pair):
+                    new[n] = at(ast.IfExp(test, *pair), s)
+                elif (
+                    old is before[1]
+                    and n not in old
+                    and all(
+                        v is None or is_attribute(v) or isinstance(v, (Modules, Space))
+                        for v in pair
+                    )
+                ):
+                    if any(isinstance(v, (Modules, Space)) for v in pair) and None not in pair:
+                        return False  # another structure in each case
+                    new[n] = pair[0] if isinstance(pair[0], ast.Call) else pair[1] or pair[0]
+                elif old is before[0] and n not in old and None in pair:
+                    continue  # bound in one branch only
+                else:
+                    return False
+            merged.append(new)
+        if lengths1 != lengths2:
+            return False
+        added = out1[mark:], out2[mark:]
+        for attr, x, _ in (*added[0], *added[1]):
+            if attr in before[1] or not isinstance(x, (ast.AST, Modules, Space, Kept)):
+                return False
+        self.env, self.attributes = merged
+        if any(added):
+            self.out.append((None, Kept(test, *added), s))
+        return True
+
+    def structural(self, test: ast.expr, s: ast.If) -> bool:
+        """Whether a test of ints holds, which decides what __init__ makes."""
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            return not self.structural(test.operand, s)
+        if isinstance(test, ast.BoolOp):
+            stop = isinstance(test.op, ast.Or)
+            return stop if any(self.structural(v, s) == stop for v in test.values) else not stop
+        if conditions.of_test(test, self.ints()) is None:
+            self.needs([test])
             raise FrontendError(
                 f"`if {ast.unparse(s.test)}:` depends on the values of ints, so what "
                 "`__init__` makes isn't known",
                 s,
             )
-        return self.block(s.body if test else s.orelse)
+        return self.decide(test, self.g.node.name, s)
 
     def exact_length(self, test: ast.expr) -> tuple[str, int] | None:
         """The list and n, for len(xs) != n."""
@@ -1196,9 +1803,28 @@ class Run(Evaluator):
         if self.inert_stmt(s):
             self.skipped(s)
             return
-        if s.orelse or not isinstance(s.target, ast.Name):
+        if s.orelse:
             raise FrontendError(f"`{first_line(s)}` isn't supported in this `__init__` yet", s)
-        over = self.eval(s.iter)
+        items = self.paired(s.iter)
+        if items is not None:
+            for v in items:
+                self.iteration(s, v)
+            return
+        if not isinstance(s.target, ast.Name) and not isinstance(s.iter, (ast.List, ast.Tuple)):
+            raise FrontendError(f"`{first_line(s)}` isn't supported in this `__init__` yet", s)
+        backwards = (
+            isinstance(s.iter, ast.Call)
+            and isinstance(s.iter.func, ast.Name)
+            and s.iter.func.id == "reversed"
+            and len(s.iter.args) == 1
+        )
+        over = self.eval(s.iter.args[0] if backwards else s.iter)
+        if isinstance(over, ListParam):
+            self.needs([over])
+        if isinstance(over, ast.Tuple):
+            over = ListValue(list(over.elts))
+        if backwards and isinstance(over, ListValue):
+            over = ListValue(over.items[::-1])
         if isinstance(over, ListValue) and not any(isinstance(x, ast.Starred) for x in over.items):
             for v in over.items:
                 self.iteration(s, v)
@@ -1214,25 +1840,39 @@ class Run(Evaluator):
             )
         before = self.snapshot()
         try:
+            if backwards:
+                raise Irregular("a loop over `reversed(...)` needs bounds that are known")
             self.repeated(s, over)
         except Irregular as err:
             bounds = [x.value if isinstance(x, ast.Constant) else None for x in over.args]
+            if None in bounds:
+                self.restore(before)
+                self.needs(over.args)
             if None in bounds or len(range(*bounds)) > MAX_UNROLLED:
                 raise FrontendError(str(err), s) from None
             self.restore(before)
-            for i in range(*bounds):
+            for i in reversed(range(*bounds)) if backwards else range(*bounds):
                 self.iteration(s, at(ast.Constant(i), s))
 
     def iteration(self, s: ast.For, value: Value) -> None:
-        self.env[s.target.id] = value
+        self.assign(s.target, value, s)
         if self.block(s.body) is not None:
             raise FrontendError("`return` inside a loop isn't supported", s)
 
     def snapshot(self):
-        return dict(self.env), dict(self.attributes), list(self.out), dict(self.lengths)
+        saved = dict(self.env), dict(self.attributes), list(self.out), dict(self.lengths)
+        return self.copied(saved)
+
+    def copied(self, saved):
+        """saved, with copies of the module lists in it, which are changed in
+        place. What's in several places still is."""
+        values = [*saved[0].values(), *saved[1].values()]
+        return (
+            copy.deepcopy(saved) if any(isinstance(v, (Modules, Space)) for v in values) else saved
+        )
 
     def restore(self, saved) -> None:
-        env, attributes, out, lengths = saved
+        env, attributes, out, lengths = self.copied(saved)
         self.env, self.attributes = dict(env), dict(attributes)
         self.out, self.lengths = list(out), dict(lengths)
 
@@ -1260,6 +1900,12 @@ class Run(Evaluator):
         appended: dict[str, list[Any]] = {}
         for n, v in self.env.items():
             old = start[0].get(n)
+            if (
+                isinstance(old, Modules)
+                and isinstance(v, Modules)
+                and len(v.items) > len(old.items)
+            ):
+                raise Irregular(f"the loop changes `{n}`, an nn.ModuleList that isn't `self`'s")
             if isinstance(old, ListValue) and isinstance(v, ListValue):
                 if [dump(x) for x in v.items[: len(old.items)]] != [dump(x) for x in old.items]:
                     raise Irregular(f"the loop changes `{n}` in a way that isn't supported")
@@ -1285,7 +1931,7 @@ class Run(Evaluator):
             if [dump(x) for x in second] != [dump(x) for x in items]:
                 raise Irregular(f"the loop appends something else to `{n}` in each iteration")
         kept = {id(n) for xs in appended.values() for x in xs for n in walk(x)}
-        needs = [x for _, x, _ in first[2][n_out:] if isinstance(x, (ast.If, ast.Assert))]
+        needs = [x for _, x, _ in first[2][n_out:] if is_need(x)]
         if any(
             attr is not None or (x not in needs and id(x) not in kept)
             for attr, x, _ in first[2][n_out:]
@@ -1354,9 +2000,20 @@ def dump(v: Any) -> str:
         return ast.dump(v)
     if isinstance(v, ClassValue):
         return f"class {v.name}"
-    if isinstance(v, ListValue):
+    if isinstance(v, (ListValue, Modules)):
         return "[" + ", ".join(dump(x) for x in v.items) + "]"
+    if isinstance(v, Kept):
+        return repr((dump(v.test), *([(a, dump(x)) for a, x, _ in b] for b in (v.body, v.orelse))))
+    if isinstance(v, Space):
+        return repr({k: dump(x) for k, x in v.attrs.items()})
     return repr(v)
+
+
+def show(v: Value) -> str:
+    """A constant, or a list of them, without spaces."""
+    if isinstance(v, ListValue):
+        return "[" + ",".join(show(x) for x in v.items) + "]"
+    return re.sub(r"\s+", "", ast.unparse(v))
 
 
 def expr_of(v: Any, e: ast.AST) -> ast.expr:
@@ -1375,7 +2032,38 @@ def expr_of(v: Any, e: ast.AST) -> ast.expr:
 
 
 def walk(v: Any):
+    if isinstance(v, Kept):
+        return [n for b in (v.body, v.orelse) for _, x, _ in b for n in walk(x)]
+    if isinstance(v, (Modules, ListValue)):
+        return [n for x in v.items for n in walk(x)]
+    if isinstance(v, Space):
+        return [n for x in v.attrs.values() for n in walk(x)]
     return ast.walk(v) if isinstance(v, ast.AST) else ()
+
+
+def is_int(v: Any) -> bool:
+    """Whether a value is arithmetic on ints, or a number."""
+    allowed = (ast.Name, ast.Constant, ast.BinOp, ast.IfExp, ast.Compare)
+    return (
+        isinstance(v, ast.expr)
+        and not is_none(v)
+        and isinstance(v, allowed)
+        and all(isinstance(n, allowed) for n in ast.walk(v) if isinstance(n, ast.expr))
+    )
+
+
+def is_attribute(v: Any) -> bool:
+    """Whether a value can be what an attribute has in one case: a module that
+    was made, None or a number."""
+    return isinstance(v, ast.Call) or is_int(v) or (isinstance(v, ast.expr) and is_none(v))
+
+
+def number_of(e: Any) -> int | float | None:
+    """number, or minus one."""
+    if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.USub):
+        n = number(e.operand)
+        return None if n is None else -n
+    return number(e) if isinstance(e, ast.expr) else None
 
 
 def number(e: ast.expr) -> int | float | None:
@@ -1402,6 +2090,7 @@ ARITHMETIC = {
     ast.Mult: lambda a, b: a * b,
     ast.FloorDiv: lambda a, b: a // b,
     ast.Mod: lambda a, b: a % b,
+    ast.Pow: lambda a, b: a**b,
 }
 COMPARE = {
     ast.Eq: lambda a, b: a == b,
@@ -1428,6 +2117,8 @@ def fold(e: ast.expr) -> ast.expr:
         if isinstance(a, int) and isinstance(b, int):
             if b == 0 and isinstance(e.op, (ast.FloorDiv, ast.Mod)):
                 return e
+            if isinstance(e.op, ast.Pow) and not 0 <= b <= 64:
+                return e
             n = ARITHMETIC[type(e.op)](int(a), int(b))
             return at(ast.Constant(n), e) if n >= 0 else e
         # n * 1 is n, for the ints that this has
@@ -1438,6 +2129,9 @@ def fold(e: ast.expr) -> ast.expr:
         return e
     if isinstance(e, ast.Compare) and len(e.ops) == 1 and type(e.ops[0]) in COMPARE:
         a, b = number(e.left), number(e.comparators[0])
+        both = [e.left, e.comparators[0]]
+        if all(isinstance(x, ast.Constant) and isinstance(x.value, str) for x in both):
+            a, b = both[0].value, both[1].value
         if a is not None and b is not None:
             return boolean(COMPARE[type(e.ops[0])](a, b), e)
         # calls may give something else each time
@@ -1470,6 +2164,11 @@ def replace_names(e: ast.expr, env: dict[str, ast.expr]) -> ast.expr:
             return fold(n) if isinstance(n, ast.expr) else n
 
     return Names().visit(copy.deepcopy(e))
+
+
+def is_need(s: Any) -> bool:
+    """Whether a statement that's left only says what __init__ needs."""
+    return isinstance(s, ast.Assert) or (isinstance(s, ast.If) and only_raises(s))
 
 
 def only_raises(s: ast.If) -> bool:

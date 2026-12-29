@@ -410,7 +410,7 @@ def seed (p : Setup Key) (c : CS) (x : Nat) (a : Dim) (h : LoopHint) (body : Cmd
   if empty.isEmpty then c
   else
     let start := (c.set x (.int a)).learn
-    match flow p 1000 start body (if h.peeled then h.a else h.b) with
+    match flow p 10000 start body (if h.peeled then h.a else h.b) with
     | .error _ => c
     | .ok (o, _) =>
       match o.norm ++ o.cont with

@@ -68,10 +68,12 @@ methods check.
 | Mamba 1 | einops patterns and einsum equations as signatures; cancelling factors in `//` | done | [31-einops.md](31-einops.md) |
 | Mamba 2 | Lists that a loop appends arrays to; `split` by sizes; `Conv1d` and `Conv2d` modules | done | [32-lists-of-arrays.md](32-lists-of-arrays.md) |
 | Mamba 3 | Fields that `__post_init__` works out; `with torch.no_grad()`, `model.eval()`; `topk`'s bound inferred | done | [33-post-init.md](33-post-init.md) |
-| ResNet | Check torchvision's ResNet: modules as values, `nn.Sequential`, a constructor that calls methods | in progress | [34-resnet-goal.md](34-resnet-goal.md) |
+| ResNet | Check torchvision's ResNet: modules as values, `nn.Sequential`, a constructor that calls methods | done | [34-resnet-goal.md](34-resnet-goal.md) |
 | proof | Derivations, and a second checker for them that's proved right in Lean | done | [38-derivations.md](38-derivations.md) |
 | edits | Layers that are only made when a setting is on | done | [39-optional-layers.md](39-optional-layers.md) |
 | edits | Comprehensions that make lists of arrays, reductions over several dims, more stubs | done | [40-comprehensions.md](40-comprehensions.md) |
+| U-Net | Check latent diffusion's U-Net and autoencoder: lists of different modules, a stack of arrays | done | [41-unet-goal.md](41-unet-goal.md) |
+| U-Net 1 | Classes specialised to values, methods unrolled, sizes that depend on settings | done | [42-structure.md](42-structure.md) |
 
 ## Scorecard after steps 0–9
 

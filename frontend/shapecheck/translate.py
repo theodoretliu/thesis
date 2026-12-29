@@ -692,8 +692,9 @@ class Function:
     variants: list[Variant] = field(default_factory=list)
     makes: ModuleClass | None = None  # the class of the module it returns
 
-    def variant(self, nones: frozenset[str]) -> Variant:
-        return next(v for v in self.variants if v.nones == nones)
+    def variant(self, nones: frozenset[str]) -> Variant | None:
+        """None if f always raises for it (see refused)."""
+        return next((v for v in self.variants if v.nones == nones), None)
 
 
 @dataclass
@@ -701,6 +702,31 @@ class Error:
     line: int
     function: str | None
     message: str
+
+
+def refused(fn: ast.FunctionDef, nones: frozenset[str]) -> tuple[str, int] | None:
+    """The first parameter in nones that fn asserts isn't None, before it does
+    anything but make other assertions or assign other names, and the line."""
+    nones = set(nones)
+    for s in fn.body:
+        if isinstance(s, ast.Assert):
+            tests = [s.test]
+        elif isinstance(s, ast.If) and not s.orelse and isinstance(s.body[0], ast.Raise):
+            tests = [negated(s.test)]
+        elif isinstance(s, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Pass)):
+            nones -= assigned_names([s])
+            continue
+        else:
+            return None
+        while tests:
+            test = tests.pop()
+            if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+                tests += test.values
+            elif isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.IsNot):
+                x = test.left
+                if is_none(test.comparators[0]) and isinstance(x, ast.Name) and x.id in nones:
+                    return x.id, s.lineno
+    return None
 
 
 class BindError(Exception):
@@ -797,9 +823,11 @@ class Translator:
         # or its specialisations (see specialise.py)
         self.origins: dict[str, list[str]] = {}
         self.specialised: dict[str, str] = {}  # a specialisation's class
+        self.given: dict[str, dict[str, bool]] = {}  # the conditions it was chosen for
         self.functions_of: dict[str, dict[str, ast.expr]] = {}
         # the attributes that the file assigns, of any object
         self.assigned_attributes: set[str] = set()
+        self.unroll_errors: list[tuple[str, FrontendError]] = []  # by method
 
     def translate(self, tree: ast.Module) -> Json:
         # imports and configs first: a module's instance dims may come from a
@@ -853,6 +881,10 @@ class Translator:
                 f.variants = self.variants(name, f)
                 f.overload = f.variants[0].overload
             except FrontendError as e:
+                if any(
+                    x.function == name and "makes isn't known" in x.message for x in self.errors
+                ):
+                    continue  # it returns a module that isn't known, which is said already
                 self.errors.append(Error(e.line or f.node.lineno, name, e.message))
             for v in f.variants:
                 self.owners[v.name] = name
@@ -947,7 +979,7 @@ class Translator:
         """The program, where each class whose constructor takes more than
         numbers is replaced by its specialisations."""
         sp = Specialiser(self, tree)
-        out: list[ast.stmt] = []
+        out: list[ast.stmt | Generic] = []
 
         def rewritten(fn: ast.FunctionDef, name: str) -> ast.FunctionDef:
             try:
@@ -963,7 +995,8 @@ class Translator:
             if isinstance(node, ast.FunctionDef) and sp.generics:
                 node = rewritten(node, node.name)
             elif isinstance(node, ast.ClassDef) and node.name in sp.generics:
-                out += self.specialisations(sp, sp.generics[node.name])
+                out.append(sp.generics[node.name])
+                self.run_generic(sp, sp.generics[node.name])
                 continue
             elif isinstance(node, ast.ClassDef) and node.name in sp.classes and sp.generics:
                 node = copy.copy(node)
@@ -972,17 +1005,33 @@ class Translator:
                     for m in node.body
                 ]
             out.append(node)
-        return out
+        # a class whose structure its callers decide is known once they're all run
+        return [
+            s for x in out for s in (self.specialisations(sp, x) if isinstance(x, Generic) else [x])
+        ]
+
+    def run_generic(self, sp: Specialiser, g: Generic) -> None:
+        try:
+            sp.run(g, g.node)
+        except FrontendError as err:
+            name = f"{g.node.name}.__init__"
+            self.errors.append(Error(err.line or g.init.lineno, name, err.message))
 
     def specialisations(self, sp: Specialiser, g: Generic) -> list[ast.stmt]:
         name = g.node.name
         methods = [m for m in g.methods.values() if annotated(m) or m is g.init]
         for m in methods:
             self.origins[f"{name}.{m.name}"] = []
-        try:
-            sp.run(g, g.node)
-        except FrontendError as err:
-            self.errors.append(Error(err.line or g.init.lineno, f"{name}.__init__", err.message))
+        if g.error is not None:
+            self.report_unrolled(g)
+            return []
+        if not g.leaves and g.tree is None:
+            names = ", ".join(f"`{n}`" for n in g.fixed.get((), []))
+            message = (
+                f"what this makes depends on {names}, so it's checked for the values that "
+                f"`{name}(...)` is given in this file, and there are none"
+            )
+            self.errors.append(Error(g.init.lineno, f"{name}.__init__", message))
             return []
         if not g.leaves:
             message = "this always raises an exception"
@@ -995,12 +1044,20 @@ class Translator:
             )
         for leaf in g.leaves:
             self.specialised[leaf.name] = name
+            self.given[leaf.name] = leaf.conditions
             for m in methods:
                 # a method that __init__ calls is checked as a part of it
                 part = "__init__" if m.name in g.inlined else m.name
                 self.origins[f"{name}.{m.name}"].append(f"{leaf.name}.{part}")
         self.functions_of = {**self.functions_of, **{x.name: x.functions for x in g.leaves}}
-        return list(sp.class_defs(g))
+        defs = list(sp.class_defs(g))
+        self.report_unrolled(g)
+        return defs
+
+    def report_unrolled(self, g: Generic) -> None:
+        for name, err in self.unroll_errors:
+            self.errors.append(Error(err.line or g.init.lineno, name, err.message))
+        self.unroll_errors = []
 
     def cases(self, f: Function, v: Variant, reported: set[tuple[int, str]]) -> list[Case]:
         """v's body for each case of the flags it tests. A flag is found when
@@ -1090,6 +1147,8 @@ class Translator:
         out = []
         for k in range(2 ** len(optional)):
             nones = frozenset(n for i, n in enumerate(optional) if k >> i & 1)
+            if refused(f.node, nones) is not None:
+                continue  # calls that give None are errors, so there's nothing to check
             ov, scope = full if not nones else build(nones)
             labels = [f"{n}=None" for n in optional if n in nones]
             out.append(
@@ -2202,7 +2261,13 @@ class Translator:
         except BindError as err:
             raise FrontendError(f"`{key}` doesn't take these arguments: {err}", e) from None
         nones = frozenset(p.name for p, t in zip(params, terms) if t is NONE)
-        return ir.Call(f.variant(nones).name, list(prefix) + self.flatten(params, terms, e))
+        variant = f.variant(nones)
+        if variant is None:
+            name, line = refused(f.node, nones)
+            raise FrontendError(
+                f"`{name}` is None here, and `{key}` always raises then (on line {line})", e
+            )
+        return ir.Call(variant.name, list(prefix) + self.flatten(params, terms, e))
 
     # ---- statements ----
 
@@ -2813,13 +2878,16 @@ class Translator:
         c = self.int_condition(test)
         if c is None:
             return None
+        always = conditions.constant(c, set(self.cls.ints))
+        if always is not None:
+            return always
         key, base, holds = conditions.canonical(c, set(self.cls.ints))
         self.conditions[key] = base
         if key not in self.case:
-            # what the case says already may settle it: not 0 < x, where x == 0
-            for value in (True, False):
-                if not conditions.possible({**self.case, key: not value}):
-                    return value == holds
+            # what the case says, or the specialisation, may settle it
+            value = conditions.implied(key, {**self.given.get(self.cls.name, {}), **self.case})
+            if value is not None:
+                return value == holds
             if not self.deciding:
                 return None
         return self.flag(key) == holds
@@ -3229,7 +3297,7 @@ class Translator:
             t = self.term(e)
             if t[0] == "Var":
                 return ir.Id(t[1])
-        if isinstance(e, (ast.Call, ast.Attribute)):
+        if isinstance(e, (ast.Call, ast.Attribute, ast.Subscript)):
             # evaluated first, into a local that no Python name can clash with
             name = f"({ast.unparse(e)})"
             lets.append((name, self.term(e)))
@@ -3628,8 +3696,9 @@ class Translator:
     def text(self, node: ast.AST) -> str:
         src = ast.get_source_segment(self.source, node) or ast.unparse(node)
         lines = src.splitlines()
-        first = " ".join(lines[0].split())
-        return first + (" ..." if len(lines) > 1 else "")
+        first = " ".join(lines[0].split()) + (" ..." if len(lines) > 1 else "")
+        # a statement of a loop that was unrolled, and which iteration it's in
+        return f"{first} ({node.iteration})" if hasattr(node, "iteration") else first
 
     # ---- expressions ----
 
@@ -4406,6 +4475,10 @@ class Translator:
         and for a module parameter it's the instance's dims."""
         if isinstance(a, tuple):
             return a[1]
+        if p is not None and p.whole and isinstance(a, ast.Constant) and type(a.value) is float:
+            if not a.value.is_integer():
+                raise BindError(f"`{p.name}` must be a whole number, not {a.value}")
+            return ir.Lit(int(a.value))
         if p is not None and p.strings is not None:
             if isinstance(a, ast.Constant) and a.value in p.strings:
                 return OPAQUE

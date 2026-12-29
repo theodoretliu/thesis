@@ -32,6 +32,15 @@ SYMBOLS = {
 }  # fmt: skip
 
 
+OPERATORS = {
+    ast.Add: "operator.add", ast.Sub: "operator.sub", ast.Mult: "operator.mul",
+    ast.FloorDiv: "operator.floordiv", ast.Mod: "operator.mod",
+}  # fmt: skip
+COMPARISONS = {
+    ast.Eq: "Eq", ast.NotEq: "Eq", ast.Lt: "Lt", ast.Gt: "Lt", ast.LtE: "Le", ast.GtE: "Le",
+}  # fmt: skip
+
+
 def show(t: Json, ints: set[str]) -> str | None:
     """A term over the instance dims ints, without spaces. None if it isn't one."""
     if t[0] == "Var":
@@ -50,6 +59,67 @@ def show(t: Json, ints: set[str]) -> str | None:
     return None
 
 
+def _linear(t: Json, ints: set[str]) -> tuple[str | None, int, int] | None:
+    """x, k and n, for a term that's k * x + n. x is None if k is 0."""
+    if t[0] == "Var":
+        return (t[1], 1, 0) if t[1] in ints else None
+    if t[0] == "Lit":
+        return None, 0, t[1]
+    if t[0] != "Call" or len(t[2]) != 2:
+        return None
+    op = t[1].split(" ")[0]
+    a, b = (_linear(x, ints) for x in t[2])
+    if a is None or b is None or op not in ("operator.add", "operator.sub", "operator.mul"):
+        return None
+    if op == "operator.mul":
+        if a[0] is not None:
+            a, b = b, a
+        return None if a[0] is not None else _term(b[0], a[2] * b[1], a[2] * b[2])
+    if a[0] is not None and b[0] is not None and a[0] != b[0]:
+        return None
+    sign = 1 if op == "operator.add" else -1
+    return _term(a[0] or b[0], a[1] + sign * b[1], a[2] + sign * b[2])
+
+
+def _term(x: str | None, k: int, n: int) -> tuple[str | None, int, int]:
+    return (x if k else None), k, n
+
+
+def _solved(c: Json, ints: set[str]) -> tuple[str, Json, bool] | None:
+    """canonical, for a comparison that only depends on one int: x == n, or
+    n < x. So w == 4 * w is w == 0."""
+    op, a, b = c
+    found = _linear(ir.Call("operator.sub", [a, b]), ints)
+    if found is None or found[0] is None:
+        return None
+    x, k, n = found  # k * x + n is compared with 0
+    if op == "Eq":
+        if n % k:
+            return None  # it never holds
+        return f"{x} == {-n // k}", ir.Compare("Eq", ir.Var(x), ir.Lit(-n // k)), True
+    if op == "Le":
+        n -= 1  # it's an int, so <= 0 is < 1
+    # m < x, or not
+    m = (-n + k - 1) // k - 1 if k > 0 else n // -k
+    return f"{m} < {x}", ir.Compare("Lt", ir.Lit(m), ir.Var(x)), k < 0
+
+
+def constant(c: Json, ints: set[str]) -> bool | None:
+    """Whether a comparison holds for all ints, or none, like w == w. None if
+    it depends on them, or on something else."""
+    if c[0] == "Not":
+        inner = constant(c[1], ints)
+        return None if inner is None else not inner
+    if c[0] not in ("Eq", "Lt", "Le"):
+        return None
+    op, a, b = c
+    found = _linear(ir.Call("operator.sub", [a, b]), ints)
+    if found is None or found[0] is not None:
+        return None
+    n = found[2]
+    return n == 0 if op == "Eq" else n < 0 if op == "Lt" else n <= 0
+
+
 def canonical(c: Json, ints: set[str]) -> tuple[str, Json, bool] | None:
     """For a comparison of terms over ints: its key, the condition that the key
     stands for, and whether c is that or its negation."""
@@ -58,6 +128,9 @@ def canonical(c: Json, ints: set[str]) -> tuple[str, Json, bool] | None:
         return None if inner is None else (inner[0], inner[1], not inner[2])
     if c[0] not in ("Eq", "Lt", "Le"):
         return None
+    simple = _solved(c, ints)
+    if simple is not None:
+        return simple
     op, a, b = c
     holds = True
     if op == "Eq" and a[0] == "Lit":
@@ -72,6 +145,63 @@ def canonical(c: Json, ints: set[str]) -> tuple[str, Json, bool] | None:
     if x is None or y is None:
         return None
     return f"{x} {'==' if op == 'Eq' else '<'} {y}", ir.Compare(op, a, b), holds
+
+
+def of_test(e: ast.expr, ints: set[str]) -> tuple[str, ast.expr, bool] | None:
+    """canonical, for an expression over the names in ints: a comparison, or an
+    int that's true unless it's 0."""
+
+    def term(e: ast.expr) -> Json | None:
+        if isinstance(e, ast.Name):
+            return ir.Var(e.id)
+        if isinstance(e, ast.Constant) and type(e.value) is int:
+            return ir.Lit(e.value)
+        if isinstance(e, ast.BinOp) and type(e.op) in OPERATORS:
+            parts = term(e.left), term(e.right)
+            return None if None in parts else ir.Call(OPERATORS[type(e.op)], list(parts))
+        return None
+
+    if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
+        inner = of_test(e.operand, ints)
+        return None if inner is None else (inner[0], inner[1], not inner[2])
+    if isinstance(e, ast.Compare) and len(e.ops) == 1 and type(e.ops[0]) in COMPARISONS:
+        op, a, b = type(e.ops[0]), term(e.left), term(e.comparators[0])
+        if a is None or b is None:
+            return None
+        if op in (ast.Gt, ast.GtE):
+            a, b = b, a
+        test = ir.Compare(COMPARISONS[op], a, b)
+        found = canonical(ir.Not(test) if op is ast.NotEq else test, ints)
+    else:
+        a = term(e)
+        if a is None or a[0] == "Lit":
+            return None
+        found = canonical(ir.Not(ir.Compare("Eq", a, ir.Lit(0))), ints)
+    if found is None:
+        return None
+
+    def written(t: Json) -> ast.expr:
+        if t[0] == "Var":
+            return ast.Name(t[1], ast.Load())
+        if t[0] == "Lit":
+            return ast.Constant(t[1])
+        op = next(k for k, v in OPERATORS.items() if v == t[1])
+        return ast.BinOp(written(t[2][0]), op(), written(t[2][1]))
+
+    key, (op, a, b), holds = found
+    test = ast.Compare(written(a), [ast.Eq() if op == "Eq" else ast.Lt()], [written(b)])
+    return key, ast.fix_missing_locations(ast.copy_location(test, e)), holds
+
+
+def implied(key: str, case: dict[str, bool]) -> bool | None:
+    """Whether the condition key holds in a case, if what the case says of
+    others settles it: not 0 < x, where x == 0."""
+    if key in case:
+        return case[key]
+    for value in (True, False):
+        if not possible({**case, key: not value}):
+            return value
+    return None
 
 
 def label(key: str, value: bool) -> str | None:
