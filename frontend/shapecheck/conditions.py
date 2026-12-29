@@ -147,9 +147,40 @@ def canonical(c: Json, ints: set[str]) -> tuple[str, Json, bool] | None:
     return f"{x} {'==' if op == 'Eq' else '<'} {y}", ir.Compare(op, a, b), holds
 
 
-def of_test(e: ast.expr, ints: set[str]) -> tuple[str, ast.expr, bool] | None:
+def of_float(e: ast.Compare, floats: set[str]) -> tuple[str, ast.expr, bool] | None:
+    """canonical, for a float compared with a number: p == 0.0, or 0.0 < p.
+    Floats other than nan, which these comparisons take for greater or less."""
+    op, a, b = type(e.ops[0]), e.left, e.comparators[0]
+    if op not in COMPARISONS:
+        return None
+
+    def number(x: ast.expr) -> ast.expr | None:
+        if isinstance(x, ast.Constant) and type(x.value) in (int, float):
+            return ast.Constant(float(x.value))
+        return x if isinstance(x, ast.Name) and x.id in floats else None
+
+    a, b = number(a), number(b)
+    if a is None or b is None or isinstance(a, ast.Constant) == isinstance(b, ast.Constant):
+        return None
+    if op in (ast.Eq, ast.NotEq):
+        a, b = (b, a) if isinstance(a, ast.Constant) else (a, b)
+        new, holds = ast.Compare(a, [ast.Eq()], [b]), op is ast.Eq
+    else:
+        if op in (ast.Gt, ast.GtE):
+            a, b = b, a
+        # a <= b is not b < a
+        strict = op in (ast.Lt, ast.Gt)
+        new = ast.Compare(a, [ast.Lt()], [b]) if strict else ast.Compare(b, [ast.Lt()], [a])
+        holds = strict
+    return ast.unparse(new), ast.fix_missing_locations(ast.copy_location(new, e)), holds
+
+
+def of_test(
+    e: ast.expr, ints: set[str], floats: set[str] = frozenset()
+) -> tuple[str, ast.expr, bool] | None:
     """canonical, for an expression over the names in ints: a comparison, or an
-    int that's true unless it's 0."""
+    int that's true unless it's 0. Or a comparison of one of floats with a
+    number."""
 
     def term(e: ast.expr) -> Json | None:
         if isinstance(e, ast.Name):
@@ -159,11 +190,19 @@ def of_test(e: ast.expr, ints: set[str]) -> tuple[str, ast.expr, bool] | None:
         if isinstance(e, ast.BinOp) and type(e.op) in OPERATORS:
             parts = term(e.left), term(e.right)
             return None if None in parts else ir.Call(OPERATORS[type(e.op)], list(parts))
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and len(e.args) == 2:
+            if e.func.id in ("min", "max") and not e.keywords:
+                parts = [term(x) for x in e.args]
+                return None if None in parts else ir.Call(f"builtins.{e.func.id}", parts)
         return None
 
     if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
-        inner = of_test(e.operand, ints)
+        inner = of_test(e.operand, ints, floats)
         return None if inner is None else (inner[0], inner[1], not inner[2])
+    if isinstance(e, ast.Compare) and len(e.ops) == 1 and floats:
+        found = of_float(e, floats)
+        if found is not None:
+            return found
     if isinstance(e, ast.Compare) and len(e.ops) == 1 and type(e.ops[0]) in COMPARISONS:
         op, a, b = type(e.ops[0]), term(e.left), term(e.comparators[0])
         if a is None or b is None:
@@ -185,6 +224,9 @@ def of_test(e: ast.expr, ints: set[str]) -> tuple[str, ast.expr, bool] | None:
             return ast.Name(t[1], ast.Load())
         if t[0] == "Lit":
             return ast.Constant(t[1])
+        if t[1].startswith("builtins."):
+            f = ast.Name(t[1].partition(".")[2], ast.Load())
+            return ast.Call(f, [written(x) for x in t[2]], [])
         op = next(k for k, v in OPERATORS.items() if v == t[1])
         return ast.BinOp(written(t[2][0]), op(), written(t[2][1]))
 
@@ -212,7 +254,7 @@ def label(key: str, value: bool) -> str | None:
     a, op, b = m.groups()
     if op == "==":
         return f"{a}{'=' if value else '!='}{b}"
-    if re.fullmatch(r"-?\d+", a):
+    if re.fullmatch(r"-?[\d.]+", a):
         return f"{b}{'>' if value else '<='}{a}"
     return f"{a}{'<' if value else '>='}{b}"
 

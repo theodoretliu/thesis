@@ -28,13 +28,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .signatures import FrontendError
-from .specialise import ListValue, Modules, Space, at, fold, number_of, truth
+from .specialise import CHANGING, ListValue, Modules, Space, at, fold, load, number_of, truth
 
 if TYPE_CHECKING:
     from .translate import Translator
 
 MAX_STATEMENTS = 5000
-CHANGING = ("append", "extend", "insert", "pop", "remove", "clear", "reverse", "sort")
 
 
 @dataclass
@@ -186,6 +185,11 @@ class Unroller:
                 for n in ast.walk(t):
                     if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                         self.forget(n.id)
+            if isinstance(value, ListValue) and isinstance(targets[0], (ast.Tuple, ast.List)):
+                # h, w = self.size
+                if len(targets) == 1 and all(isinstance(x, ast.expr) for x in value.items):
+                    if not any(isinstance(x, ast.Starred) for x in targets[0].elts):
+                        value = at(ast.Tuple(list(value.items), ast.Load()), s.value)
             if not isinstance(value, ast.expr) or (name is not None and self.is_module(value)):
                 # block = self.down[i].block, which only names what's known
                 if name is None:
@@ -618,13 +622,6 @@ def known_as(v: Any) -> Any:
     if isinstance(v, (ListValue, Modules)):
         return [known_as(x) for x in v.items]
     return ast.dump(v) if isinstance(v, ast.AST) else id(v)
-
-
-def load(t: ast.expr) -> ast.expr:
-    """A target, as the value it has before it's assigned."""
-    t = copy.copy(t)
-    t.ctx = ast.Load()
-    return t
 
 
 def changes(stmts: list[ast.stmt], name: str) -> bool:

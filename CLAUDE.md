@@ -45,12 +45,13 @@ every `# expect-error:` substring in its output.
 `examples/goal/gpt.py` (nanoGPT) the second (docs/17-nanogpt-goal.md),
 `examples/goal/llama.py` (Llama 3) the third (docs/23-llama-goal.md),
 `examples/goal/mamba.py` (Mamba) the fourth (docs/30-mamba-goal.md),
-`examples/goal/resnet.py` (ResNet) the fifth (docs/34-resnet-goal.md), and
-`examples/goal/unet.py` (a diffusion U-Net) the sixth (docs/41-unet-goal.md).
-All six check.
+`examples/goal/resnet.py` (ResNet) the fifth (docs/34-resnet-goal.md),
+`examples/goal/unet.py` (a diffusion U-Net) the sixth (docs/41-unet-goal.md), and
+`examples/goal/swin.py` (Swin Transformer) the seventh (docs/44-swin-goal.md).
+All seven check.
 `frontend/tests/test_goal.py`, `test_gpt_goal.py`, `test_llama_goal.py`,
-`test_mamba_goal.py`, `test_resnet_goal.py` and `test_unet_goal.py` ratchet
-which of their functions check: when one starts checking, add it to `PASSING`.
+`test_mamba_goal.py`, `test_resnet_goal.py`, `test_unet_goal.py` and
+`test_swin_goal.py` ratchet which of their functions check: when one starts checking, add it to `PASSING`.
 
 ## The proofs
 

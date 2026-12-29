@@ -23,7 +23,8 @@ it accepts a body and its obligations are valid, then the body has a typing deri
 - **One derivation for all of a program.** Each function has one signature with its own inferred `requires`, and callers are held to
   the same one.
 - **Z3 is asked less, and separately.** Obligations are normalised as polynomials, by a function proved right, and most are done there. The rest are
-  listed with their facts, and asked of a new Z3 process.
+  listed with their facts, and asked of a new Z3 process. One that Z3 gives up on is asked again with fewer facts, and a
+  product by its factors ([docs/44](44-swin-goal.md)).
 - **A rule was added.** `cases` lets a command be checked once where a fact holds and once where it doesn't, for the first
   iteration of a loop that's checked by itself. Its case of the soundness proof splits on φ.
 

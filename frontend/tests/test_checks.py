@@ -13,7 +13,7 @@ STUBS = load_stubs([DEFAULT_STUBS])
 HEADER = """\
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple, Type
 
 import torch
 import torch.nn as nn
@@ -3087,7 +3087,7 @@ class Structure(Checks):
         src = self.net(self.FORWARD)
         self.assertEqual(report(src).errors, [])
         for old, new, message in [
-            ("hs.pop()", "hs[0]", "blocks=1,mult=[1,2]].forward"),
+            ("hs.pop()", "hs[0]", "blocks=1,mult=(1,2)].forward"),
             ("hs.pop()", "hs.pop(0)", "only the last item can be popped yet"),
             ("range(self.blocks):\n                        h =", "range(3):\n                        h =",
              "`self.up[i].block[j]` is out of range"),
@@ -3358,6 +3358,195 @@ class OptionalLayers(Checks):
             """
         self.assertEqual(report(src).errors, [])
         self.rejects(src.replace("if self.c.gated", "if not self.c.gated"), "is None here")
+
+
+class Windows(Checks):
+    """What Swin Transformer needs: sizes as (height, width), and what depends on them."""
+
+    PAIR = """
+        class A(nn.Module):
+            def __init__(self, size: Tuple[int, int]):
+                super().__init__()
+                self.size = size
+                self.h, self.w = size
+
+            def forward(self, x: Float[Tensor, "b {self.size[0]} {self.w}"]) -> Float[Tensor, "b {self.h*self.w}"]:
+                return x.view(x.shape[0], -1)
+
+        class B(nn.Module):
+            def __init__(self, n: int):
+                super().__init__()
+                self.a = A((n, 2 * n))
+
+            def forward(self, x: Float[Tensor, "b n 2*n"]) -> Float[Tensor, "b 2*n*n"]:
+                return self.a(x)
+    """
+
+    def test_a_pair_of_ints(self):
+        self.accepts(self.PAIR, {"A.forward": ["b >= 1"], "B.forward": ["b >= 1"]})
+        self.rejects(
+            self.PAIR.replace('"b n 2*n"', '"b 2*n n"'),
+            "in B.forward",
+            "expected size[0] = n, got 2 * n",
+        )
+
+    def test_a_class_with_a_default(self):
+        src = """
+            class A(nn.Module):
+                def __init__(self, d: int, norm: Type[nn.Module] = nn.LayerNorm):
+                    super().__init__()
+                    self.norm = norm(d)
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    return self.norm(x)
+
+            class B(nn.Module):
+                def __init__(self, d: int):
+                    super().__init__()
+                    self.a, self.b = A(d), A(d, norm=nn.LayerNorm)
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    return self.a(self.b(x))
+        """
+        inferred = {"A[norm=nn.LayerNorm].__init__": ["d >= 0"], "B.__init__": ["d >= 0"]}
+        self.accepts(src, inferred)
+        self.rejects(src.replace("= A(d),", "= A(d + 1),"), "in B.forward", "expected d = d + 1")
+
+    def test_a_layer_that_depends_on_a_float(self):
+        src = """
+            class Drop(nn.Module):
+                def __init__(self, p: float = 0.0):
+                    super().__init__()
+                    self.p = p
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    return x * (1 - self.p)
+
+            class A(nn.Module):
+                def __init__(self, d: int, p: float = 0.0):
+                    super().__init__()
+                    self.drop = Drop(p) if p > 0.0 else nn.Identity()
+                    self.f = nn.Linear(d, d)
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    return self.drop(self.f(x))
+
+            def make(d: int) -> A:
+                return A(d, 0.1)
+        """
+        self.accepts(src, {"A.__init__": ["d >= 0"], "make": ["d >= 0"]})
+        self.rejects(src.replace("nn.Identity()", "nn.Linear(d, 3)"), "in A.forward")
+
+    def test_a_float_that_may_be_none(self):
+        src = """
+            class A(nn.Module):
+                def __init__(self, d: int, scale: Optional[float] = None):
+                    super().__init__()
+                    self.scale = scale or d**-0.5
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    return x * self.scale
+        """
+        self.accepts(src)
+        self.rejects(
+            """
+            def f(n: int) -> Float[Tensor, "k"]:
+                return torch.zeros(n**0.5)
+            """,
+            "expected an int in a shape",
+        )
+
+    def test_a_convolution_whose_stride_is_its_size(self):
+        # what's left of h once p is taken off has one p fewer in it
+        src = """
+            def f(x: Float[Tensor, "b h"], p: int) -> Float[Tensor, "b h//p"]:
+                assert p >= 1 and x.shape[1] >= p
+                b, h = x.shape
+                return torch.zeros(b, (h - p) // p + 1)
+        """
+        self.accepts(src)
+        self.rejects(src.replace("(h - p)", "(h - p + 1)"), "expected h // p")
+
+    def test_a_size_left_out_of_a_product_of_halves(self):
+        src = """
+            def f(x: Float[Tensor, "b l c"], h: int, w: int) -> Float[Tensor, "b l//4 4*c"]:
+                b, l, c = x.shape
+                assert l == h * w and h >= 0 and w >= 0 and c >= 1 and b >= 1
+                assert h % 2 == 0 and w % 2 == 0
+                x = x.view(b, h, w, c)
+                x0, x1 = x[:, 0::2, 0::2, :], x[:, 1::2, 0::2, :]
+                x2, x3 = x[:, 0::2, 1::2, :], x[:, 1::2, 1::2, :]
+                return torch.cat([x0, x1, x2, x3], -1).view(b, -1, 4 * c)
+        """
+        self.accepts(src)
+        self.rejects(src.replace("x[:, 1::2, 0::2, :]", "x[:, 1::2, :, :]"), "torch.cat")
+        self.rejects(src.replace("b l//4 4*c", "b l//2 4*c"), "expected l // 2")
+
+    def test_roll(self):
+        src = """
+            def f(x: Float[Tensor, "b h w"], s: int) -> Float[Tensor, "b h w"]:
+                return torch.roll(x, shifts=(-s, s), dims=(1, 2))
+        """
+        self.accepts(src)
+        self.rejects(src.replace("(1, 2)", "(1, 3)"), "Precondition not provable: dims = 3")
+
+    def test_meshgrid(self):
+        src = """
+            def f(h: int, w: int) -> Float[Tensor, "2 h w"]:
+                assert h >= 0 and w >= 0
+                a, b = torch.arange(h), torch.arange(w)
+                return torch.stack(torch.meshgrid([a, b], indexing="ij")) * 1.0
+        """
+        self.accepts(src)
+        self.rejects(src.replace('"ij"', '"xy"'), "expected h, got w")
+
+    def test_whether_a_sequence_is_a_list(self):
+        src = """
+            class Net(nn.Module):
+                def __init__(self, dims: Tuple[int, ...]):
+                    super().__init__()
+                    self.n = dims[0]
+                    self.f = nn.Linear(3, 3) if isinstance(dims, KIND) else nn.Linear(3, 4)
+
+                def forward(self, x: Float[Tensor, "b 3"]) -> Float[Tensor, "b 3"]:
+                    return self.f(x)
+
+            def make() -> Net:
+                return Net((1, 2))
+        """
+        self.accepts(src.replace("KIND", "(list, tuple)"))
+        self.rejects(src.replace("KIND", "int"), "in Net.forward", "expected 3, got 4")
+        # it isn't one
+        self.rejects(src.replace("KIND", "list"), "whether `dims` is a list or a tuple isn't known")
+        # a class for each, though the ints are the same
+        both = (
+            src.replace("KIND", "list").replace("Tuple[int, ...]", "list[int]")
+            + """
+            def other() -> Net:
+                return Net([1, 2])
+        """
+        )
+        self.accepts(both.replace("(1, 2)", "[1, 2]"))
+        self.rejects(both, "isn't known")
+
+    def test_a_wrong_constructor_call_gives_one_error(self):
+        r = report("""
+            class Net(nn.Module):
+                def __init__(self, dims: Tuple[int, ...]):
+                    super().__init__()
+                    self.f = nn.Linear(dims[0], dims[2])
+
+                def forward(self, x: Float[Tensor, "b {self.f.in_features}"]) -> Float[Tensor, "b {self.f.out_features}"]:
+                    return self.f(x)
+
+            def right() -> Net:
+                return Net((3, 4, 5))
+
+            def small() -> Net:
+                return Net((3, 4))
+        """)
+        self.assertEqual(len(r.errors), 1, r.errors)
+        self.assertIn("in small: `dims` needs at least 3 items, and has 2", r.errors[0])
 
 
 class Unsound(Checks):

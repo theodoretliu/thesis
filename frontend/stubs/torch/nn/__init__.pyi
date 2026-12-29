@@ -84,8 +84,7 @@ class GELU(Module):
     def forward(self, input: Float[Tensor, "*A"]) -> Float[Tensor, "*A"]: ...
 
 # each group of in_channels // groups channels makes out_channels // groups.
-# kernel_size and the rest are ints: torch also takes a tuple, and a string as
-# the padding
+# torch also takes a tuple in Conv1d, and a string as the padding
 class Conv1d(Module):
     in_channels: int
     out_channels: int
@@ -109,38 +108,38 @@ class Conv2d(Module):
     in_channels: int
     out_channels: int
     groups: int
-    weight: Float[Tensor, "out_channels in_channels//groups kernel_size kernel_size"]
-    def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0, dilation: int = 1, groups: int = 1, bias: bool = True) -> None:
-        assert in_channels >= 0 and out_channels >= 1 and kernel_size >= 1
-        assert stride >= 1 and padding >= 0 and dilation >= 1 and groups >= 1
+    weight: Float[Tensor, "out_channels in_channels//groups kernel_size_h kernel_size_w"]
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int | tuple[int, int], stride: int | tuple[int, int] = 1, padding: int | tuple[int, int] = 0, dilation: int | tuple[int, int] = 1, groups: int = 1, bias: bool = True) -> None:
+        assert in_channels >= 0 and out_channels >= 1 and kernel_size_h >= 1 and kernel_size_w >= 1
+        assert stride_h >= 1 and stride_w >= 1 and padding_h >= 0 and padding_w >= 0 and dilation_h >= 1 and dilation_w >= 1 and groups >= 1
         assert groups * (in_channels // groups) == in_channels
         assert groups * (out_channels // groups) == out_channels
     @overload
-    def forward(self, input: Float[Tensor, "b in_channels h w"]) -> Float[Tensor, "b out_channels (h+2*padding-dilation*(kernel_size-1)-1)//stride+1 (w+2*padding-dilation*(kernel_size-1)-1)//stride+1"]:
+    def forward(self, input: Float[Tensor, "b in_channels h w"]) -> Float[Tensor, "b out_channels (h+2*padding_h-dilation_h*(kernel_size_h-1)-1)//stride_h+1 (w+2*padding_w-dilation_w*(kernel_size_w-1)-1)//stride_w+1"]:
         assert h >= 1 and w >= 1
-        assert dilation * (kernel_size - 1) + 1 <= h + 2 * padding
-        assert dilation * (kernel_size - 1) + 1 <= w + 2 * padding
+        assert dilation_h * (kernel_size_h - 1) + 1 <= h + 2 * padding_h
+        assert dilation_w * (kernel_size_w - 1) + 1 <= w + 2 * padding_w
     @overload
-    def forward(self, input: Float[Tensor, "in_channels h w"]) -> Float[Tensor, "out_channels (h+2*padding-dilation*(kernel_size-1)-1)//stride+1 (w+2*padding-dilation*(kernel_size-1)-1)//stride+1"]:
+    def forward(self, input: Float[Tensor, "in_channels h w"]) -> Float[Tensor, "out_channels (h+2*padding_h-dilation_h*(kernel_size_h-1)-1)//stride_h+1 (w+2*padding_w-dilation_w*(kernel_size_w-1)-1)//stride_w+1"]:
         assert h >= 1 and w >= 1
-        assert dilation * (kernel_size - 1) + 1 <= h + 2 * padding
-        assert dilation * (kernel_size - 1) + 1 <= w + 2 * padding
+        assert dilation_h * (kernel_size_h - 1) + 1 <= h + 2 * padding_h
+        assert dilation_w * (kernel_size_w - 1) + 1 <= w + 2 * padding_w
 
 # stride's default is kernel_size. return_indices and ceil_mode aren't stubbed
 class MaxPool2d(Module):
-    def __init__(self, kernel_size: int, stride: int = kernel_size, padding: int = 0, dilation: int = 1) -> None:
-        assert kernel_size >= 1 and stride >= 1 and dilation >= 1
-        assert 0 <= padding and 2 * padding <= kernel_size
+    def __init__(self, kernel_size: int | tuple[int, int], stride: int | tuple[int, int] = kernel_size, padding: int | tuple[int, int] = 0, dilation: int | tuple[int, int] = 1) -> None:
+        assert kernel_size_h >= 1 and kernel_size_w >= 1 and stride_h >= 1 and stride_w >= 1 and dilation_h >= 1 and dilation_w >= 1
+        assert 0 <= padding_h and 0 <= padding_w and 2 * padding_h <= kernel_size_h and 2 * padding_w <= kernel_size_w
     @overload
-    def forward(self, input: Shaped[Tensor, "b c h w"]) -> Shaped[Tensor, "b c (h+2*padding-dilation*(kernel_size-1)-1)//stride+1 (w+2*padding-dilation*(kernel_size-1)-1)//stride+1"]:
+    def forward(self, input: Shaped[Tensor, "b c h w"]) -> Shaped[Tensor, "b c (h+2*padding_h-dilation_h*(kernel_size_h-1)-1)//stride_h+1 (w+2*padding_w-dilation_w*(kernel_size_w-1)-1)//stride_w+1"]:
         assert c >= 1 and h >= 1 and w >= 1
-        assert dilation * (kernel_size - 1) + 1 <= h + 2 * padding
-        assert dilation * (kernel_size - 1) + 1 <= w + 2 * padding
+        assert dilation_h * (kernel_size_h - 1) + 1 <= h + 2 * padding_h
+        assert dilation_w * (kernel_size_w - 1) + 1 <= w + 2 * padding_w
     @overload
-    def forward(self, input: Shaped[Tensor, "c h w"]) -> Shaped[Tensor, "c (h+2*padding-dilation*(kernel_size-1)-1)//stride+1 (w+2*padding-dilation*(kernel_size-1)-1)//stride+1"]:
+    def forward(self, input: Shaped[Tensor, "c h w"]) -> Shaped[Tensor, "c (h+2*padding_h-dilation_h*(kernel_size_h-1)-1)//stride_h+1 (w+2*padding_w-dilation_w*(kernel_size_w-1)-1)//stride_w+1"]:
         assert c >= 1 and h >= 1 and w >= 1
-        assert dilation * (kernel_size - 1) + 1 <= h + 2 * padding
-        assert dilation * (kernel_size - 1) + 1 <= w + 2 * padding
+        assert dilation_h * (kernel_size_h - 1) + 1 <= h + 2 * padding_h
+        assert dilation_w * (kernel_size_w - 1) + 1 <= w + 2 * padding_w
 
 class LeakyReLU(Module):
     def __init__(self, negative_slope: float = 0.01, inplace: bool = False) -> None: ...

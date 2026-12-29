@@ -164,6 +164,43 @@ def reduction() -> Call:
     return [shape()], re.sub(r"\bN\b", lambda _: str(random.randint(0, 3)), call)
 
 
+def grid() -> Call:
+    n = pick([2, 2, 3])
+    sizes = [[pick(SIZES)] for _ in range(n)]
+    arrays = ", ".join("abc"[:n])
+    order = pick(["", ', indexing="ij"', ', indexing="xy"'])
+    call = f"torch.meshgrid({pick([arrays, f'[{arrays}]', f'({arrays})'])}{order})"
+    return sizes, pick([f"{call}[{random.randint(0, 2)}]", f"torch.stack({call})"])
+
+
+def rolled() -> Call:
+    dims = tuple(dim() for _ in range(pick([1, 2, 2, 3])))
+    shifts = tuple(random.randint(-3, 3) for _ in range(len(dims) + (random.random() < 0.1)))
+    return [shape()], f"torch.roll(a, shifts={shifts}, dims={dims})"
+
+
+def pairs_module() -> Call:
+    """Conv2d and MaxPool2d with another size for the height and the width."""
+
+    def some(low: int, high: int) -> str:
+        i, j = random.randint(low, high), random.randint(low, high)
+        return pick([str(i), f"({i}, {j})", f"({i}, {j})"])
+
+    c, k = pick([1, 2, 4]), some(1, 3)
+    s, p, d = some(1, 3), some(0, 1), some(1, 2)
+    x = [pick(SIZES), pick([c, c, c, 3]), pick([*SIZES, 7, 8]), pick([*SIZES, 7, 8])]
+    rest = f"{k}, stride={s}, padding={p}, dilation={d}"
+    return [
+        x
+    ], f"nn.{pick([f'Conv2d({c}, 4, {rest})', f'MaxPool2d({rest})', f'MaxPool2d({k})'])}(a)"
+
+
+def permuted6() -> Call:
+    s = [random.randint(1, 3) for _ in range(pick([6, 6, 6, 5]))]
+    dims = random.sample(range(6), 6)
+    return [s], f"a.permute({', '.join(map(str, dims))})"
+
+
 def several_dims() -> Call:
     dims = [dim() for _ in range(pick([1, 2, 2, 2, 3]))]
     if random.random() < 0.7:
@@ -271,6 +308,7 @@ CALLS = [
     new_shape, new_shape, joined, image, pattern, numbers, numbers, loss, attention,
     reduction, reduction, reduction, repeated, padded, compared,
     image_module, image_module, resized, several_dims, made_from,
+    grid, rolled, pairs_module, pairs_module, permuted6,
 ]  # fmt: skip
 
 

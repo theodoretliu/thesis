@@ -23,6 +23,8 @@ CHECKER = ROOT / "checker/_build/default/bin/shapecheck.exe"
 
 RUN = "its signature has a run of dims that broadcasts, in a parameter"
 OVER = "a comprehension over a shape"
+BLOCK = "norm_layer=nn.LayerNorm,act_layer=nn.GELU"
+SIDE = "min(input_resolution[0],input_resolution[1])"
 UNCONFIRMED = {
     ("lists", "windows"): "a change to another number of dims",
     ("llama", "reshape_for_broadcast"): OVER,
@@ -34,6 +36,16 @@ UNCONFIRMED = {
     ("llama", "FeedForward.__init__[ffn_dim_multiplier!=None]"): (
         "it assumes int(ffn_dim_multiplier * hidden_dim) >= 0"
     ),
+    **{
+        ("swin", f"SwinTransformerBlock[{BLOCK},{case}].__init__"): (
+            "it assumes int(dim * mlp_ratio) >= 0"
+        )
+        for case in (
+            f"window_size>={SIDE}",
+            f"window_size<{SIDE},shift_size>0",
+            f"window_size<{SIDE},shift_size<=0",
+        )
+    },
     ("settings", "SwiGLU.__init__[scale!=None]"): (
         "it assumes int(scale * hidden) >= 0"
     ),

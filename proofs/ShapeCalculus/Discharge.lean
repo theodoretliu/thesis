@@ -653,6 +653,87 @@ theorem leaves_sound {o : Obl} {l} (h : o.leaves = some l) (hv : Valid l) : o.va
     · cases h
       exact hv _ (List.mem_singleton.2 rfl) ρ hH
 
+/-! ## Easier questions
+
+A solver may give up on an obligation that it finds the answer to when there's less of
+it. Each of these is enough for the obligation it's made from. -/
+
+/-- Only the hyps that keep says to. -/
+def Obl.only (keep : Fact → Bool) (o : Obl) : Obl := ⟨o.hyps.filter keep, o.goal⟩
+
+theorem Obl.only_sound {keep} {o : Obl} (h : (o.only keep).valid) : o.valid := fun ρ hρ =>
+  h ρ fun φ hφ => hρ φ (List.mem_filter.1 hφ).1
+
+/-- The factors of a product. -/
+def Dim.facs : Dim → List Dim
+  | .bin .mul a b => a.facs ++ b.facs
+  | .lit 1 => []
+  | e => [e]
+
+theorem evM_append (ρ : Valn) (l m : List Dim) : evM ρ (l ++ m) = evM ρ l * evM ρ m := by
+  induction l with
+  | nil => simp [evM]
+  | cons a l ih => simp only [List.cons_append, evM, ih, Int.mul_assoc]
+
+theorem Dim.facs_ev (ρ : Valn) (e : Dim) : evM ρ e.facs = e.ev ρ := by
+  fun_induction Dim.facs e with
+  | case1 a b iha ihb => rw [evM_append, iha, ihb]; rfl
+  | case2 => simp [evM, Dim.ev]
+  | case3 e => simp [evM]
+
+/-- a * b = c * d, from a = c and b = d. -/
+def Obl.factors (o : Obl) : Option (List Obl) :=
+  match o.goal with
+  | .eq a b =>
+    if a.facs.length = b.facs.length ∧ 1 < a.facs.length then
+      some ((a.facs.zip b.facs).map fun p => ⟨o.hyps, .eq p.1 p.2⟩)
+    else none
+  | _ => none
+
+theorem evM_zip {ρ : Valn} : ∀ {l m : List Dim}, l.length = m.length →
+    (∀ p ∈ l.zip m, p.1.ev ρ = p.2.ev ρ) → evM ρ l = evM ρ m
+  | [], [], _, _ => rfl
+  | a :: l, b :: m, hl, h => by
+    simp only [List.length_cons, Nat.add_right_cancel_iff] at hl
+    simp only [List.zip_cons_cons, List.mem_cons, forall_eq_or_imp] at h
+    simp only [evM, h.1, evM_zip hl h.2]
+
+theorem Obl.factors_sound {o : Obl} {l} (h : o.factors = some l) (hv : Valid l) : o.valid := by
+  unfold Obl.factors at h
+  split at h
+  · rename_i a b hg
+    split at h
+    · rename_i hl
+      cases h
+      intro ρ hρ
+      rw [hg]
+      simp only [Fact.holds]
+      rw [← a.facs_ev, ← b.facs_ev]
+      exact evM_zip hl.1 fun p hp => hv _ (List.mem_map.2 ⟨p, hp, rfl⟩) ρ hρ
+    · cases h
+  · cases h
+
+/-- What may be asked instead of an obligation: all of any one of these. near says
+which hyps to keep for a goal. -/
+def Obl.tries (near : Obl → Fact → Bool) (o : Obl) : List (List Obl) :=
+  let close (o : Obl) : Obl := o.only (near o)
+  [close o] :: match o.factors with
+    | some l => [l.map close, l]
+    | none => []
+
+theorem Obl.tries_sound {near} {o : Obl} {l} (h : l ∈ o.tries near) (hv : Valid l) :
+    o.valid := by
+  simp only [Obl.tries, List.mem_cons] at h
+  rcases h with rfl | h
+  · exact Obl.only_sound (hv _ (List.mem_singleton.2 rfl))
+  · split at h
+    · rename_i m hm
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+      rcases h with rfl | rfl
+      · exact Obl.factors_sound hm fun p hp => Obl.only_sound (hv _ (List.mem_map.2 ⟨p, hp, rfl⟩))
+      · exact Obl.factors_sound hm hv
+    · cases h
+
 /-! ## The whole check -/
 
 /-- Checks a body, given hints. The result is what a solver still has to show, and

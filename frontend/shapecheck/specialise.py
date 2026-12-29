@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import copy
 import re
+import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Union
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 MAX_SPECIALISATIONS = 64
 # a loop over a constant range is unrolled, if its iterations differ, up to
 MAX_UNROLLED = 64
+MAX_LISTED = 1000  # numbers in a list that's computed
 SEQUENTIAL = "torch.nn.Sequential"
 MODULE_LIST, MODULE = "torch.nn.ModuleList", "torch.nn.Module"
 # loops over these only see modules and parameters that exist already
@@ -55,9 +57,11 @@ class ClassValue:
 
 @dataclass
 class ListValue:
-    """A list made here. An item may be *[C(...) for _ in range(n)]."""
+    """A list made here. An item may be *[C(...) for _ in range(n)]. It may stand
+    for a tuple too, unless it's known to be a list."""
 
     items: list[Any]
+    is_list: bool = field(default=False, compare=False)
 
 
 @dataclass
@@ -121,11 +125,12 @@ class NeedChoice(Exception):
 
 class NeedValue(Exception):
     """What __init__ makes depends on the values of these parameters, so it's
-    run for those that each caller gives."""
+    run for those that each caller gives. If it's soft, __init__ can also be
+    run for each of its cases, so a caller needn't know them."""
 
-    def __init__(self, names: list[str]):
+    def __init__(self, names: list[str], soft: bool = False):
         super().__init__(", ".join(names))
-        self.names = names
+        self.names, self.soft = names, soft
 
 
 class Raises(Exception):
@@ -134,6 +139,10 @@ class Raises(Exception):
     def __init__(self, stmt: ast.AST, what: str):
         super().__init__(what)
         self.stmt, self.what = stmt, what
+
+
+# the value of a parameter that a caller doesn't know, for a soft NeedValue
+SYMBOLIC = ast.Name("(symbolic)", ast.Load())
 
 
 # ---- what running __init__ leaves ----
@@ -185,6 +194,7 @@ class Param:
     kind: str  # "class", "function", "ints", "bools" or "plain"
     optional: bool
     options: list[str] = field(default_factory=list)  # a class's possible values
+    length: int | None = None  # of a Tuple[int, int]
 
 
 @dataclass
@@ -209,11 +219,14 @@ class Generic:
     tests: dict[str, ast.expr] = field(default_factory=dict)
     # what running it for some parameters' values, written out, gave: the
     # runs, or more parameters whose values it needs
-    fixed: dict[tuple[tuple[str, str], ...], Node | Leaf | list[str]] = field(default_factory=dict)
+    fixed: dict[tuple[tuple[str, str], ...], Node | Leaf | NeedValue] = field(default_factory=dict)
 
     def raising(self) -> list[Leaf]:
         """The runs that always raise."""
-        out, todo = [], [self.tree, *(t for t in self.fixed.values() if not isinstance(t, list))]
+        out, todo = (
+            [],
+            [self.tree, *(t for t in self.fixed.values() if not isinstance(t, NeedValue))],
+        )
         while todo:
             t = todo.pop(0)
             if isinstance(t, Node):
@@ -224,6 +237,8 @@ class Generic:
 
 
 NONE_OPTION, GIVEN = "None", "given"
+# the methods that change a list
+CHANGING = ("append", "extend", "insert", "pop", "remove", "clear", "reverse", "sort")
 CONTAINERS = {"List", "list", "Sequence", "Tuple", "tuple"}
 
 
@@ -274,6 +289,10 @@ class Specialiser:
         if g.sizes:
             return g
         for n in ast.walk(init):
+            if isinstance(n, ast.Assign) and any(isinstance(t, ast.Attribute) for t in n.targets):
+                if isinstance(n.value, (ast.Tuple, ast.List)) and n.value.elts:
+                    if not all(isinstance(x, ast.Constant) for x in n.value.elts):
+                        return g  # self.size = (h, w)
             if not isinstance(n, ast.Call):
                 continue
             q = self.t.qualname(n.func)
@@ -337,13 +356,15 @@ class Specialiser:
         ann = arg.annotation
         inner = None if ann is None else optional_inner(ann)
         optional = inner is not None
-        kind, options = "plain", []
+        kind, options, length = "plain", [], None
         ann = inner or ann
         if isinstance(ann, ast.Subscript):
             base = last_name(ann.value)
             if base in ("Type", "type"):
                 options = self.class_options(ann.slice)
-                kind = "class" if options else "plain"
+                # Type[nn.Module] is any class: one that a caller gives
+                known = options or self.t.qualname(ann.slice) == MODULE
+                kind = "class" if known else "plain"
             elif base == "Callable":
                 kind = "function"
             elif base in CONTAINERS:
@@ -354,7 +375,10 @@ class Specialiser:
                 )
                 if name in ("int", "bool") and more:
                     kind = name + "s"
-        return Param(arg, default, kind, optional, options)
+                elif not optional and base in ("Tuple", "tuple"):
+                    if all(last_name(x) == "int" for x in elts):
+                        kind, length = "ints", len(elts)
+        return Param(arg, default, kind, optional, options, length)
 
     def class_options(self, e: ast.expr) -> list[str]:
         """The classes in Type[C] or Type[Union[C, D]]; none if there's one
@@ -421,19 +445,29 @@ class Specialiser:
             try:
                 return self.run_for(g, e, {})
             except NeedValue as need:
-                g.fixed[()] = need.names
+                g.fixed[()] = need
         fixed: dict[str, Value] = {}
         key: tuple[tuple[str, str], ...] = ()
-        while isinstance(found := g.fixed[key], list):
+        while isinstance(found := g.fixed[key], NeedValue):
             if given is None:
                 return None
-            fixed.update({n: given(n) for n in found})
+            for n in found.names:
+                try:
+                    fixed[n] = given(n)
+                except NeedValue as need:
+                    if not found.soft:
+                        raise
+                    raise NeedValue(need.names, soft=True) from None
+                except FrontendError:
+                    if not found.soft:
+                        raise
+                    fixed[n] = SYMBOLIC
             key = tuple((n, show(v)) for n, v in fixed.items())
             if key not in g.fixed:
                 try:
                     g.fixed[key] = self.run_for(g, e, fixed)
                 except NeedValue as need:
-                    g.fixed[key] = need.names
+                    g.fixed[key] = need
                 except FrontendError as err:
                     if g.error is not err:
                         raise
@@ -458,7 +492,8 @@ class Specialiser:
             raise
         finally:
             g.running = False
-        self.label(g, tree, {}, {}, [f"{n}={show(v)}" for n, v in fixed.items()])
+        known = [f"{n}={show(v)}" for n, v in fixed.items() if v is not SYMBOLIC]
+        self.label(g, tree, {}, {}, known)
         if not fixed:
             g.tree = tree
         return tree
@@ -532,7 +567,7 @@ class Specialiser:
             if key in g.tests:
                 given = {}
                 for n in ast.walk(g.tests[key]):
-                    if isinstance(n, ast.Name):
+                    if isinstance(n, ast.Name) and n.id.partition("[")[0] in env:
                         base, _, i = n.id.partition("[")
                         v = self.item(env[base], int(i[:-1]), base, call) if i else env[base]
                         given[n.id] = expr_of(v, call)
@@ -598,9 +633,46 @@ class Specialiser:
         func = ast.copy_location(ast.Name(tree.name, ast.Load()), call.func)
         return ast.copy_location(ast.Call(func, [], keywords), call)
 
+    def attribute_of(self, call: ast.Call, attr: str, v: ast.expr, e: ast.AST) -> Value | None:
+        """What a specialisation's __init__ assigned to an attribute, for a
+        module v that call made: its number, or a tuple of ints, where those
+        that aren't known are attributes of v."""
+        name = call.func.id if isinstance(call.func, ast.Name) else None
+        leaf = next((x for g in self.generics.values() for x in g.leaves if x.name == name), None)
+        if leaf is None:
+            return None
+        given = {k.arg: k.value for k in call.keywords}
+        given |= {a.arg: d for a, d in leaf.params if d is not None and a.arg not in given}
+        values = {
+            s.targets[0].attr: s.value
+            for s in leaf.body
+            if isinstance(s, ast.Assign) and isinstance(s.targets[0], ast.Attribute)
+        }
+
+        def number(attr: str) -> ast.expr | None:
+            """The int, over what the call is given."""
+            if attr not in values or not is_int(values[attr]):
+                return None
+            names = {n.id for n in ast.walk(values[attr]) if isinstance(n, ast.Name)}
+            if names - given.keys() - {"min", "max"}:
+                return None
+            return at(copy.copy(replace_names(values[attr], given)), e)
+
+        items = leaf.statics.get(attr)
+        if isinstance(items, ListValue):
+            return ListValue(
+                [
+                    number(f"{attr}[{i}]") or at(ast.Attribute(v, f"{attr}[{i}]", ast.Load()), e)
+                    for i in range(len(items.items))
+                ]
+            )
+        return number(attr)
+
     def item(self, v: Value, i: int, name: str, e: ast.AST) -> Value:
         if isinstance(v, ListParam):
             return ast.copy_location(ast.Name(f"{v.name}[{i}]", ast.Load()), e)
+        if isinstance(v, ast.Tuple):
+            v = ListValue(list(v.elts))
         if isinstance(v, ListValue) and not any(isinstance(x, ast.Starred) for x in v.items):
             if i < len(v.items):
                 return v.items[i]
@@ -612,6 +684,8 @@ class Specialiser:
             return
         if isinstance(v, ListParam):
             raise FrontendError(f"passing `{v.name}` on, a list, isn't supported yet", e)
+        if isinstance(v, ast.Tuple):
+            v = ListValue(list(v.elts))
         if not isinstance(v, ListValue) or any(isinstance(x, ast.Starred) for x in v.items):
             raise FrontendError(f"`{name}` must be a list written out here", e)
         if len(v.items) < n or (exact and len(v.items) != n):
@@ -652,7 +726,7 @@ class Specialiser:
                 for s in g.node.body
                 if not (isinstance(s, ast.FunctionDef) and s.name in g.inlined)
             ]
-            if any(isinstance(v, (Modules, Space)) for v in leaf.statics.values()):
+            if any(not isinstance(v, ast.expr) for v in leaf.statics.values()):
                 node.body = [
                     self.unrolled(g, leaf, s) if isinstance(s, ast.FunctionDef) else s
                     for s in node.body
@@ -793,8 +867,12 @@ class Evaluator:
         """The value given to a parameter p, which has to be known, since what
         the class called name makes depends on it."""
         items = v.elts if isinstance(v, ast.Tuple) else v.items if isinstance(v, ListValue) else [v]
-        if all(isinstance(x, ast.Constant) or number_of(x) is not None for x in items):
-            return v if items == [v] else ListValue(list(items))
+        if all(
+            isinstance(x, (ast.Constant, ClassValue)) or number_of(x) is not None for x in items
+        ):
+            if items == [v]:
+                return v
+            return ListValue(list(items), isinstance(v, ListValue) and v.is_list)
         self.needs(items)
         raise FrontendError(
             f"what `{name}` is made of depends on `{p}`, so its value must be written out here", e
@@ -811,6 +889,18 @@ class Evaluator:
             "known here",
             e,
         )
+
+    def whole(self, v: Value) -> bool:
+        """Whether v is arithmetic on what's known to be ints."""
+        return False
+
+    def sized(self, v: Value) -> bool:
+        """Whether v is an int that decides a size in a method's annotation."""
+        return False
+
+    def decided(self, test: ast.expr, e: ast.AST) -> bool:
+        """The caller's choice for a test that decides which class there is."""
+        return self.decide(test, "this", e)
 
     def attribute(self, e: ast.Attribute) -> Value | None:
         return None
@@ -833,10 +923,14 @@ class Evaluator:
             return self.eval_attribute(e)
         if isinstance(e, ast.Subscript):
             v = self.eval(e.value)
-            if isinstance(e.slice, ast.Slice):
+            if isinstance(e.slice, ast.Slice) and isinstance(
+                v, (ast.Tuple, ListParam, ListValue, Modules)
+            ):
                 return self.eval_slice(v, e)
+            if not isinstance(v, (ast.Tuple, ListParam, ListValue, Modules)):
+                return at(ast.Subscript(expr_of(v, e), self.index(e.slice), ast.Load()), e)
             i = self.eval(e.slice)
-            if isinstance(v, ast.Tuple) and all(isinstance(x, ast.Constant) for x in v.elts):
+            if isinstance(v, ast.Tuple):
                 v = ListValue(list(v.elts))
             if isinstance(v, Modules):
                 v = ListValue(v.items)
@@ -864,8 +958,10 @@ class Evaluator:
                 else:
                     items.append(self.eval(x))
             if isinstance(e, ast.List):
-                return ListValue(items)
-            return at(ast.Tuple([expr_of(x, e) for x in items], ast.Load()), e)
+                return ListValue(items, is_list=not getattr(e, "maybe_tuple", False))
+            new = at(ast.Tuple([expr_of(x, e) for x in items], ast.Load()), e)
+            new.is_tuple = True  # and not a list that's given for one
+            return new
         if isinstance(e, ast.UnaryOp):
             return fold(at(ast.UnaryOp(e.op, self.expr(e.operand)), e))
         if isinstance(e, ast.BinOp):
@@ -892,6 +988,8 @@ class Evaluator:
             for i, x in enumerate(e.values):
                 v = self.eval(x)
                 b, is_last = truth(v), i == len(e.values) - 1
+                if b is None and not values and not is_last and self.sized(v):
+                    b = self.decided(v, e)
                 if (b is stop or is_last) and not values:
                     return v
                 if b is None or b is stop or is_last:
@@ -905,7 +1003,10 @@ class Evaluator:
             test = self.test(e.test)
             if isinstance(test, bool):
                 return self.eval(e.body if test else e.orelse)
-            return at(ast.IfExp(test, self.expr(e.body), self.expr(e.orelse)), e)
+            body, orelse = self.eval(e.body), self.eval(e.orelse)
+            if isinstance(body, ClassValue) or isinstance(orelse, ClassValue):
+                return body if self.decided(test, e) else orelse
+            return at(ast.IfExp(test, expr_of(body, e), expr_of(orelse, e)), e)
         if isinstance(e, ast.ListComp):
             return self.eval_comprehension(e)
         if isinstance(e, (ast.JoinedStr, ast.Dict)) and not any(
@@ -927,6 +1028,11 @@ class Evaluator:
         if found is not None:
             return found
         v = self.eval(e.value)
+        made = self.made(v)
+        if made is not None:
+            found = self.sp.attribute_of(made, e.attr, v, e)
+            if found is not None:
+                return found
         if isinstance(v, Space):
             if e.attr not in v.attrs:
                 raise FrontendError(f"`{ast.unparse(e)}` isn't assigned yet", e)
@@ -942,6 +1048,19 @@ class Evaluator:
             raise FrontendError(f"`{ast.unparse(e)}` isn't known", e)
         whole = self.sp.class_value(e)
         return whole or at(ast.Attribute(expr_of(v, e), e.attr, ast.Load()), e)
+
+    def made(self, v: Value) -> ast.Call | None:
+        """The call that made the module v, if it's known."""
+        return v if isinstance(v, ast.Call) else None
+
+    def index(self, i: ast.expr) -> ast.expr:
+        """An array's index."""
+        if isinstance(i, ast.Tuple):
+            return at(ast.Tuple([self.index(x) for x in i.elts], ast.Load()), i)
+        if isinstance(i, ast.Slice):
+            parts = [None if x is None else self.expr(x) for x in (i.lower, i.upper, i.step)]
+            return at(ast.Slice(*parts), i)
+        return self.expr(i)
 
     def eval_slice(self, v: Value, e: ast.Subscript) -> Value:
         """v[a:b:c], of a list or tuple whose items are known."""
@@ -959,7 +1078,7 @@ class Evaluator:
         part = items[slice(*parts)]
         if isinstance(v, ast.Tuple):
             return at(ast.Tuple(part, ast.Load()), e)
-        return type(v)(part)
+        return ListValue(part, v.is_list) if isinstance(v, ListValue) else type(v)(part)
 
     def eval_compare(self, e: ast.Compare) -> Value:
         values = [self.eval(x) for x in [e.left, *e.comparators]]
@@ -1015,6 +1134,8 @@ class Evaluator:
         gen = e.generators[0]
         saved = dict(self.env)
         over = self.eval(gen.iter)
+        if isinstance(over, ast.Call) and self.sp.t.qualname(over.func) == "torch.linspace":
+            over = self.spaced(over)
         items = over.elts if isinstance(over, ast.Tuple) else None
         items = over.items if isinstance(over, ListValue) else items
         if items is not None and not gen.ifs:
@@ -1025,15 +1146,23 @@ class Evaluator:
                     self.env[gen.target.id] = x
                     out.append(self.eval(e.elt))
                 self.env = saved
-                return ListValue(out)
+                return ListValue(out, isinstance(e, ast.ListComp))
         self.free(gen.target.id, e)
         try:
             over = self.eval(gen.iter)
             elt = self.expr(e.elt)
             ifs = [self.expr(x) for x in gen.ifs]
         except Irregular as err:
-            self.env = saved
+            self.env = dict(saved)
             self.needs([over])
+            bounds = [number_of(x) for x in over.args] if isinstance(over, ast.Call) else [None]
+            if all(type(b) is int for b in bounds) and not gen.ifs:
+                if ast.unparse(over.func) == "range" and len(range(*bounds)) <= MAX_UNROLLED:
+                    out = []
+                    for i in range(*bounds):
+                        self.env[gen.target.id] = at(ast.Constant(i), e)
+                        out.append(self.eval(e.elt))
+                    return ListValue(out, isinstance(e, ast.ListComp))
             raise FrontendError(f"`{ast.unparse(e)}` isn't supported: {err}", e) from None
         finally:
             self.env = saved
@@ -1043,6 +1172,23 @@ class Evaluator:
         if isinstance(over, ast.Call) and not ifs:
             return ListValue([at(ast.Starred(comp, ast.Load()), e)])
         return comp
+
+    def spaced(self, e: ast.Call) -> Value:
+        """The numbers in torch.linspace(a, b, n), which decide what's made if
+        they're a module's rate, say. They're close to what torch gives: exactly
+        that at both ends, and so on the same side of 0."""
+        if e.keywords or len(e.args) != 3:
+            return e
+        a, b, n = (number_of(x) for x in e.args)
+        if None in (a, b, n) or type(n) is not int or not 0 <= n <= MAX_LISTED:
+            self.needs(e.args)
+            return e
+        step = (b - a) / max(n - 1, 1)
+        xs = [a + i * step if 2 * i < n else b - (n - 1 - i) * step for i in range(n)]
+        xs = [struct.unpack("f", struct.pack("f", x))[0] for x in xs]
+        if any(x < 0 for x in xs):
+            return e
+        return ListValue([at(ast.Constant(x), e) for x in xs])
 
     def free(self, name: str, e: ast.AST) -> None:
         """Let name stand for itself, as a loop's variable."""
@@ -1101,6 +1247,9 @@ class Evaluator:
                         return at(ast.Tuple(list(v.items), ast.Load()), e)
                 if isinstance(v, (ListValue, ListParam)):
                     return ListValue(list(v.items)) if isinstance(v, ListValue) else v
+        found = self.builtin(e)
+        if found is not None:
+            return found
         if not e.keywords:
             q = self.sp.t.qualname(e.func)
             if q == MODULE and not e.args:
@@ -1124,6 +1273,67 @@ class Evaluator:
             for x in args
         ]
         return fold(at(ast.Call(func, exprs, keywords), e))
+
+    def builtin(self, e: ast.Call) -> Value | None:
+        """min, max or sum of a tuple or list, isinstance(x, list), int(n), or
+        an item() that's known. None for another call."""
+        f = e.func
+        if isinstance(f, ast.Attribute) and f.attr == "item" and not e.args:
+            x = self.eval(f.value)
+            return x if number_of(x) is not None else None
+        if not isinstance(f, ast.Name) or f.id in self.env or e.keywords:
+            return None
+        if f.id == "isinstance" and len(e.args) == 2:
+            v, kinds = self.eval(e.args[0]), e.args[1]
+            kinds = kinds.elts if isinstance(kinds, ast.Tuple) else [kinds]
+            if all(isinstance(k, ast.Name) and k.id in TYPES for k in kinds):
+                if isinstance(v, (ListValue, ListParam, ast.Tuple)):
+                    either = {"list", "tuple"} & {k.id for k in kinds}
+                    if len(either) == 1:
+                        self.needs([v])
+                        if getattr(v, "is_list", False):
+                            return boolean("list" in either, e)
+                        if getattr(v, "is_tuple", False):
+                            return boolean("tuple" in either, e)
+                        raise FrontendError(
+                            f"whether `{ast.unparse(e.args[0])}` is a list or a tuple isn't known",
+                            e,
+                        )
+                    return boolean(bool(either), e)
+                if number_of(v) is not None or isinstance(v, ast.Constant):
+                    x = v.value if isinstance(v, ast.Constant) else number_of(v)
+                    return boolean(isinstance(x, tuple(TYPES[k.id] for k in kinds)), e)
+                self.needs([v])
+            return None
+        if f.id == "int" and len(e.args) == 1:
+            x = self.eval(e.args[0])
+            n = number_of(x)
+            if type(n) is int or self.whole(x):
+                return x
+            if n is not None and n >= 0:
+                return at(ast.Constant(int(n)), e)
+            return None
+        if f.id not in ("min", "max", "sum") or not e.args or f.id == "sum" and len(e.args) > 1:
+            return None
+        values = [self.eval(x) for x in e.args]
+        if len(values) == 1:
+            if isinstance(values[0], ListParam):
+                self.needs(values)
+            v = values[0]
+            values = v.elts if isinstance(v, ast.Tuple) else getattr(v, "items", None)
+            if not isinstance(values, list) or any(isinstance(x, ast.Starred) for x in values):
+                return None
+        numbers = [number_of(x) for x in values]
+        if None not in numbers and (numbers or f.id == "sum"):
+            n = {"min": min, "max": max, "sum": sum}[f.id](numbers)
+            return at(ast.Constant(n), e) if n >= 0 else None
+        if len(e.args) > 1 or not values or not all(is_int(x) for x in values):
+            return None
+        out = values[0]
+        for x in values[1:]:
+            pair = ast.BinOp(out, ast.Add(), x) if f.id == "sum" else ast.Call(f, [out, x], [])
+            out = fold(at(pair, e))
+        return out
 
     def length(self, v: ListValue | ListParam, e: ast.AST) -> Value:
         if isinstance(v, (ListValue, Modules)):
@@ -1157,7 +1367,9 @@ class Run(Evaluator):
         self, sp: Specialiser, g: Generic, choices: dict[str, str], fixed: dict[str, Value]
     ):
         super().__init__(sp)
-        self.g, self.choices, self.fixed = g, choices, fixed
+        self.g, self.choices = g, choices
+        self.fixed = {n: v for n, v in fixed.items() if v is not SYMBOLIC}
+        self.symbolic = fixed.keys() - self.fixed.keys()
         self.attributes: dict[str, Value] = {}
         self.out: list[tuple[str | None, Any, ast.stmt]] = []
         self.lengths: dict[str, tuple[int, bool]] = {}
@@ -1192,8 +1404,16 @@ class Run(Evaluator):
                     if name in params and not self.flag(n.id):
                         names.append(name)
         names = [n for n in dict.fromkeys(names) if n not in self.fixed]
-        if names:
+        if names and not self.symbolic.issuperset(names):
             raise NeedValue(names)
+
+    def floats(self) -> set[str]:
+        """The floats that __init__ is given."""
+        return {
+            p.arg.arg
+            for p in self.g.params
+            if p.kind == "plain" and not p.optional and last_name(p.arg.annotation) == "float"
+        }
 
     def ints(self) -> set[str]:
         """The ints that __init__ is given."""
@@ -1214,20 +1434,37 @@ class Run(Evaluator):
 
     def test(self, e: ast.expr) -> bool | ast.expr:
         t = super().test(e)
-        found = None if isinstance(t, bool) else conditions.of_test(t, self.ints())
+        found = None if isinstance(t, bool) else self.condition(t)
         if found is not None:
             value = conditions.implied(found[0], self.known())
             if value is not None:
                 return value == found[2]
         return t
 
+    def condition(self, test: ast.expr) -> tuple[str, ast.expr, bool] | None:
+        return conditions.of_test(test, self.ints(), self.floats())
+
     def decide(self, test: ast.expr, name: str, e: ast.AST) -> bool:
-        found = conditions.of_test(test, self.ints())
+        inner = next((n for n in ast.walk(test) if isinstance(n, ast.IfExp)), None)
+        if inner is not None and self.condition(inner.test) is not None:
+            # (0 if small else shift) > 0
+            chosen = inner.body if self.decide(inner.test, name, e) else inner.orelse
+            test = replace_node(test, inner, chosen)
+            holds = truth(test)
+            return self.decide(test, name, e) if holds is None else holds
+        found = self.condition(test)
         if found is None:
             return super().decide(test, name, e)
         key, base, holds = found
         value = conditions.implied(key, self.known())
         if value is None:
+            if any(not (isinstance(v, ClassValue) or is_none(v)) for v in self.fixed.values()):
+                # it's run for what callers give already: if they know this
+                # too, there are fewer cases
+                names = {n.id.partition("[")[0] for n in ast.walk(base) if isinstance(n, ast.Name)}
+                names = {p.arg.arg for p in self.g.params} & names - self.fixed.keys()
+                if names - self.symbolic:
+                    raise NeedValue(sorted(names - self.symbolic), soft=True)
             self.g.tests[key] = base
             value = self.choose(key, ["True", "False"]) == "True"
         return value == holds
@@ -1250,6 +1487,10 @@ class Run(Evaluator):
                 name = ListParam(n, p.kind[:-1])
             elif p.kind == "function":
                 name = FunctionParam(n)
+            if p.length is not None:
+                self.lengths[n] = (p.length, True)
+                items = [ast.Name(f"{n}[{i}]", ast.Load()) for i in range(p.length)]
+                name = at(ast.Tuple([at(x, p.arg) for x in items], ast.Load()), p.arg)
             name = self.fixed.get(n, name)
             ann = optional_inner(p.arg.annotation) or p.arg.annotation if p.arg.annotation else None
             if isinstance(name, ListValue) and isinstance(ann, ast.Subscript):
@@ -1312,6 +1553,8 @@ class Run(Evaluator):
             isinstance(v, (ListParam, FunctionParam)) or (isinstance(v, ast.Name) and v.id == name)
         ):
             return v
+        if p.kind == "class" and not p.options:
+            raise NeedValue([name])
         if p.kind == "class":
             options = ([NONE_OPTION] if p.optional else []) + p.options
             o = self.choose(name, options)
@@ -1383,6 +1626,12 @@ class Run(Evaluator):
         fn = self.g.methods.get(e.attr)
         return None if fn is None or not self.sp.makes(self.g, fn) else MethodValue(fn)
 
+    def made(self, v: Value) -> ast.Call | None:
+        if isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name):
+            if v.value.id == self.g.self_name:
+                v = self.attributes.get(v.attr)
+        return super().made(v)
+
     def method(self, e: ast.Call, fn: ast.FunctionDef) -> Value:
         """self.f(...): f's body is run here."""
         from .translate import bound_arguments
@@ -1447,6 +1696,16 @@ class Run(Evaluator):
                 out.append(at(ast.Assign([at(target, s)], v), where))
             return ast.Attribute(ast.Name(self.g.self_name, ast.Load()), names[id(v)], ast.Load())
 
+        def ints(path: str, v: ListValue, s: ast.stmt) -> ListValue:
+            """Assign a tuple's ints to attributes called size[0] and so on."""
+            items = []
+            for i, x in enumerate(v.items):
+                me = at(ast.Name(self.g.self_name, ast.Load()), s)
+                target = at(ast.Attribute(me, f"{path}[{i}]", ast.Store()), s)
+                out.append(at(ast.Assign([target], x), s))
+                items.append(x if number_of(x) is not None else load(target))
+            return ListValue(items)
+
         def emit(entries: list[tuple[str | None, Any, ast.stmt]]) -> None:
             nonlocal out
             last = {attr: i for i, (attr, _, _) in enumerate(entries) if attr is not None}
@@ -1472,6 +1731,10 @@ class Run(Evaluator):
                 if attr is not None and last[attr] == i and isinstance(x, (Modules, Space)):
                     statics[attr] = flat(attr, x, s)
                     continue
+                if attr is not None and isinstance(x, ListValue):
+                    if last[attr] == i:
+                        statics[attr] = ints(attr, x, s)
+                    continue
                 if attr is None or last[attr] != i:
                     if not isinstance(x, ast.Call) or id(x) in used:
                         continue
@@ -1485,6 +1748,8 @@ class Run(Evaluator):
         for attr, v in self.attributes.items():
             if isinstance(v, ast.Tuple):
                 v = ListValue(list(v.elts))
+            if attr in statics:
+                continue
             if isinstance(v, ast.Constant) or (
                 isinstance(v, ListValue) and all(isinstance(x, ast.Constant) for x in v.items)
             ):
@@ -1519,7 +1784,9 @@ class Run(Evaluator):
             value = self.eval(s.value)
             if isinstance(value, ListValue) and not isinstance(s.value, (ast.List, ast.ListComp)):
                 copied = isinstance(s.value, (ast.BinOp, ast.Subscript, ast.Call))
-                if not (copied and self.method_of(s.value) is None):
+                if not (copied and self.method_of(s.value) is None) and not (
+                    self.unchanged(s.value) and all(self.unchanged(t) for t in targets)
+                ):
                     raise FrontendError(
                         f"`{first_line(s)}` gives a list a second name, which would change with it",
                         s,
@@ -1527,9 +1794,12 @@ class Run(Evaluator):
             self.assign(s.targets[0] if isinstance(s, ast.Assign) else s.target, value, s)
             return None
         if isinstance(s, ast.AugAssign):
-            x = copy.copy(s.target)
-            x.ctx = ast.Load()
-            old = self.eval(x)
+            old = self.eval(load(s.target))
+            if isinstance(old, ast.Subscript):
+                # x[:, 0] += 1, of an array: its shape stays what it is
+                x = self.written(old, s.target)
+                self.out.append((None, at(ast.AugAssign(x, s.op, self.expr(s.value)), s), s))
+                return None
             if isinstance(old, ListValue):
                 more = self.eval(s.value)
                 if isinstance(s.target, ast.Name):
@@ -1597,16 +1867,45 @@ class Run(Evaluator):
         f = self.eval(e.func) if isinstance(e, ast.Call) else None
         return f if isinstance(f, MethodValue) else None
 
+    def unchanged(self, x: ast.expr) -> bool:
+        """Whether nothing in the class changes the list called x in place."""
+        if not isinstance(x, (ast.Name, ast.Attribute)) or self.calls:
+            return False
+        if isinstance(x, ast.Attribute) and self.g.node.name in self.sp.names:
+            return False
+        name = x.id if isinstance(x, ast.Name) else x.attr
+
+        def named(n: ast.AST) -> bool:
+            return (isinstance(n, ast.Name) and n.id == name) or (
+                isinstance(n, ast.Attribute) and n.attr == name
+            )
+
+        for n in ast.walk(self.sp.tree):
+            if isinstance(n, ast.Attribute) and n.attr in CHANGING and named(n.value):
+                return False
+            if isinstance(n, ast.Subscript) and not isinstance(n.ctx, ast.Load) and named(n.value):
+                return False
+            if isinstance(n, ast.AugAssign) and named(n.target):
+                return False
+        return True
+
     def own_list(self, name: str, s: ast.stmt) -> None:
         """An error if a list to change is one that a method was passed."""
         if name in self.borrowed:
             raise FrontendError(f"`{name}` is the caller's list, so it can't be changed here", s)
 
+    def written(self, x: ast.Subscript, e: ast.expr) -> ast.expr:
+        """x[i], to assign to, where x is an array that's a local again."""
+        name = ast.unparse(e.value)
+        local = at(ast.Name(f"({name} on line {e.lineno})", ast.Store()), e)
+        self.out.append((None, at(ast.Assign([local], x.value), e), e))
+        return at(ast.Subscript(load(local), x.slice, ast.Store()), e)
+
     def assign(self, target: ast.expr, value: Value, s: ast.stmt) -> None:
         if isinstance(target, ast.Name):
             self.env[target.id] = value
             self.borrowed.discard(target.id)
-            if isinstance(value, ast.Call):
+            if isinstance(value, ast.Call) and not is_plain(value):
                 self.out.append((None, value, s))  # it's made, even if it isn't used
             return
         if (
@@ -1623,6 +1922,12 @@ class Run(Evaluator):
             self.attributes[target.attr] = value
             if isinstance(value, FunctionParam):
                 value = at(ast.Name(value.name, ast.Load()), s)
+            if isinstance(value, ast.Tuple) or (isinstance(value, ListValue) and value.items):
+                items = value.elts if isinstance(value, ast.Tuple) else value.items
+                if all(is_int(x) for x in items):
+                    value = ListValue(list(items))
+                    self.out.append((target.attr, value, s))
+                    return
             if isinstance(value, (ast.expr, Modules, Space)):
                 self.out.append((target.attr, value, s))
             return
@@ -1630,6 +1935,12 @@ class Run(Evaluator):
             base = self.eval(target.value)
             if isinstance(base, Space):
                 base.attrs[target.attr] = value
+                return
+        if isinstance(target, ast.Subscript):
+            old = self.eval(load(target))
+            if isinstance(old, ast.Subscript):
+                x = self.written(old, target)
+                self.out.append((None, at(ast.Assign([x], expr_of(value, s)), s), s))
                 return
         if isinstance(target, ast.Tuple) and isinstance(value, (ast.Tuple, ListValue)):
             items = value.elts if isinstance(value, ast.Tuple) else value.items
@@ -1665,8 +1976,7 @@ class Run(Evaluator):
         """Keep an `if` on ints that only decides which attributes there are,
         or what ints are, for the translator, which checks each case. False,
         having done nothing, if it decides more than that."""
-        found = conditions.of_test(test, self.ints())
-        if found is None:
+        if self.condition(test) is None:
             return False
         before = self.snapshot()
         calls = list(self.calls)
@@ -1736,14 +2046,38 @@ class Run(Evaluator):
             self.out.append((None, Kept(test, *added), s))
         return True
 
+    def whole(self, v: Value) -> bool:
+        return is_int(v) and all(
+            n.id in self.ints() or n.id in ("min", "max")
+            if isinstance(n, ast.Name)
+            else type(n.value) is int
+            for n in ast.walk(v)
+            if isinstance(n, (ast.Name, ast.Constant))
+        )
+
+    def sized(self, v: Value) -> bool:
+        return isinstance(v, ast.Name) and v.id in self.g.sizes and v.id in self.ints()
+
+    def decided(self, test: ast.expr, e: ast.AST) -> bool:
+        for n in ast.walk(test):
+            if isinstance(n, ast.Name) and self.flag(n.id) and n.id not in self.choices:
+                self.choose(n.id, ["True", "False"])
+        return self.structural(test, e)
+
     def structural(self, test: ast.expr, s: ast.If) -> bool:
         """Whether a test of ints holds, which decides what __init__ makes."""
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             return not self.structural(test.operand, s)
+        if isinstance(test, ast.Constant):
+            return bool(test.value)
+        if isinstance(test, ast.Name) and test.id in self.choices:
+            return self.choices[test.id] == "True"
         if isinstance(test, ast.BoolOp):
             stop = isinstance(test.op, ast.Or)
             return stop if any(self.structural(v, s) == stop for v in test.values) else not stop
-        if conditions.of_test(test, self.ints()) is None:
+        if self.condition(test) is None and not any(
+            isinstance(n, ast.IfExp) for n in ast.walk(test)
+        ):
             self.needs([test])
             raise FrontendError(
                 f"`if {ast.unparse(s.test)}:` depends on the values of ints, so what "
@@ -1983,6 +2317,13 @@ def at(new, old):
     return ast.copy_location(new, old)
 
 
+def load(t: ast.expr) -> ast.expr:
+    """A target, as the value it has."""
+    t = copy.copy(t)
+    t.ctx = ast.Load()
+    return t
+
+
 def none(e: ast.AST) -> ast.expr:
     return at(ast.Constant(None), e)
 
@@ -2010,9 +2351,13 @@ def dump(v: Any) -> str:
 
 
 def show(v: Value) -> str:
-    """A constant, or a list of them, without spaces."""
+    """A constant, or a list or tuple of them, without spaces. __init__ is only
+    run once for those that are shown alike."""
     if isinstance(v, ListValue):
-        return "[" + ",".join(show(x) for x in v.items) + "]"
+        items = ",".join(show(x) for x in v.items)
+        return f"[{items}]" if v.is_list else f"({items})"
+    if isinstance(v, ClassValue):
+        return v.name
     return re.sub(r"\s+", "", ast.unparse(v))
 
 
@@ -2023,7 +2368,9 @@ def expr_of(v: Any, e: ast.AST) -> ast.expr:
     if isinstance(v, ClassValue):
         return v.expr
     if isinstance(v, ListValue):
-        return at(ast.List([expr_of(x, e) for x in v.items], ast.Load()), e)
+        items = at(ast.List([expr_of(x, e) for x in v.items], ast.Load()), e)
+        items.maybe_tuple = not v.is_list
+        return items
     if isinstance(v, FunctionParam):
         return at(ast.Name(v.name, ast.Load()), e)
     if isinstance(v, ListParam):
@@ -2044,12 +2391,17 @@ def walk(v: Any):
 def is_int(v: Any) -> bool:
     """Whether a value is arithmetic on ints, or a number."""
     allowed = (ast.Name, ast.Constant, ast.BinOp, ast.IfExp, ast.Compare)
-    return (
-        isinstance(v, ast.expr)
-        and not is_none(v)
-        and isinstance(v, allowed)
-        and all(isinstance(n, allowed) for n in ast.walk(v) if isinstance(n, ast.expr))
-    )
+    if isinstance(v, ast.Call) and is_plain(v) and v.func.id in ("min", "max"):
+        return all(is_int(x) for x in v.args)
+    if not isinstance(v, allowed) or is_none(v):
+        return False
+    return all(is_int(n) for n in ast.iter_child_nodes(v) if isinstance(n, ast.expr))
+
+
+def is_plain(e: ast.Call) -> bool:
+    """Whether a call only computes an int or a slice, whose value is used
+    where it's needed."""
+    return isinstance(e.func, ast.Name) and e.func.id in ("slice", "min", "max", "int")
 
 
 def is_attribute(v: Any) -> bool:
@@ -2084,6 +2436,7 @@ def truth(v: Value) -> bool | None:
     return None
 
 
+TYPES = {"list": list, "tuple": tuple, "int": int, "float": float, "bool": bool, "str": str}
 ARITHMETIC = {
     ast.Add: lambda a, b: a + b,
     ast.Sub: lambda a, b: a - b,
@@ -2112,6 +2465,10 @@ def fold(e: ast.expr) -> ast.expr:
         if isinstance(e.op, ast.USub) and type(n) is int and n > 0:
             return e  # a literal, as the translator reads it
         return e
+    if isinstance(e, ast.Call) and is_plain(e) and e.func.id in ("min", "max") and not e.keywords:
+        ns = [number_of(x) for x in e.args]
+        if len(ns) > 1 and None not in ns:
+            return at(ast.Constant((min if e.func.id == "min" else max)(ns)), e)
     if isinstance(e, ast.BinOp) and type(e.op) in ARITHMETIC:
         a, b = number(e.left), number(e.right)
         if isinstance(a, int) and isinstance(b, int):
@@ -2121,12 +2478,24 @@ def fold(e: ast.expr) -> ast.expr:
                 return e
             n = ARITHMETIC[type(e.op)](int(a), int(b))
             return at(ast.Constant(n), e) if n >= 0 else e
+        if isinstance(e.op, ast.FloorDiv) and type(b) is int and b == 1 and is_int(e.left):
+            return e.left
         # n * 1 is n, for the ints that this has
         if isinstance(e.op, ast.Mult) and type(b) is int and b == 1:
             return e.left
         if isinstance(e.op, ast.Mult) and type(a) is int and a == 1:
             return e.right
         return e
+    if isinstance(e, ast.Compare) and len(e.ops) == 1 and isinstance(e.ops[0], (ast.Is, ast.IsNot)):
+        both = [e.left, e.comparators[0]]
+        if all(isinstance(x, ast.Constant) for x in both) and any(is_none(x) for x in both):
+            return boolean(all(is_none(x) for x in both) == isinstance(e.ops[0], ast.Is), e)
+    if isinstance(e, ast.Compare) and len(e.ops) > 1:
+        parts = [e.left, *e.comparators]
+        if all(number_of(x) is not None for x in parts) and all(type(o) in COMPARE for o in e.ops):
+            xs = [number_of(x) for x in parts]
+            holds = all(COMPARE[type(o)](a, b) for o, a, b in zip(e.ops, xs, xs[1:]))
+            return boolean(holds, e)
     if isinstance(e, ast.Compare) and len(e.ops) == 1 and type(e.ops[0]) in COMPARE:
         a, b = number(e.left), number(e.comparators[0])
         both = [e.left, e.comparators[0]]
@@ -2173,6 +2542,19 @@ def is_need(s: Any) -> bool:
 
 def only_raises(s: ast.If) -> bool:
     return not s.orelse and len(s.body) == 1 and isinstance(s.body[0], ast.Raise)
+
+
+def replace_node(e: ast.expr, old: ast.AST, new: ast.expr) -> ast.expr:
+    """e with new in place of old, folded."""
+    if e is old:
+        return new
+    e = copy.copy(e)
+    for k, v in ast.iter_fields(e):
+        if isinstance(v, ast.expr):
+            setattr(e, k, replace_node(v, old, new))
+        elif isinstance(v, list):
+            setattr(e, k, [replace_node(x, old, new) if isinstance(x, ast.expr) else x for x in v])
+    return fold(e)
 
 
 def raised(s: ast.stmt) -> str:

@@ -75,6 +75,7 @@ methods check.
 | U-Net | Check latent diffusion's U-Net and autoencoder: lists of different modules, a stack of arrays | done | [41-unet-goal.md](41-unet-goal.md) |
 | U-Net 1 | Classes specialised to values, methods unrolled, sizes that depend on settings | done | [42-structure.md](42-structure.md) |
 | edits | Arrays of ints and masks as indices, and which an array is | done | [43-indexing.md](43-indexing.md) |
+| Swin | Check Swin Transformer: sizes as pairs, windows, structure that depends on floats | done, 22 of 22 | [44-swin-goal.md](44-swin-goal.md) |
 
 ## Scorecard after steps 0–9
 

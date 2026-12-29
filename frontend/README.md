@@ -286,6 +286,9 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
   appends to and pops from, as a U-Net does. If how many there are depends on a parameter, like `mults:
   Tuple[int, ...]`, the class is checked for the values that the file gives it, e.g. in `def small() -> UNet: return
   UNet(64, (1, 2))`. See [docs/42-structure.md](../docs/42-structure.md).
+- `__init__` may take a pair, `size: Tuple[int, int]`, whose ints can be anything: `self.size[0]` is a dim, and an
+  annotation names it `{self.size[0]}`. It may take a class, `norm: Type[nn.Module] = nn.LayerNorm`, and decide what it
+  makes by comparing its floats with numbers. See [docs/44-swin-goal.md](../docs/44-swin-goal.md).
 
 Elsewhere, modules can't be stored in locals yet, and an annotation can't name a module parameter's
 dims. Only direct subclasses of `nn.Module` are checked. See [docs/14-modules.md](../docs/14-modules.md),

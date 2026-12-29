@@ -20,7 +20,7 @@ of levels and blocks are known, it's straight-line code.
 
 - **A class is checked for the structures that the file makes.** Running `__init__` on symbols
   ([docs/36](36-resnet.md)) now asks for a parameter's value when what's made depends on it: a loop's bound, an index, `in`.
-  Each call then gives a class like `Net[mult=[1,2],blocks=1]`. A parameter that isn't asked for stays a symbol, so
+  Each call then gives a class like `Net[mult=(1,2),blocks=1]`. A parameter that isn't asked for stays a symbol, so
   `ch` in the U-Net is still any width. A class that no call in the file makes is an error that says so, and not
   silently unchecked.
 - **Methods are run too, as far as the structure goes.** `unroll.py` unrolls the loops, decides the `if`s on what's known,

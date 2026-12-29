@@ -1704,6 +1704,9 @@ let () =
   let le a b = Cmp (CmpLe, a, b) in
   let n = ("n", TypeInt) and h = ("h", TypeInt) in
   let x = ("x", arr [ Id "t" ]) and y = ("y", arr [ Id "d" ]) in
+  bad "an array is evaluated before its indices" [ x ] (arr [ Id "t" ])
+    [ Return (Slice (call "zeros" [ var "p" ], [ Ints (var "q") ])) ]
+    "unbound variable p";
   bad "a -1 in a shape isn't a size" [] (arr [ Id "k" ])
     [
       Return

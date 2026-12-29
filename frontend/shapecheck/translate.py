@@ -769,6 +769,8 @@ class Translator(Dtypes):
         self.unannotated: set[str] = set()
         self.env: dict[str, list[Json]] = {}  # the stub callees used
         self.errors: list[Error] = []
+        # functions that make a module wrongly, which is said, and what follows from it isn't
+        self.broken: set[str] = set()
         self.notes: list[Error] = []
         self.terms: dict[int, Json] = {}
         self.classes: dict[str, ModuleClass] = {}  # user classes
@@ -884,7 +886,7 @@ class Translator(Dtypes):
                 f.variants = self.variants(name, f)
                 f.overload = f.variants[0].overload
             except FrontendError as e:
-                if any(
+                if name in self.broken or any(
                     x.function == name and "makes isn't known" in x.message for x in self.errors
                 ):
                     continue  # it returns a module that isn't known, which is said already
@@ -895,6 +897,8 @@ class Translator(Dtypes):
         inits = [f for f in self.functions.items() if f[1].node.name == "__init__"]
         rest = [f for f in self.functions.items() if f[1].node.name != "__init__"]
         for name, f in inits + rest:
+            if name in self.broken:
+                continue
             reported: set[tuple[int, str]] = set()
             for v in f.variants:
                 v.cases = self.cases(f, v, reported)
@@ -902,8 +906,11 @@ class Translator(Dtypes):
                     self.owners[c.name] = name
 
         functions = []
-        for f in self.functions.values():
+        for name, f in self.functions.items():
             for v in f.variants:
+                if name in self.broken:  # callers can still rely on its signature
+                    functions.append({"name": v.name, "sig": v.overload.sig, "body": None})
+                    continue
                 if not v.flagged:
                     (c,) = v.cases
                     functions.append({"name": v.name, "sig": c.sig, "body": c.body})
@@ -992,6 +999,7 @@ class Translator(Dtypes):
                 self.errors.append(Error(fn.lineno, name, message))
             except FrontendError as err:
                 self.errors.append(Error(err.line or fn.lineno, name, err.message))
+            self.broken.add(name)
             return fn
 
         for node in tree.body:
@@ -1029,7 +1037,7 @@ class Translator(Dtypes):
             self.report_unrolled(g)
             return []
         if not g.leaves and g.tree is None:
-            names = ", ".join(f"`{n}`" for n in g.fixed.get((), []))
+            names = ", ".join(f"`{n}`" for n in (g.fixed[()].names if () in g.fixed else []))
             message = (
                 f"what this makes depends on {names}, so it's checked for the values that "
                 f"`{name}(...)` is given in this file, and there are none"
@@ -1178,7 +1186,7 @@ class Translator(Dtypes):
                 for n, c in modules.items()
                 if c
             }
-            return self.entry(self.term(e), e)
+            return self.entry(self.term(named_items(e, f.cls)), e)
 
         try:
             return self.as_instance(f.cls or ModuleClass("", []), value, own=True)
@@ -1201,7 +1209,24 @@ class Translator(Dtypes):
                 return ir.binop(op, *(self.entry(a, e) for a in t[2]))
             if t[1].split(" ")[0] == "operator.neg":
                 return ir.binop("Sub", ir.Int(0), self.entry(t[2][0], e))
+        if t[0] == "If" and t[1][0] in ("Lt", "Eq", "Not"):
+            holds, a, b = self.indicator(t[1], e), self.entry(t[2], e), self.entry(t[3], e)
+            other = ir.binop("Sub", ir.Int(1), holds)
+            return ir.binop("Add", ir.binop("Mul", holds, a), ir.binop("Mul", other, b))
         raise FrontendError(f"`{ast.unparse(e)}` isn't an int expression a dim can state", e)
+
+    def indicator(self, c: Json, e: ast.expr) -> Json:
+        """1 if a comparison of ints holds, and 0 if not, as a dim entry."""
+        if c[0] == "Not":
+            return ir.binop("Sub", ir.Int(1), self.indicator(c[1], e))
+        if c[0] not in ("Lt", "Eq"):
+            raise FrontendError(f"`{ast.unparse(e)}` isn't an int expression a dim can state", e)
+        a, b = self.entry(c[1], e), self.entry(c[2], e)
+        more = ir.binop("Sub", b, a)
+        if c[0] == "Lt":
+            return ir.binop("Min", ir.binop("Max", more, ir.Int(0)), ir.Int(1))
+        apart = ir.binop("Max", more, ir.binop("Sub", a, b))
+        return ir.binop("Sub", ir.Int(1), ir.binop("Min", apart, ir.Int(1)))
 
     def module_class(self, ann: ast.expr) -> ModuleClass | None:
         """The module class an annotation names, e.g. nn.Dropout."""
@@ -2890,7 +2915,7 @@ class Translator(Dtypes):
         the case doesn't have yet is added if it must be decided."""
         c = self.int_condition(test)
         if c is None:
-            return None
+            return self.decided_float(test)
         always = conditions.constant(c, set(self.cls.ints))
         if always is not None:
             return always
@@ -2904,6 +2929,44 @@ class Translator(Dtypes):
             if not self.deciding:
                 return None
         return self.flag(key) == holds
+
+    def decided_float(self, test: ast.expr) -> bool | None:
+        """decided, for a float that __init__ is given, compared with a number.
+        It doesn't affect shapes, so the case isn't assumed to be possible."""
+        if self.cls is None or not self.own or not self.cls.floats:
+            return None
+        written = self.of_parameters(test)
+        found = None if written is None else conditions.of_test(written, set(), self.cls.floats)
+        if found is None:
+            return None
+        key, _, holds = found
+        if key not in self.case:
+            given = self.given.get(self.cls.name, {})
+            if key in given:
+                return given[key] == holds
+            if not self.deciding:
+                return None
+        return self.flag(key) == holds
+
+    def of_parameters(self, test: ast.expr) -> ast.expr | None:
+        """A comparison, where self.p is the float parameter of __init__ that
+        it's assigned. None if it has something else."""
+        if not isinstance(test, ast.Compare) or len(test.ops) != 1:
+            return None
+        sides = []
+        for x in (test.left, test.comparators[0]):
+            if isinstance(x, ast.Attribute):
+                base = self.field_of(x)
+                if base is None or not base.own:
+                    return None
+                x = base.cls.fields.get(x.attr)
+                if not (isinstance(x, ast.Name) and x.id in base.cls.floats):
+                    return None
+            elif isinstance(x, ast.Name):
+                if self.is_local(x.id) and not (self.in_init and self.locals.get(x.id) == x.id):
+                    return None
+            sides.append(x)
+        return ast.copy_location(ast.Compare(sides[0], test.ops, [sides[1]]), test)
 
     def test_field(self, e: ast.expr) -> ast.expr | None:
         """For an attribute that __init__ sets to a test, like self.has_up =
@@ -3259,6 +3322,8 @@ class Translator(Dtypes):
         return out
 
     def comparison(self, test: ast.expr, lets: list[tuple[str, Json]]) -> list[Json]:
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            test = negated(test.operand)
         if not isinstance(test, ast.Compare):
             raise Unstated
         a, b = test.left, test.comparators[0]
@@ -3304,12 +3369,18 @@ class Translator(Dtypes):
             return ir.binop("Sub", ir.Int(0), self.assert_arith(e.operand, lets))
         if isinstance(e, ast.Name) and e.id in self.locals:
             return ir.Id(self.locals[e.id])
+        if isinstance(e, ast.Call) and len(e.args) == 2 and not e.keywords:
+            for name, op in (("min", "Min"), ("max", "Max")):
+                if self.is_builtin(e.func, name):
+                    return ir.binop(op, *(self.assert_arith(x, lets) for x in e.args))
         if isinstance(e, ast.Attribute):
             # config.n_head is an int parameter, and self.n_head may be one's
             # value, so the fact is about it
             t = self.term(e)
-            if t[0] == "Var":
-                return ir.Id(t[1])
+            try:
+                return self.entry(t, e)
+            except FrontendError:
+                pass  # not arithmetic on ints
         if isinstance(e, (ast.Call, ast.Attribute, ast.Subscript)):
             # evaluated first, into a local that no Python name can clash with
             name = f"({ast.unparse(e)})"
@@ -3818,7 +3889,9 @@ class Translator(Dtypes):
             if self.static_none(a):
                 return self.term(b)
             t = self.term(a)
-            return ir.If(ir.Compare("Eq", t, ir.Lit(0)), self.maybe_term(b), t)
+            given = isinstance(a, ast.Name) and self.cls and a.id in self.cls.floats
+            value = ir.Scalar() if given else t
+            return ir.If(ir.Compare("Eq", t, ir.Lit(0)), self.maybe_term(b), value)
         if isinstance(e, ast.IfExp):
             test = self.condition(e.test)
             if isinstance(test, bool):
@@ -3885,6 +3958,12 @@ class Translator(Dtypes):
         items = e.slice.elts if isinstance(e.slice, ast.Tuple) else [e.slice]
         out = []
         for item in items:
+            if isinstance(item, ast.Call) and self.is_builtin(item.func, "slice"):
+                # x[slice(a, b)] is x[a:b]
+                if item.keywords or not 1 <= len(item.args) <= 3:
+                    raise FrontendError("`slice` takes one to three ints", item)
+                parts = [None, *item.args] if len(item.args) == 1 else item.args
+                item = ast.copy_location(ast.Slice(*parts), item)
             if isinstance(item, ast.Slice):
                 parts = (item.lower, item.upper, item.step)
                 out.append([None if p is None or is_none(p) else self.term(p) for p in parts])
@@ -3957,7 +4036,7 @@ class Translator(Dtypes):
         to_int = "int" if self.is_builtin(f, "int") else TO_INT.get(self.qualname(f) or "")
         if to_int is not None:
             return self.to_int(to_int, e)
-        several = self.over_dims(e)
+        several = self.over_dims(e) or self.rolled(e)
         if several is not None:
             return self.term(several)
         if any(k.arg is None for k in e.keywords):
@@ -3991,6 +4070,9 @@ class Translator(Dtypes):
                 return t
         if q in patterns.FUNCTIONS:
             return self.pattern_call(q, e)
+        grid = self.grid(e)
+        if grid is not None:
+            args = [ast.copy_location(ast.List(list(grid), ast.Load()), e)]
         xs = self.list_local(args[0]) if args else None
         if xs is not None and self.is_builtin(f, "len"):
             args[0] = ("x", xs)
@@ -4020,7 +4102,10 @@ class Translator(Dtypes):
                 return self.stub_call(callee, args, keywords, e)
         if self.is_builtin(f, "float"):
             # float("-inf"), float(1): a float, which broadcasts like a 0-d array
-            if not (len(e.args) == 1 and not e.keywords and isinstance(e.args[0], ast.Constant)):
+            x = e.args[0] if len(e.args) == 1 and not e.keywords else None
+            if isinstance(x, ast.UnaryOp) and isinstance(x.op, ast.USub):
+                x = x.operand  # float(-100)
+            if not isinstance(x, ast.Constant):
                 raise FrontendError(
                     "only `float` of a constant is supported, e.g. `float('-inf')`", e
                 )
@@ -4104,6 +4189,36 @@ class Translator(Dtypes):
             method = ast.copy_location(ast.Attribute(out, name, ast.Load()), f)
             out = ast.copy_location(ast.Call(method, [d, *args[1:]], rest), e)
         return out
+
+    def rolled(self, e: ast.Call) -> ast.expr | None:
+        """x.roll((a, b), (1, 2)) as x.roll(a, 1).roll(b, 2)."""
+        f, q = e.func, self.qualname(e.func)
+        if q not in (None, "torch.roll") or not isinstance(f, ast.Attribute) or f.attr != "roll":
+            return None
+        if q is None and self.instance(f.value) is not None:
+            return None
+        names = ["shifts", "dims"] if q is None else ["input", "shifts", "dims"]
+        given = {**dict(zip(names, e.args)), **keywords_of(e)}
+        shifts, dims = given.get("shifts"), given.get("dims")
+        if not isinstance(shifts, (ast.Tuple, ast.List)) or len(e.args) > len(names):
+            return None
+        if not isinstance(dims, (ast.Tuple, ast.List)) or len(dims.elts) != len(shifts.elts):
+            raise FrontendError("`roll` needs a dim for each shift, written out", e)
+        out = f.value if q is None else given.get("input")
+        if out is None or not shifts.elts:
+            return None
+        for s, d in zip(shifts.elts, dims.elts):
+            method = ast.copy_location(ast.Attribute(out, "roll", ast.Load()), f)
+            out = ast.copy_location(ast.Call(method, [s, d], []), e)
+        return out
+
+    def grid(self, e: Arg) -> list[ast.expr] | None:
+        """The arrays that a call to torch.meshgrid is given, if e is one."""
+        if not isinstance(e, ast.Call) or self.qualname(e.func) != "torch.meshgrid":
+            return None
+        if len(e.args) == 1 and isinstance(e.args[0], (ast.List, ast.Tuple)):
+            return e.args[0].elts
+        return e.args
 
     def split_call(
         self, x: ast.expr, args: list[Arg], keywords: dict[str, ast.expr], e: ast.Call
@@ -4463,6 +4578,13 @@ class Translator(Dtypes):
             raise BindError(f"`{p.name}` takes a tuple of ints")
         if p.items is not None:
             # overloads differ in how many arrays they take
+            grid = self.grid(a)
+            if grid is not None:
+                # stack(meshgrid(x, y)): meshgrid returns as many as it takes
+                if len(grid) != p.items:
+                    raise BindError(f"`{p.name}` takes {p.items}, and {len(grid)} are given")
+                items = [ir.IndexItem(ir.Lit(i)) for i in range(p.items)]
+                return lambda: [ir.Slice(self.term(a), [i]) for i in items]
             if isinstance(a, tuple) or not isinstance(a, (ast.Tuple, ast.List)):
                 raise BindError(f"`{p.name}` takes a tuple or list of arrays, written out")
             if len(a.elts) != p.items or any(isinstance(x, ast.Starred) for x in a.elts):
@@ -4699,6 +4821,22 @@ def renamed(t: Json, old: str, new: str) -> Json:
     return [renamed(x, old, new) for x in t] if isinstance(t, list) else t
 
 
+def named_items(e: ast.expr, cls: ModuleClass | None) -> ast.expr:
+    """e, where an item of a tuple of ints, like self.size[1], is the attribute
+    of that name that a specialised class has instead of the tuple."""
+
+    class Items(ast.NodeTransformer):
+        def visit_Subscript(self, n: ast.Subscript) -> ast.AST:
+            if isinstance(n.value, ast.Attribute) and isinstance(n.slice, ast.Constant):
+                name = f"{n.value.attr}[{n.slice.value}]"
+                if name in cls.fields:
+                    x = ast.Attribute(n.value.value, name, ast.Load())
+                    return ast.copy_location(x, n)
+            return self.generic_visit(n)
+
+    return e if cls is None else Items().visit(copy.deepcopy(e))
+
+
 def fields_of(
     init: ast.FunctionDef, self_name: str
 ) -> tuple[dict[str, ast.expr | Guarded | None], set[str]]:
@@ -4919,7 +5057,7 @@ def about_ints(c: Json, ints: list[str]) -> bool:
             divisor = e[2]
             positive = divisor[0] == "Int" and divisor[1] > 0
             return ok(e[1]) and (positive or (divisor[0] == "Id" and divisor[1] in ints))
-        return e[0] in ("Add", "Sub", "Mul") and ok(e[1]) and ok(e[2])
+        return e[0] in ("Add", "Sub", "Mul", "Min", "Max") and ok(e[1]) and ok(e[2])
 
     return ok(c[1]) and ok(c[2])
 

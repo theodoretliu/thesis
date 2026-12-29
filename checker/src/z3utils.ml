@@ -137,6 +137,41 @@ let define (name : string) (e : Z3.Expr.expr) : unit =
   Hashtbl.replace definitions name e;
   add [ Z3.Boolean.mk_eq ctx (mk_int name) e ]
 
+(* e over dims and ints that weren't computed from others, in Z3's normal form:
+   what's computed the same way from the same dims is written the same way *)
+let full_definitions : (string, Z3.Expr.expr) Hashtbl.t = Hashtbl.create 64
+
+let written_out (e : Z3.Expr.expr) : Z3.Expr.expr =
+  let rec defined e =
+    if Z3.Expr.is_const e then
+      let name = Z3.Expr.to_string e in
+      match Hashtbl.find_opt full_definitions name with
+      | Some e' -> e'
+      | None -> (
+          match Hashtbl.find_opt definitions name with
+          | None -> e
+          | Some e' ->
+              let e' = defined e' in
+              Hashtbl.replace full_definitions name e';
+              e')
+    else
+      match Z3.Expr.get_args e with
+      | [] -> e
+      | args -> Z3.Expr.update e (List.map defined args)
+  in
+  Z3.Expr.simplify (defined e) None
+
+(* what a dim that was made before, like the one for a -1, turns out to be; and
+   forget that, if it was in an attempt that failed *)
+let define_dim (name : string) (e : Z3.Expr.expr) : unit =
+  define name e;
+  Hashtbl.reset full_definitions
+
+let undefine_dim (name : string) : unit =
+  if Hashtbl.mem definitions name then (
+    Hashtbl.remove definitions name;
+    Hashtbl.reset full_definitions)
+
 let add_to_solver (e : Z3.Expr.expr) =
   (* a copy of a labeled dimension keeps its label *)
   let label =

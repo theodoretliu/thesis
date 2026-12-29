@@ -586,7 +586,11 @@ let cancel_factors (total : Z3.Expr.expr) (rest : Z3.Expr.expr) :
         | None -> cancel same ts (f :: unmatched) fs)
   in
   (* the same ones first, which takes no proof *)
-  let ts, unmatched = cancel Z3.Expr.equal (factors total) [] (factors rest) in
+  let same f =
+    let f' = Z3utils.written_out f in
+    fun t -> Z3.Expr.equal f t || Z3.Expr.equal f' (Z3utils.written_out t)
+  in
+  let ts, unmatched = cancel same (factors total) [] (factors rest) in
   cancel Z3utils.prove_int_eq ts [] (List.rev unmatched)
 
 (* total // rest, for a positive rest, where rest's factors are some of
@@ -604,6 +608,44 @@ let cancelled (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
     if k = 0 || n mod k <> 0 then None
     else if n = k then Some (product others)
     else Some (product (mk_int_numeral (n / k) :: others))
+
+(* total // rest, for a positive rest: (h - p) // p = h // p - 1, which a
+   convolution whose stride is its kernel's size gives, and which the solver
+   can't find unless p is a number *)
+let rec floor_div (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr =
+  match cancelled total rest with
+  | Some q -> q
+  | None -> (
+      let plain = Z3.Arithmetic.mk_div Z3utils.ctx total rest in
+      let sum = Z3.Expr.simplify total None in
+      if Z3.Arithmetic.is_int_numeral rest || not (Z3.Arithmetic.is_add sum)
+      then plain
+      else
+        (* k, if t is k * rest as it's written *)
+        let times t =
+          let rec drop ts = function
+            | [] -> Some (product ts)
+            | f :: fs -> (
+                match List.partition (Z3.Expr.equal f) ts with
+                | _ :: same, others -> drop (same @ others) fs
+                | [], _ -> None)
+          in
+          drop (factors t) (factors rest)
+        in
+        let ks, others =
+          List.partition_map
+            (fun t ->
+              match times t with
+              | Some k -> Either.Left k
+              | None -> Either.Right t)
+            (Z3.Expr.get_args sum)
+        in
+        match (ks, others) with
+        | [], _ -> plain
+        | _, [] -> Z3.Arithmetic.mk_add Z3utils.ctx ks
+        | _ ->
+            let left = Z3.Arithmetic.mk_add Z3utils.ctx others in
+            Z3.Arithmetic.mk_add Z3utils.ctx (floor_div left rest :: ks))
 
 (* translate an arithmetic dimension into a Z3 expression. positive decides
    whether a divisor is positive (an assert may infer it) *)
@@ -635,12 +677,7 @@ let rec expr_of_dim ?(positive = prove_positive) (s : entry)
       let* l = expr_of_dim s1 mapping in
       let* r = expr_of_dim s2 mapping in
       (* z3 integer division is floor division for positive divisors *)
-      if positive r then
-        Ok
-          (match cancelled l r with
-          | Some q -> q
-          | None -> Z3.Arithmetic.mk_div Z3utils.ctx l r)
-      else Error (Bad_divisor s2)
+      if positive r then Ok (floor_div l r) else Error (Bad_divisor s2)
   | Min (s1, s2) ->
       binop
         (fun l r ->
@@ -1564,6 +1601,7 @@ let attempt (f : unit -> 'a) : 'a =
     (* f may have left scopes of its own, from attempts that succeeded *)
     Z3utils.pop (Z3.Solver.get_num_scopes Z3utils.solver - level);
     Z3utils.unfoldings := unfoldings;
+    StringSet.iter Z3utils.undefine_dim pending;
     pending_sizes := pending;
     Derivation.trace := trace;
     (match (!inference, inferred) with
@@ -1716,9 +1754,9 @@ let infer_size (x : string) (total : Z3.Expr.expr) (product : Z3.Expr.expr) :
            ("can't infer the size -1: the other sizes' product "
           ^ string_of_expr rest ^ " may be 0"));
     let q = quotient total rest in
-    let definition =
+    let () =
       match q with
-      | Some q -> Z3.Boolean.mk_eq Z3utils.ctx vx q
+      | Some q -> Z3utils.define_dim x q
       | None ->
           if
             not
@@ -1736,9 +1774,8 @@ let infer_size (x : string) (total : Z3.Expr.expr) (product : Z3.Expr.expr) :
               (TypeError
                  ("can't infer the size -1: " ^ string_of_expr total
                 ^ " may not be divisible by " ^ string_of_expr rest)));
-          Z3.Boolean.mk_eq Z3utils.ctx times_rest total
+          Z3utils.add [ Z3.Boolean.mk_eq Z3utils.ctx times_rest total ]
     in
-    Z3utils.add [ definition ];
     Hashtbl.replace Z3utils.dim_labels x
       (match q with
       | Some q -> string_of_expr q
@@ -3603,11 +3640,16 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
         | Some v, None | None, Some v -> v
         | None, None -> raise Unreachable)
     | Slice (t, items) -> (
+        (* in Python's order, which is also the derivation's *)
+        let v = eval locals t in
         let opt = Option.map (eval locals) in
         let items =
           List.map
             (function
-              | Range (a, b, c) -> Range (opt a, opt b, opt c)
+              | Range (a, b, c) ->
+                  let a = opt a in
+                  let b = opt b in
+                  Range (a, b, opt c)
               | Point i -> Point (eval locals i)
               | Points is -> Points (List.map (eval locals) is)
               | Ints i -> Ints (eval locals i)
@@ -3616,7 +3658,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               | Rest -> Rest)
             items
         in
-        match (eval locals t, items) with
+        match (v, items) with
         | Dimensions l, _ -> Dimensions (slice_dims l items)
         | Sizes l, [ Range (a, b, c) ] -> Sizes (slice_sizes l (a, b, c))
         | Sizes l, [ Point i ] -> index_sizes l i
@@ -3924,10 +3966,11 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             | _, Some (Some l) ->
                 Z3utils.add [ not_c ];
                 continue (after l)
+            | Some None, Some None when rest <> [] && satisfiable () ->
+                here (fun () -> raise (TypeError "statements after return"))
             | _ ->
-                (* if this can't be reached, neither branch need return *)
-                if rest <> [] && satisfiable () then
-                  here (fun () -> raise (TypeError "statements after return"));
+                (* one branch returns, and the other can't run: the test is
+                   known to hold, or not to, so the rest doesn't run either *)
                 Derivation.note (If (false, on_a, on_b));
                 None)
         | Let (x, t) ->

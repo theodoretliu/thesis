@@ -91,6 +91,18 @@ def askZ3 (z3 : String) (ms : Nat) (qs : List String) (keep : Option String) :
   let lines := out.splitOn "\n"
   return qs.zipIdx.map fun (_, i) => (lines.zip (lines.drop 1)).contains (s!"#{i}", "unsat")
 
+/-- The hyps about what an obligation's goal is about, for `Obl.tries`. -/
+def near (o : Obl) (φ : Fact) : Bool :=
+  let names := factNames o.goal
+  -- and about what those equal
+  let more := o.hyps.flatMap fun
+    | .eq (.var x) e | .eq e (.var x) =>
+      if names.contains s!"v{x}" then dimNames e else []
+    | _ => []
+  let names := names ++ more
+  let own := factNames φ
+  !own.isEmpty && own.all names.contains
+
 /-! ## Verdicts -/
 
 inductive Verdict
@@ -177,8 +189,16 @@ def main (args : List String) : IO UInt32 := do
   let distinct := (texts.filterMap id).eraseDups
   let answers ← askZ3 a.z3 a.ms distinct a.smt
   let proved := (distinct.zip answers).filterMap fun (q, ok) => if ok then some q else none
+  let shown (proved : List String) (o : Obl) : Bool := (smtObl o).any proved.contains
+  -- those that it gave up on, asked in other ways
+  let left := (qs.filter fun o => !shown proved o).flatMap fun o => (o.tries near).flatten
+  let again := (left.filterMap smtObl).eraseDups
+  let answers ← askZ3 a.z3 (min a.ms 3000) again none
+  let proved := proved ++
+    (again.zip answers).filterMap fun (q, ok) => if ok then some q else none
   let results := results.map fun r =>
-    match r.asked.find? fun o => !((smtObl o).any proved.contains) with
+    match r.asked.find? fun o =>
+      !(shown proved o || (o.tries near).any (·.all (shown proved))) with
     | some o => { r with verdict := .no s!"a step isn't proved: {(smtFact o.goal).getD "?"}" }
     | none => r
   -- the user's functions it calls that aren't confirmed: a group is if its cases are
