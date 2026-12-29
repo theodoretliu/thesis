@@ -1,5 +1,6 @@
 (* a derivation as JSON, for the checker in proofs/ (Confirm/IR.lean reads it):
-   for each function, what it requires of callers besides what's declared, and
+   for each function, what it requires of callers besides what's declared, what
+   its calls assert, and
    the choices made in checking its body *)
 
 open Numpy_checking
@@ -63,13 +64,14 @@ let rec step : Derivation.step -> _ = function
 and steps l = `List (List.map step l)
 
 let claim (name : string) ~(ok : bool) (inferred : constr list)
-    (assumed : string list) =
+    (passes : constr list) (assumed : string list) =
   let l = Option.value ~default:[] (Hashtbl.find_opt Derivation.steps name) in
   `Assoc
     [
       ("name", string name);
       ("ok", `Bool ok);
       ("inferred", `List (List.map constr inferred));
+      ("passes", `List (List.map constr passes));
       ("assumed", `List (List.map string assumed));
       ("steps", steps l);
     ]

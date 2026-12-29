@@ -87,6 +87,7 @@ let signature (j : Yojson.Safe.t) : signature =
     inferred = [];
     exists = list string (field "exists" j);
     ensures = list constr (field "ensures" j);
+    passes = [];
     invariant = optional "invariant" [] (list constr) j;
   }
 

@@ -77,6 +77,7 @@ methods check.
 | edits | Arrays of ints and masks as indices, and which an array is | done | [43-indexing.md](43-indexing.md) |
 | Swin | Check Swin Transformer: sizes as pairs, windows, structure that depends on floats | done, 22 of 22 | [44-swin-goal.md](44-swin-goal.md) |
 | edits | A call that breaks what the function asserts is an error | done | [45-asserts-at-calls.md](45-asserts-at-calls.md) |
+| edits | So is one that breaks what the functions it calls assert | done | [46-asserts-through-calls.md](46-asserts-through-calls.md) |
 
 ## Scorecard after steps 0–9
 

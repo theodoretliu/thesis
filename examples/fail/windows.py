@@ -48,3 +48,20 @@ class Positions(nn.Module):
 
     def forward(self) -> Float[Tensor, "2 {self.size[0]+self.size[1]}"]:
         return self.at * 1.0
+
+
+def check_windows(x: Float[Tensor, "b h w c"], n: int) -> Float[Tensor, "b h w c"]:
+    b, h, w, c = x.shape
+    assert n > 0 and h % n == 0 and w % n == 0, "whole windows"
+    return x
+
+
+def layer(x: Float[Tensor, "b h w c"], n: int) -> Float[Tensor, "b h w c"]:
+    return check_windows(x + 1, n)
+
+
+# no whole number of windows fits, which is only checked two calls down
+# expect-error: in stage, `return layer(x, 11)`
+# expect-error: this call always fails: what it calls asserts h % n == 0 (h = 56, n = 11)
+def stage(x: Float[Tensor, "b 56 56 c"]) -> Float[Tensor, "b 56 56 c"]:
+    return layer(x, 11)

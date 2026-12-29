@@ -6,7 +6,9 @@ Build the checker (checker/) and confirm (proofs/) first. Every function that
 examples/pass and examples/goal define has to be confirmed, but for those in
 UNCONFIRMED, which have to give the reason that's there. For examples/fail, the
 derivation is forged to say that everything checks, and none of the functions that the
-checker rejects may be confirmed. Exits with 1 otherwise.
+checker rejects may be confirmed, but for one whose only error is a call that always
+fails: it stops at an assert, so it never gets a shape wrong, which is all that's
+proved. Exits with 1 otherwise.
 """
 
 import argparse
@@ -29,6 +31,7 @@ STAGE = (
     "downsample=PatchMerging"
 )
 SIDE = "min(input_resolution[0],input_resolution[1])"
+ALWAYS_FAILS = "this call always fails: "
 UNCONFIRMED = {
     ("lists", "windows"): "a change to another number of dims",
     ("llama", "reshape_for_broadcast"): OVER,
@@ -130,6 +133,10 @@ def main():
             for f, v in said.items():
                 if kind == "fail":
                     if answers[f]["error"] is None:
+                        continue
+                    if ALWAYS_FAILS in answers[f]["error"]:
+                        n["functions that always stop at an assert"] += 1
+                        n[f"  confirm says of them: {v['verdict']}"] += 1
                         continue
                     n["wrong functions, with a forged derivation"] += 1
                     n[f"  confirm says: {v['verdict']}"] += 1

@@ -26,7 +26,16 @@ let contains s sub =
 
 let sg ?(requires = []) ?(exists = []) ?(ensures = []) ?(invariant = [])
     (params, ret) =
-  { params; ret; requires; inferred = []; exists; ensures; invariant }
+  {
+    params;
+    ret;
+    requires;
+    inferred = [];
+    exists;
+    ensures;
+    passes = [];
+    invariant;
+  }
 
 (* ---- the library bodies call ---- *)
 

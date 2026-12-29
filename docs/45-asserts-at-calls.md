@@ -39,6 +39,6 @@ in f, `return windows(x, 11)`: windows: this call always fails: it asserts h % n
 
 ## Limitations
 
-- **Only the call itself is looked at.** `f` calls `g`, which asserts something about what `f` was given: a call of `f` that breaks it isn't
-  reported, unless `f` asserts it too. That's how a window's size of 11 in Swin still gets through.
+- Only the call itself was looked at: `f` calls `g`, which asserts something about what `f` was given, and a call of `f` that breaks it wasn't
+  reported. [docs/46](46-asserts-through-calls.md) does that.
 - What a requirement that's inferred says is checked at calls as before. This is only about asserts.

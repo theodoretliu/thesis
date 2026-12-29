@@ -62,6 +62,8 @@ type constr =
      requires only allows for sign facts
    - exists: fresh dimensions the result may use (data-dependent shapes)
    - ensures: assumed about the exists dims afterwards (postconditions)
+   - passes: ensures inferred from the body: what the functions it calls
+     assert, which holds whenever it returns
    - invariant: holds for the int arguments whenever the function can be
      called, so the body and its callers both assume it. a method's int
      parameters are its instance's constructor ints, and its invariant is
@@ -74,6 +76,7 @@ type signature = {
   inferred : constr list;
   exists : string list;
   ensures : constr list;
+  passes : constr list;
   invariant : constr list;
 }
 
@@ -462,7 +465,7 @@ let check_signature (sg : signature) : unit =
       vars sg.exists
   in
   let ctx = (vars, spread_vars, param_vars) in
-  List.iter (check_constr_signature ctx) sg.ensures;
+  List.iter (check_constr_signature ctx) (sg.ensures @ sg.passes);
 
   let rec check_ret = function
     | TypeInt | TypeLiteralInt _ -> ()
@@ -1322,6 +1325,11 @@ type inference = {
          for i in range(n) *)
   mutable relations : (Z3.Expr.expr * constr) list;
       (* relations slices may need, e.g. t <= block_size (see slice_dim) *)
+  mutable passed : (Z3.Expr.expr * constr) list;
+      (* what the calls so far assert, about the signature's names (see
+         restate). it may have been in a branch, or undone *)
+  mutable returned : constr list option;
+      (* what of it holds at every return so far *)
 }
 
 let inference : inference option ref = ref None
@@ -1961,6 +1969,117 @@ let assume_invariant (sg : signature) (mapping : mapping_type) : unit =
       | Error _ -> ())
     sg.invariant
 
+let constr_mentions (c : constr) (x : string) : bool =
+  let rec entry = function
+    | Id y -> x = y
+    | Add (a, b) | Sub (a, b) | Mul (a, b) | Div (a, b) | Min (a, b) | Max (a, b)
+      ->
+        entry a || entry b
+    | _ -> false
+  in
+  match c with
+  | Eq (a, b) | Le (a, b) | Lt (a, b) -> entry a || entry b
+  | BroadcastsTo _ -> false
+
+(* what a callee asserts, about the names of the caller's signature: its ints
+   and dims are what the caller gave it, e.g. h // 2 *)
+let restate (inf : inference) (c : constr) (mapping : mapping_type) :
+    (Z3.Expr.expr * constr) option =
+  let ( let* ) = Option.bind in
+  let ctx = Z3utils.ctx in
+  let rec go (e : entry) : (entry * Z3.Expr.expr) option =
+    match parts e with
+    | Some _ as named -> named
+    | None -> Option.bind (Result.to_option (expr_of_dim e mapping)) (named inf)
+  and parts : entry -> (entry * Z3.Expr.expr) option = function
+    | Int k -> Some (Int k, mk_int_numeral k)
+    | Add (a, b) -> both (fun a b -> Add (a, b)) (Z3.Arithmetic.mk_add ctx) a b
+    | Sub (a, b) -> both (fun a b -> Sub (a, b)) (Z3.Arithmetic.mk_sub ctx) a b
+    | Mul (a, b) -> both (fun a b -> Mul (a, b)) (Z3.Arithmetic.mk_mul ctx) a b
+    | Div (a, b) ->
+        let quotient = function
+          | [ a; b ] -> floor_div a b
+          | _ -> assert false
+        in
+        both (fun a b -> Div (a, b)) quotient a b
+    | _ -> None
+  and both entry expr a b =
+    let* a, ea = go a in
+    let* b, eb = go b in
+    match ((entry a b : entry), a, b) with
+    (* arithmetic on numbers is a number *)
+    | _, Int _, Int _ ->
+        let v = Z3.Expr.simplify (expr [ ea; eb ]) None in
+        let* k = Z3utils.determined_int v in
+        Some ((Int k : entry), v)
+    | e, _, _ -> Some (e, expr [ ea; eb ])
+  in
+  let rel entry expr a b =
+    let* a, ea = go a in
+    let* b, eb = go b in
+    match (a, b) with
+    | Int _, Int _ -> None
+    | _ -> Some (expr ctx ea eb, entry a b)
+  in
+  match c with
+  | Eq (a, b) -> rel (fun a b -> Eq (a, b)) Z3.Boolean.mk_eq a b
+  | Le (a, b) -> rel (fun a b -> Le (a, b)) Z3.Arithmetic.mk_le a b
+  | Lt (a, b) -> rel (fun a b -> Lt (a, b)) Z3.Arithmetic.mk_lt a b
+  | BroadcastsTo _ -> None
+
+(* recursion could make ever larger facts, like 2 * (2 * n) > 0 *)
+let max_fact = 24
+
+let size_of_constr (c : constr) : int =
+  let rec size = function
+    | Add (a, b) | Sub (a, b) | Mul (a, b) | Div (a, b) | Min (a, b) | Max (a, b)
+      ->
+        1 + size a + size b
+    | _ -> 1
+  in
+  match c with
+  | Eq (a, b) | Le (a, b) | Lt (a, b) -> size a + size b
+  | BroadcastsTo _ -> 2
+
+(* a call returned, so it passed what it asserts *)
+let pass (c : constr) (mapping : mapping_type) : unit =
+  Option.iter
+    (fun inf ->
+      match restate inf c mapping with
+      | Some ((_, c) as fact)
+        when size_of_constr c <= max_fact
+             && not (List.exists (fun (_, c') -> c' = c) inf.passed) ->
+          inf.passed <- inf.passed @ [ fact ]
+      | _ -> ())
+    !naming
+
+(* the body returns here: keep what's known to have passed *)
+let returns () : unit =
+  Option.iter
+    (fun inf ->
+      let holds c =
+        List.exists (fun (e, c') -> c = c' && Z3utils.prove e) inf.passed
+      in
+      let so_far =
+        Option.value ~default:(List.map snd inf.passed) inf.returned
+      in
+      inf.returned <- Some (List.filter holds so_far))
+    !naming
+
+(* what held at every return, but for what the signature says. the solver only
+   knows the latter by now *)
+let news (inf : inference) (sg : signature) : constr list =
+  let fresh c =
+    match List.find_opt (fun (_, c') -> c = c') inf.passed with
+    | Some (fact, _)
+      when (not (List.mem c sg.ensures)) && not (Z3utils.prove fact) ->
+        (* so that it's stated once *)
+        Z3utils.add [ fact ];
+        true
+    | _ -> false
+  in
+  List.filter fresh (Option.value ~default:[] inf.returned)
+
 (* how far the last check_sig got: the index of the parameter that failed, the
    number of parameters if they all matched, or -1 for the wrong arity *)
 let sig_progress = ref 0
@@ -2175,20 +2294,26 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
         in
         let mapping = (var_mapping, spread_mapping, param_mapping) in
         List.iter
-          (fun c ->
+          (fun (c, whose) ->
             match constr_expr c mapping with
             (* it holds if the call returns: what a constructor asserts *)
             | Ok e when refuted c e ->
                 raise
                   (TypeError
-                     ("this call always fails: it asserts "
-                    ^ string_of_constr c mapping))
-            | Ok e -> assume_constr c e
+                     (Printf.sprintf "this call always fails: %s asserts %s"
+                        whose
+                        (string_of_constr c mapping)))
+            | Ok e ->
+                (* the caller can't name what the callee made *)
+                if not (List.exists (constr_mentions c) sg.exists) then
+                  pass c mapping;
+                assume_constr c e
             (* like an invariant, a fact with a quotient the caller can't
                state is dropped, which only assumes less *)
             | Error (Bad_divisor _) -> ()
             | Error err -> raise (TypeError (show_dim_error err)))
-          sg.ensures;
+          (List.map (fun c -> (c, "it")) sg.ensures
+          @ List.map (fun c -> (c, "what it calls")) sg.passes);
 
         let result = check_ret_type_with_mapping sg.ret mapping in
         (match (sg.ret, result) with
@@ -2206,6 +2331,7 @@ let sig_of_funtyp ((params, ret) : funtyp) : signature =
     inferred = [];
     exists = [];
     ensures = [];
+    passes = [];
     invariant = [];
   }
 
@@ -3475,7 +3601,7 @@ let look_up (env : (string * callee) list) (f : string) : callee option =
   callee
 
 let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
-    constr list =
+    constr list * constr list =
   let in_fn what f =
     try f () with
     | TypeError m -> raise (TypeError ("in " ^ fd.name ^ what ^ ": " ^ m))
@@ -3867,6 +3993,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                                ("Postcondition not provable: "
                               ^ string_of_constr c mapping))))
                   fd.sg.ensures);
+            returns ();
             None
         | Raise -> None
         | Never message ->
@@ -4587,6 +4714,8 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
           known = Hashtbl.create 16;
           bounds = [];
           relations = [];
+          passed = [];
+          returned = None;
         }
       in
       if infer then (
@@ -4613,21 +4742,29 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
         (fun () ->
           let after =
             Derivation.of_function fd.name @@ fun () ->
-            walk
-              (StringMap.of_seq (List.to_seq args))
-              (check_args_signature fd.sg.params)
-              mapping fd.body
+            Z3utils.scoped (fun () ->
+                walk
+                  (StringMap.of_seq (List.to_seq args))
+                  (check_args_signature fd.sg.params)
+                  mapping fd.body)
           in
           if after <> None then
-            in_fn "" (fun () -> raise (TypeError "missing return")));
-      List.rev inf.inferred)
+            in_fn "" (fun () -> raise (TypeError "missing return"));
+          if infer then (
+            keep_inferred [];
+            (List.rev inf.inferred, news inf fd.sg))
+          else ([], [])))
 
 let check_fundef (env : (string * callee) list) (fd : fundef) : unit =
   ignore (check_body ~infer:false env fd)
 
-(* the preconditions fd's body needs, beyond its requires *)
-let infer_requires (env : (string * callee) list) (fd : fundef) : constr list =
+(* the preconditions fd's body needs, beyond its requires, and what the calls
+   it always makes assert (see passes) *)
+let infer_facts (env : (string * callee) list) (fd : fundef) :
+    constr list * constr list =
   check_body ~infer:true env fd
+
+let infer_requires env fd = fst (infer_facts env fd)
 
 (* check functions in order; each may call the ones before it *)
 let check_program (env : (string * callee) list) (fds : fundef list) : unit =

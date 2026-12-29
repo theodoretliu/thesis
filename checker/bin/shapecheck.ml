@@ -16,6 +16,7 @@ type result = {
   name : string;
   error : string option;
   inferred : constr list;
+  passes : constr list;
   assumed : constr list;
 }
 
@@ -48,9 +49,18 @@ let string_of_inferred = function
   | c -> show_constr c
 
 (* bodies may infer preconditions, which callers' bodies then have to prove,
-   and may infer in turn. rounds repeat until nothing new is inferred; each
-   adds a sign fact about a parameter, so there are few *)
+   and may infer in turn. what the calls in a body assert is so for its callers
+   too, one call further in each round. rounds repeat until nothing changes *)
 let max_rounds = 20
+
+(* what the rounds have found so far, by group: the requires that bodies infer,
+   and what their calls assert. a fact that a round no longer finds is lost,
+   for good, so that the rounds end *)
+type found = {
+  requires : (string * constr list) list;
+  passes : (string * constr list) list;
+  lost : (string * constr) list;
+}
 
 (* a constructor's requires, over a method's parameters: ints pairs the
    constructor's parameters with the method's. a fact about anything else
@@ -95,6 +105,7 @@ let check_all ({ env; items } : Ir_json.program) : result list =
                 name;
                 error = Some ("in stub " ^ name ^ ": " ^ m);
                 inferred = [];
+                passes = [];
                 assumed = [];
               })
       env
@@ -108,25 +119,31 @@ let check_all ({ env; items } : Ir_json.program) : result list =
     | Some { group = Some g; _ } -> g
     | _ -> name
   in
-  let inferred_for inferred name =
-    Option.value ~default:[] (List.assoc_opt (group_of name) inferred)
+  let of_group facts name =
+    Option.value ~default:[] (List.assoc_opt (group_of name) facts)
   in
-  let with_requires inferred (fd : fundef) =
+  let with_found found (fd : fundef) =
     {
       fd with
       sg =
-        { fd.sg with inferred = fd.sg.inferred @ inferred_for inferred fd.name };
+        {
+          fd.sg with
+          inferred = fd.sg.inferred @ of_group found.requires fd.name;
+          passes = of_group found.passes fd.name;
+        };
     }
   in
   (* what a constructor guarantees about its ints: its requires, including
-     those inferred so far, then its ensures (asserts in __init__), which may
-     need the requires to be stated *)
-  let guarantees_of inferred name =
+     those inferred so far, then its ensures (asserts in __init__, and in what
+     it calls), which may need the requires to be stated *)
+  let guarantees_of found name =
     match
       List.find_opt (fun ({ fd; _ } : Ir_json.item) -> fd.name = name) items
     with
     | Some { fd; _ } ->
-        fd.sg.requires @ inferred_for inferred name @ fd.sg.ensures
+        fd.sg.requires
+        @ of_group found.requires name
+        @ fd.sg.ensures @ of_group found.passes name
     | None -> (
         match
           List.find_opt (fun ({ name = n; _ } : Ir_json.lib) -> n = name) env
@@ -136,17 +153,17 @@ let check_all ({ env; items } : Ir_json.program) : result list =
   in
   (* every instance was built by its constructor, so it satisfies what the
      constructor guarantees *)
-  let with_invariant inferred instances (sg : signature) =
+  let with_invariant found instances (sg : signature) =
     let facts =
       List.concat_map
         (fun ({ init; ints } : Ir_json.instance) ->
-          List.filter_map (rename_constr ints) (guarantees_of inferred init))
+          List.filter_map (rename_constr ints) (guarantees_of found init))
         instances
     in
     { sg with invariant = sg.invariant @ facts }
   in
-  let lib_callee inferred ({ name; callee; lib_instances } : Ir_json.lib) =
-    let resolve = with_invariant inferred lib_instances in
+  let lib_callee found ({ name; callee; lib_instances } : Ir_json.lib) =
+    let resolve = with_invariant found lib_instances in
     ( name,
       match callee with
       | Sig sg -> Sig (resolve sg)
@@ -170,17 +187,17 @@ let check_all ({ env; items } : Ir_json.program) : result list =
   (* every function sees every signature, as Python resolves calls when they
      run: callers depend only on signatures, so order doesn't matter. only
      the functions only selects are checked *)
-  let check_round ~infer ~only inferred =
+  let check_round ~infer ~only found =
     let fds =
       List.map
         (fun ({ fd; checked; instances } : Ir_json.item) ->
-          let fd = with_requires inferred fd in
-          ({ fd with sg = with_invariant inferred instances fd.sg }, checked))
+          let fd = with_found found fd in
+          ({ fd with sg = with_invariant found instances fd.sg }, checked))
         items
     in
     let env =
       List.map (fun ((fd : fundef), _) -> (fd.name, Sig fd.sg)) fds
-      @ List.map (lib_callee inferred) env
+      @ List.map (lib_callee found) env
     in
     List.filter_map
       (fun ((fd : fundef), checked) ->
@@ -209,26 +226,72 @@ let check_all ({ env; items } : Ir_json.program) : result list =
                    (if not checked then
                       in_fn (fun () ->
                           check_signature fd.sg;
-                          [])
-                    else if infer then fun () -> infer_requires env fd
+                          ([], []))
+                    else if infer then fun () -> infer_facts env fd
                     else fun () ->
                       check_fundef env fd;
-                      []) ))
+                      ([], [])) ))
       fds
   in
-  let rec rounds ~only inferred n =
-    let results = check_round ~infer:true ~only inferred in
+  let is_checked =
+    let names =
+      List.filter_map
+        (fun ({ fd; checked; _ } : Ir_json.item) ->
+          if checked then Some fd.name else None)
+        items
+    in
+    fun name -> List.mem name names
+  in
+  (* what the calls in every case of a group assert *)
+  let passes_of found results =
+    let add l (name, r) =
+      if not (is_checked name) then l
+      else
+        let g = group_of name in
+        let cs =
+          match r with
+          | Ok (_, cs) ->
+              List.filter (fun c -> not (List.mem (g, c) found.lost)) cs
+          | Error _ -> []
+        in
+        match List.assoc_opt g l with
+        | None -> (g, cs) :: l
+        | Some known ->
+            (g, List.filter (fun c -> List.mem c cs) known)
+            :: List.remove_assoc g l
+    in
+    List.filter (fun (_, cs) -> cs <> []) (List.fold_left add [] results)
+    |> List.sort compare
+  in
+  (* what calls assert is settled first: a body needn't require of its callers
+     what its own calls check. passing is off if that takes too many rounds *)
+  let rec rounds ?(passing = true) ~only found n =
+    let results = check_round ~infer:true ~only found in
     let fresh =
       List.filter_map
         (function
-          | name, Ok cs -> (
+          | name, Ok (cs, _) -> (
               match List.filter (fun c -> not (is_assumption c)) cs with
               | [] -> None
               | cs -> Some (group_of name, cs))
           | _ -> None)
         results
     in
-    if fresh = [] then (results, inferred)
+    let passes = if passing then passes_of found results else [] in
+    if passes <> found.passes then
+      let now g = Option.value ~default:[] (List.assoc_opt g passes) in
+      let lost =
+        List.concat_map
+          (fun (g, cs) ->
+            List.filter_map
+              (fun c -> if List.mem c (now g) then None else Some (g, c))
+              cs)
+          found.passes
+      in
+      if n >= max_rounds then
+        rounds ~passing:false ~only { found with passes = [] } 1
+      else rounds ~only { found with passes; lost = lost @ found.lost } (n + 1)
+    else if fresh = [] then (results, found)
     else
       (* several cases of a group may infer the same fact in a round *)
       let add known cs =
@@ -242,16 +305,21 @@ let check_all ({ env; items } : Ir_json.program) : result list =
             | _ -> acc @ [ c ])
           known cs
       in
-      let inferred =
+      let requires =
         List.fold_left
-          (fun inferred (g, cs) ->
-            let known = Option.value ~default:[] (List.assoc_opt g inferred) in
-            (g, add known cs) :: List.remove_assoc g inferred)
-          inferred fresh
+          (fun requires (g, cs) ->
+            let known = Option.value ~default:[] (List.assoc_opt g requires) in
+            (g, add known cs) :: List.remove_assoc g requires)
+          found.requires fresh
       in
-      (* the last round's bodies assumed facts their callers didn't see *)
-      if n >= max_rounds then (check_round ~infer:false ~only inferred, inferred)
-      else rounds ~only inferred (n + 1)
+      if n < max_rounds then
+        rounds ~passing ~only { found with requires } (n + 1)
+      else if passing then
+        rounds ~passing:false ~only { found with passes = [] } 1
+      else
+        (* the last round's bodies assumed facts their callers didn't see *)
+        let found = { found with requires } in
+        (check_round ~infer:false ~only found, found)
   in
   (* constructors first: what they infer is their instances' invariant, so a
      method can assume it instead of inferring it as a requires of its own *)
@@ -262,18 +330,24 @@ let check_all ({ env; items } : Ir_json.program) : result list =
       items
   in
   let _, seed =
-    rounds ~only:(fun name -> List.mem (group_of name) inits) [] 1
+    rounds
+      ~only:(fun name -> List.mem (group_of name) inits)
+      { requires = []; passes = []; lost = [] }
+      1
   in
-  let results, inferred = rounds ~only:(fun _ -> true) seed 1 in
+  let results, found = rounds ~only:(fun _ -> true) seed 1 in
   stub_results
   @ List.map
       (fun (name, r) ->
         {
           name;
           error = (match r with Ok _ -> None | Error m -> Some m);
-          inferred = inferred_for inferred name;
+          inferred = of_group found.requires name;
+          passes = of_group found.passes name;
           assumed =
-            (match r with Ok cs -> List.filter is_assumption cs | _ -> []);
+            (match r with
+            | Ok (cs, _) -> List.filter is_assumption cs
+            | _ -> []);
         })
       results
 
@@ -305,8 +379,9 @@ let () =
             ( "derivation",
               `List
                 (List.map
-                   (fun { name; error; inferred; assumed } ->
+                   (fun { name; error; inferred; passes; assumed } ->
                      Derivation_json.claim name ~ok:(error = None) inferred
+                       passes
                        (List.map string_of_inferred assumed))
                    results) );
           ]
@@ -318,7 +393,7 @@ let () =
              ( "results",
                `List
                  (List.map
-                    (fun { name; error; inferred; assumed } ->
+                    (fun { name; error; inferred; assumed; _ } ->
                       let facts cs =
                         `List
                           (List.map

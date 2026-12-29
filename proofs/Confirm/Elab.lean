@@ -371,6 +371,14 @@ def elaborate (p : Prog) (cs : List Claim) : Array Callee × List Fn :=
     let g := groupOf n
     (cs.filter fun c => groupOf c.name == g).foldl
       (fun acc c => acc ++ c.inferred.filter (!acc.contains ·)) []
+  -- what its calls assert is proved of each body, like what it asserts itself
+  let passes (n : String) : List Constr :=
+    let g := groupOf n
+    (cs.filter fun c => groupOf c.name == g).foldl
+      (fun acc c => acc ++ c.passes.filter (!acc.contains ·)) []
+  let withPasses (f : Func) : Func :=
+    { f with sig := { f.sig with ensures := f.sig.ensures ++ passes f.name } }
+  let p : Prog := { p with funcs := p.funcs.map withPasses }
   let guarantees (n : String) : List Constr :=
     match p.funcs.find? (·.name == n), p.env.find? (·.name == n) with
     | some f, _ => f.sig.requires ++ inferred n ++ f.sig.ensures

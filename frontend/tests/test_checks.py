@@ -3483,6 +3483,122 @@ class CallsThatFail(Checks):
         # another error is one, even there
         self.rejects(src.replace("Half(sizes[0])", "nn.Linear(9, 3)"), "nn.Linear.forward")
 
+    CALLEE = "this call always fails: what it calls asserts "
+    ASSERTS = """
+        def f(x: Float[Tensor, "b h"], n: int) -> Float[Tensor, "b h"]:
+            b, h = x.shape
+            assert n > 0 and h % n == 0
+            return x
+
+        def g(x: Float[Tensor, "b h"], n: int, go: bool) -> Float[Tensor, "b h"]:
+            BODY
+
+        def h(x: Float[Tensor, "b 12"]) -> Float[Tensor, "b 12"]:
+            return g(x, N, True)
+    """
+
+    def through(self, body: str, n: int) -> str:
+        body = textwrap.indent(textwrap.dedent(body).strip(), " " * 12).strip()
+        return self.ASSERTS.replace("BODY", body).replace("N,", f"{n},")
+
+    def test_through_a_call(self):
+        for body in (
+            "return f(x, n)",
+            "y = x + 1\nreturn f(y, n) * 2",
+            "if go:\n    return f(x, n)\nreturn f(x + 1, n)",
+            "if n > 2:\n    return f(x, n)\nreturn f(x + 1, n)",
+            "x = f(x, n)\nfor _ in range(n):\n    x = x + 1\nreturn x",
+            "return f(x, 2 * n)",
+        ):
+            with self.subTest(body):
+                self.accepts(self.through(body, 3))
+                self.rejects(self.through(body, 5), "in h, `return g(x, 5, True)`", self.CALLEE)
+
+    def test_a_call_that_may_not_run(self):
+        for body in (
+            "if go:\n    x = f(x, n)\nreturn x",
+            "if n == 5:\n    return x\nreturn f(x, n)",
+            "for _ in range(n - 5):\n    x = f(x, n)\nreturn x",
+            "return f(x, n) if n < 5 else x",
+        ):
+            with self.subTest(body):
+                self.accepts(self.through(body, 5))
+
+    def test_what_a_call_asserts_is_known(self):
+        self.accepts("""
+            def f(x: Float[Tensor, "b h"], n: int) -> Float[Tensor, "b h"]:
+                b, h = x.shape
+                assert n > 0 and h % n == 0
+                return x
+
+            def g(x: Float[Tensor, "b h"], n: int) -> Float[Tensor, "b h"]:
+                return f(x, n) * 2
+
+            def h(x: Float[Tensor, "b h"], n: int) -> Float[Tensor, "b h"]:
+                x = g(x, n)
+                b, h = x.shape
+                return x.view(b, h // n, n).view(b, h)
+        """)
+
+    def test_recursion(self):
+        src = """
+            def f(x: Float[Tensor, "b h"], n: int, go: bool) -> Float[Tensor, "b h"]:
+                assert n != 5 and n < 9
+                return f(x, STEP, go) if go else x
+
+            def g(x: Float[Tensor, "b h"], n: int) -> Float[Tensor, "b h"]:
+                return f(x, n, True)
+
+            def h(x: Float[Tensor, "b h"]) -> Float[Tensor, "b h"]:
+                return g(x, N)
+        """
+        for step in ("n", "2 * n", "n + 1"):
+            with self.subTest(step):
+                self.accepts(src.replace("STEP", step).replace("N)", "4)"))
+                self.rejects(src.replace("STEP", step).replace("N)", "9)"), self.CALLEE)
+
+    def test_through_a_module(self):
+        src = (
+            self.MODULES
+            + """
+        class C(nn.Module):
+            def __init__(self, d: int):
+                super().__init__()
+                self.b = Middle(d)
+
+            def forward(self, x: Float[Tensor, "b 13 d"]) -> Float[Tensor, "b 13 d"]:
+                return self.b(x)
+
+        class Middle(nn.Module):
+            def __init__(self, d: int):
+                super().__init__()
+                self.a = A((3, 4), d)
+
+            def forward(self, x: Float[Tensor, "b n d"]) -> Float[Tensor, "b n d"]:
+                return self.a(x)
+        """
+        )
+        self.rejects(src, "in C.forward", self.CALLEE + "n = 13 = 12")
+
+    def test_through_constructors(self):
+        src = """
+            class Heads(nn.Module):
+                def __init__(self, d: int, k: int):
+                    super().__init__()
+                    assert k > 0 and d % k == 0
+                    self.f = nn.Linear(d, d)
+
+            class Block(nn.Module):
+                def __init__(self, d: int, k: int):
+                    super().__init__()
+                    self.a = Heads(d, k)
+
+            def make() -> Block:
+                return Block(64, 7)
+        """
+        self.rejects(src, "in make", "this call always fails", "d % k == 0")
+        self.assertEqual(report(src.replace("7)", "8)")).errors, [])
+
 
 class Windows(Checks):
     """What Swin Transformer needs: sizes as (height, width), and what depends on them."""

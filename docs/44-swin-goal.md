@@ -42,9 +42,9 @@ An `if` where only one branch can run and returns no longer makes what follows a
 - All 22 functions check, in about 20 seconds.
 - Lean confirms 128 of the 133 checked cases of them. Three of the others are constructors that make a layer of size
   `int(dim * mlp_ratio)`, which is only assumed to be a size, as in Llama's. Two can't run, and nothing makes them.
-- Of 40 single edits, each a mistake, 35 are found: 33 at first, and 2 more with [docs/45](45-asserts-at-calls.md). Three
-  of the other 5 keep every shape right, like swapping `H` and `W` in `window_reverse` where the image is cut into
-  the same number of windows. The other 2 only break an `assert`.
+- Of 40 single edits, each a mistake, 37 are found: 33 at first, 2 more with [docs/45](45-asserts-at-calls.md), and 2 more with
+  [docs/46](46-asserts-through-calls.md), such as a window's size of 11 for a 384-pixel image. The other 3 keep every shape
+  right, like swapping `H` and `W` in `window_reverse` where the image is cut into the same number of windows.
 - `tests/fuzz_stubs.py` now makes calls of `roll`, `meshgrid`, a 6-dim `permute`, and `Conv2d` and `MaxPool2d` with
   pairs. In 1,500 calls, none is wrongly accepted.
 
@@ -61,8 +61,6 @@ And reading the code again found one: `isinstance(x, list)` was taken as true fo
 
 ## Limitations
 
-- **A window's size of 11 for a 384-pixel image is accepted, though it can never run.** It breaks an assert two calls down. See
-  [docs/45](45-asserts-at-calls.md).
 - **Shapes are all that's checked.** Swapping the height and the width in both places where a window is cut and joined gives the right shape
   and the wrong image.
 - A `Tuple[int, int]` can only be a parameter of a constructor, not of another function.

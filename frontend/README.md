@@ -413,7 +413,8 @@ An `ok` means that no shape error can happen, for any sizes, as long as:
 - the stubs are right about torch, and callers pass what the annotations say
 - `assert`s hold. One that's known to be false for a call is an error there, if the function
   always runs it and it's about ints and dims in the signature, but one that may be false
-  isn't. See [docs/45-asserts-at-calls.md](../docs/45-asserts-at-calls.md)
+  isn't. That goes for what the functions it calls assert, too. See
+  [docs/46-asserts-through-calls.md](../docs/46-asserts-through-calls.md)
 
 `view` also needs an array that's contiguous in memory, so it's an error after
 `transpose`, `permute`, `.T` or `expand`, and after what keeps their layout, like
@@ -495,6 +496,7 @@ random modules with torch's: the first for layers that depend on settings, the
 second for lists of different modules. Run them after changing `conditions.py`,
 `specialise.py` or `unroll.py`. `tests/fuzz_index.py` does the same for random
 indices and for what `dtypes.py` says, and is run with a Python that has torch.
+`tests/fuzz_asserts.py` looks for false alarms about calls that break an assert, and needs no torch.
 
 `tests/fuzz_stubs.py` compares the stubs with torch on random calls. Run it after
 changing one (it needs torch, so `unittest` leaves it out):
