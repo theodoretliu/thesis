@@ -146,9 +146,13 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
 - Indexing `x[a:b:c, i, [j], ...]` of the leading dims. A slice has Python's rules: negative bounds count
   from the end, and bounds past the end are clamped. So `x[:, :n]` has `min(n, m)` columns, which is `n`
   after `assert n <= m`. The step must be positive. An int `i` drops the dim, and a list of ints keeps it
-  with as many entries, so `x[:, [-1], :]` is the last position with its dim. Both must be in range. Only
-  one list is supported, and not with ints, since torch's advanced indexing would move the dims. `None` is a
+  with as many entries, so `x[:, [-1], :]` is the last position with its dim. Both must be in range. `None` is a
   new dim of size 1, and `...` the dims that no item takes.
+- An array as an index, `x[rows, lengths - 1]`. The dims of an array of ints stand for the one it indexes. Several
+  broadcast, and their dims come first if there's a dim between them, as in torch. A boolean array takes as many dims as it
+  has, and leaves one of unknown size: return it as a name that only the return type has, `Float[Tensor, "k d"]`. Which
+  of the two an array is must be known, from an annotation or from how it's made: if it isn't, annotate it,
+  `i: Int[Tensor, "n"] = ...`. Whether the ints are in range isn't checked. See [docs/43-indexing.md](../docs/43-indexing.md).
 
 - `a if test else b`, where the test isn't known until the code runs. Each branch is checked given what the
   test says about ints, and the result is whichever ran: `x if x.size(1) <= k else x[:, -k:]` has
@@ -169,12 +173,12 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
   call. It's checked as a signature: `rearrange(x, "b (h d) -> b h d", h=8)` needs a multiple of 8. See
   [docs/31-einops.md](../docs/31-einops.md).
 - `torch.tensor` of nested lists of numbers, `[v] * n` or `[0 for _ in range(n)]`.
-- `x[mask] = v` sets `x` where a boolean array is true. A mask is a comparison, a `Bool[...]` parameter, a
-  local assigned one, or `~`, `&`, `|` of those, and its dims must be `x`'s leading ones.
+- `x[mask] = v` sets `x` where a boolean array is true. The mask must be known to be one, as
+  in an index, and its dims must be `x`'s leading ones.
 - `min` and `max` of two ints, and `@torch.no_grad()` and `@torch.inference_mode()` on a method.
 
 Anything else gets an explicit error, and the rest of the file is still checked. That covers `while` and
-`return` in a loop, reading through a mask, lambdas, and module-level values.
+`return` in a loop, lambdas, and module-level values.
 
 ## Optional parameters
 
@@ -485,7 +489,8 @@ frontend handles them. A call with no stub is an error, never an unknown shape.
 `tests/fuzz_cases.py` and `tests/fuzz_unroll.py` compare the checker's answers for
 random modules with torch's: the first for layers that depend on settings, the
 second for lists of different modules. Run them after changing `conditions.py`,
-`specialise.py` or `unroll.py`.
+`specialise.py` or `unroll.py`. `tests/fuzz_index.py` does the same for random
+indices and for what `dtypes.py` says, and is run with a Python that has torch.
 
 `tests/fuzz_stubs.py` compares the stubs with torch on random calls. Run it after
 changing one (it needs torch, so `unittest` leaves it out):

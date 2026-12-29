@@ -116,6 +116,8 @@ functions (`zeros`, `ones`, `empty`, `rand`, `randn`, `arange`) take `dtype` and
 
 ## Indexing with ints and lists
 
+*[docs/43](43-indexing.md) replaces the rule for lists here, and adds arrays.*
+
 `x[:, [-1], :]` is the last position, with its dim kept at size 1, and milestone 5's `logits[:, -1, :]`
 drops the dim. The core's `Slice` term now has three kinds of item:
 

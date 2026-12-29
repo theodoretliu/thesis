@@ -1371,13 +1371,21 @@ let () =
            [ ("x", arr [ Id "n" ]); ("k", TypeInt) ]
            [] "x"
            [ Point (var "k") ]));
-  expect "two lists move dims, so they're rejected" (fun () ->
-      rejects ~saying:[ "only one list index" ]
-        (index bn [ Int 1; Int 1; Id "d" ] "x"
+  let bn1 = [ at_least 1 "b"; at_least 1 "n" ] in
+  expect "two lists are taken together" (fun () ->
+      checks
+        (index ~requires:bn1 bn [ Int 1; Id "d" ] "x"
            [ Points [ Lit 0 ]; Points [ Lit 0 ] ]));
-  expect "and so are a list and an int" (fun () ->
-      rejects ~saying:[ "only one list index" ]
-        (index bn [ Int 1; Id "d" ] "x" [ Points [ Lit 0 ]; Point (Lit 0) ]));
+  expect "and they must have as many entries, or one" (fun () ->
+      rejects ~saying:[ "don't broadcast" ]
+        (index
+           ~requires:[ at_least 2 "b"; at_least 3 "n" ]
+           bn [ Int 3; Id "d" ] "x"
+           [ Points [ Lit 0; Lit 1 ]; Points [ Lit 0; Lit 1; Lit 2 ] ]));
+  expect "an int with a list only drops its dim" (fun () ->
+      checks
+        (index ~requires:bn1 bn [ Int 1; Id "d" ] "x"
+           [ Points [ Lit 0 ]; Point (Lit 0) ]));
   expect "more indices than dims" (fun () ->
       rejects ~saying:[ "too many indices" ]
         (index
@@ -1385,6 +1393,95 @@ let () =
            [ ("x", arr [ Id "n" ]) ]
            [] "x"
            [ Point (Lit 0); Point (Lit 0) ]))
+
+(* arrays of indices, and masks *)
+let () =
+  let all = Range (None, None, None) and one = Lit 1 in
+  let index ?requires ?(i = [ Id "p"; Id "q" ]) ?(j = [ Id "q" ]) x ret items =
+    def ?requires "f"
+      [ ("x", arr x); ("i", arr i); ("j", arr j) ]
+      (arr ret)
+      [ Return (Slice (var "x", items)) ]
+  in
+  let abcd = [ Id "a"; Id "b"; Id "c"; Id "d" ] in
+  let i = Ints (var "i") and j = Ints (var "j") in
+  let p, q, a, b, c, d = (Id "p", Id "q", Id "a", Id "b", Id "c", Id "d") in
+  let ok ?requires ?i ?j name x ret items =
+    expect name (fun () -> checks (index ?requires ?i ?j x ret items))
+  and wrong ?requires ?i ?j ~saying name x ret items =
+    expect name (fun () -> rejects ~saying (index ?requires ?i ?j x ret items))
+  in
+  ok "x[i] has i's dims for the first" abcd [ p; q; b; c; d ] [ i ];
+  ok "x[:, i] has them where the dim was" abcd [ a; p; q; c; d ] [ all; i ];
+  ok "x[..., i]" abcd [ a; b; c; p; q ] [ Rest; i ];
+  ok "x[:, i, j] has the dims that both broadcast to" abcd [ a; p; q; d ]
+    [ all; i; j ];
+  ok "x[:, i, :, j] has them first" abcd [ p; q; a; c ] [ all; i; all; j ];
+  wrong ~saying:[ "[p, q, a, c]" ] "and not in the middle" abcd [ a; p; q; c ]
+    [ all; i; all; j ];
+  ok "x[i, :, :, j] keeps the order of the dims between them" abcd
+    [ p; q; b; c ] [ i; all; all; j ];
+  let b2 = [ at_least 2 "b"; at_least 2 "a" ] in
+  ok ~requires:b2 "an int between them isn't one" [ a; b; c ] [ p; q ]
+    [ i; Point one; j ];
+  ok ~requires:b2 "so x[1, :, i] doesn't move i's dims" abcd [ b; p; q; d ]
+    [ Point one; all; i ];
+  ok ~i:[] "nor is an array with no dims" abcd [ b; q; d ] [ i; all; j ];
+  ok "x[:, i, None, j] has them first" [ a; b; c ] [ p; q; a; Int 1 ]
+    [ all; i; NewAxis; j ];
+  ok ~i:[ Spread "I" ] "an array of any dims" abcd [ a; Spread "I"; c; d ]
+    [ all; i ];
+  ok ~i:[ Spread "I" ] ~j:[ Spread "I" ] "two of the same, if any, dims" abcd
+    [ Spread "I"; b; d ] [ i; all; j ];
+  wrong ~i:[ Spread "I" ] ~j:[ q; Spread "I" ]
+    ~saying:[ "one of them may have no dims" ]
+    "an array with no dims wouldn't move the other's" abcd
+    [ q; Spread "I"; b; d ] [ i; all; j ];
+  wrong
+    ~saying:[ "[*A], which is between them, may have no dims" ]
+    "dims of unknown number between two" [ a; b; Spread "A"; c ]
+    [ p; q; a; Spread "A" ] [ all; i; Rest; j ];
+  ok "unless the first is x's first" [ b; Spread "A"; c ] [ p; q; Spread "A" ]
+    [ i; Rest; j ];
+  wrong ~i:[ p ] ~saying:[ "don't broadcast" ] "two that don't broadcast" abcd
+    [ p; c; d ] [ i; j ];
+  wrong ~saying:[ "known to hold ints" ] "an array as an int" abcd
+    [ p; q; b; c; d ]
+    [ Point (var "i") ];
+  let m = Mask (var "i") in
+  let mask ?ensures ~i x ret items =
+    def ~exists:[ "k" ] ?ensures "f"
+      [ ("x", arr x); ("i", arr i) ]
+      (arr ret)
+      [ Return (Slice (var "x", items)) ]
+  in
+  let k = Id "k" in
+  expect "a mask takes all its dims, and gives one" (fun () ->
+      checks (mask ~i:[ a; b ] abcd [ k; c; d ] [ m ]));
+  wrong ~i:[ a; b ]
+    ~saying:[ "expected a, got count of true" ]
+    "of no known size" abcd [ a; c; d ] [ m ];
+  expect "which is where they were" (fun () ->
+      checks (mask ~i:[ b; c ] abcd [ a; k; d ] [ all; m ]));
+  expect "also after ..." (fun () ->
+      checks (mask ~i:[ c; d ] abcd [ a; b; k ] [ Rest; m ]));
+  expect "and at most the dim, if it takes one" (fun () ->
+      checks
+        (mask ~ensures:[ Le (k, b) ] ~i:[ b ] abcd [ a; k; c; d ] [ all; m ]));
+  expect "but not at least it" (fun () ->
+      rejects
+        (mask ~ensures:[ Le (b, k) ] ~i:[ b ] abcd [ a; k; c; d ] [ all; m ]));
+  expect "a mask of x's shape, whatever it is" (fun () ->
+      checks (mask ~i:[ Spread "A" ] [ Spread "A"; b ] [ k; b ] [ m ]));
+  expect "a mask of another shape" (fun () ->
+      rejects
+        ~saying:[ "a mask of shape [p, q] can't index dims [a, b, c, d]" ]
+        (mask ~i:[ p; q ] abcd [ k; c; d ] [ m ]));
+  expect "a mask with too many dims" (fun () ->
+      rejects ~saying:[ "can't index" ] (mask ~i:[ a; b ] [ a ] [ k ] [ m ]));
+  expect "a mask with no dims" (fun () ->
+      rejects ~saying:[ "a mask with no dims" ]
+        (mask ~i:[] [ a ] [ k; a ] [ m ]))
 
 (* nanoGPT milestone 4: #n and Optional in return types *)
 let () =

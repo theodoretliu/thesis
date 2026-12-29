@@ -2263,7 +2263,7 @@ type term =
        its length, items and concatenation are found from *)
   | Slice of term * term item list
     (* x[start:stop:step, i, [j], ...]: each item takes one of x's leading
-       dims *)
+       dims, or several if it's a mask *)
   | If of cond * term * term
     (* a if c else b, where c is only known when it runs. each branch is
        checked given what its test says *)
@@ -2286,6 +2286,10 @@ and 'a item =
     (* start:stop:step, a dim of the positions in range *)
   | Point of 'a (* i, which drops the dim *)
   | Points of 'a list (* [i, j], a dim of as many positions *)
+  | Ints of 'a (* an array of ints, whose dims replace the one it indexes *)
+  | Mask of 'a
+    (* an array of bools, which takes as many dims as it has: they're replaced
+       by one, of the positions where it's true *)
   | NewAxis (* None, a new dim of size 1 *)
   | Rest (* ..., the dims the other items don't take *)
 [@@deriving show]
@@ -2350,6 +2354,7 @@ let rec string_of_term = function
         | Point i -> string_of_term i
         | Points is ->
             "[" ^ String.concat ", " (List.map string_of_term is) ^ "]"
+        | Ints i | Mask i -> string_of_term i
         | NewAxis -> "None"
         | Rest -> "..."
       in
@@ -3050,6 +3055,12 @@ let check_index (dim : string) (i : arg) : unit =
     | LiteralInt k -> prove_or_infer (within (mk_int_numeral k))
     | SymInt v -> prove_or_infer (within (Z3utils.mk_int v))
     | Int -> false
+    | Dimensions _ as v ->
+        raise
+          (TypeError
+             ("an index must be an int, or an array that's known to hold ints \
+               or bools, got " ^ string_of_arg v
+            ^ ". Annotate it, e.g. `i: Int[Tensor, \"n\"] = ...`"))
     | v -> raise (TypeError ("an index must be an int, got " ^ string_of_arg v))
   in
   if not ok then
@@ -3062,55 +3073,186 @@ let check_index (dim : string) (i : arg) : unit =
             | _ -> "of unknown value")
             (string_of_dim dim)))
 
-(* the dims of x[items]: each item takes one of x's leading dims. with a
-   list, torch's advanced indexing moves dims around unless it's the only
-   one, and an int then counts as one too, so that's all that's supported *)
+(* a dim of x[items], or the shape of an array of indices, which stands where
+   the dims it took were *)
+type slot = Plain of string | Indexed of string list
+
+(* whether l has at least one dim, if that's known *)
+let has_dims (l : string list) : bool option =
+  let l = Z3utils.expand l in
+  if l = [] then Some false
+  else if
+    List.exists (fun d -> not (Z3utils.is_list_var d)) l
+    || Z3utils.prove
+         (Z3.Arithmetic.mk_ge Z3utils.ctx (length_expr l) (mk_int_numeral 1))
+  then Some true
+  else None
+
+(* torch's advanced indexing: the arrays of indices broadcast to one shape. it
+   goes where they are, if they're next to each other, and first otherwise. an
+   int, or an array with no dims, isn't one of them: it only drops its dim *)
+let place_indexed (slots : slot list) : string list =
+  let slots =
+    List.filter
+      (function Indexed l -> has_dims l <> Some false | Plain _ -> true)
+      slots
+  in
+  let arrays =
+    List.filter_map (function Indexed l -> Some l | Plain _ -> None) slots
+  in
+  let plain =
+    List.filter_map (function Plain d -> Some d | Indexed _ -> None)
+  in
+  let rec split before = function
+    | (Plain _ as d) :: rest -> split (d :: before) rest
+    | l -> (List.rev before, l)
+  in
+  match arrays with
+  | [] -> plain slots
+  | first :: others ->
+      let shape =
+        List.fold_left
+          (fun acc l ->
+            match broadcast_pair acc l with
+            | Some r -> r
+            | None ->
+                raise
+                  (TypeError
+                     (Printf.sprintf
+                        "arrays of indices of shapes %s and %s don't broadcast"
+                        (string_of_dims acc) (string_of_dims l))))
+          first others
+      in
+      let before, rest = split [] slots in
+      let after, middle = split [] (List.rev rest) in
+      let before = plain before
+      and middle = List.rev (plain middle)
+      and after = List.rev (plain after) in
+      let unclear what =
+        raise
+          (TypeError
+             ("where the dims of several arrays of indices go isn't known, as "
+            ^ what))
+      in
+      if middle = [] then before @ shape @ after
+      else if
+        List.exists (fun l -> l <> first) others
+        && List.exists (fun l -> has_dims l = None) arrays
+      then unclear "one of them may have no dims"
+      else if before <> [] && has_dims middle <> Some true then
+        unclear
+          (string_of_dims middle ^ ", which is between them, may have no dims")
+      else shape @ before @ middle @ after
+
+(* the dims of x[items]: each item takes one of x's leading dims, or as many as
+   a mask has. the values in an array of indices aren't known, so whether
+   they're in range isn't checked *)
 let slice_dims (dims : string list) (items : arg item list) : string list =
-  let lists =
-    List.length (List.filter (function Points _ -> true | _ -> false) items)
-  and points = List.exists (function Point _ -> true | _ -> false) items in
-  if lists > 1 || (lists = 1 && points) then
-    raise
-      (TypeError
-         "only one list index is supported, and not with int indices, as torch \
-          would move the dims they index");
+  let shape_of what = function
+    | Dimensions l -> l
+    | v ->
+        raise
+          (TypeError
+             ("expected an array of " ^ what ^ ", got " ^ string_of_arg v))
+  in
+  let mask_dims m =
+    match Z3utils.expand (shape_of "bools" m) with
+    | [] -> raise (TypeError "a mask with no dims isn't supported in an index")
+    | l -> l
+  in
   let rec go dims items =
     match (items, Z3utils.expand dims) with
-    | [], rest -> rest
+    | [], rest -> List.map (fun d -> Plain d) rest
     | NewAxis :: items, rest ->
-        Z3utils.add_to_solver (mk_int_numeral 1) :: go rest items
+        Plain (Z3utils.add_to_solver (mk_int_numeral 1)) :: go rest items
     | Rest :: _, _ -> raise (TypeError "only one ... is supported in an index")
+    | Mask m :: items, rest ->
+        let mask = mask_dims m in
+        let count = Z3utils.fresh_dim ~label:"count of true" () in
+        (match mask with
+        | [ d ] when not (Z3utils.is_list_var d) ->
+            Z3utils.add
+              [
+                Z3.Arithmetic.mk_le Z3utils.ctx (Z3utils.mk_int count)
+                  (Z3utils.mk_int d);
+              ]
+        | _ -> ());
+        Indexed [ count ] :: go (masked mask mask rest) items
     | _ :: _, [] -> raise (TypeError "too many indices for the array's dims")
     | Range (a, b, c) :: items, d :: rest when not (Z3utils.is_list_var d) ->
-        slice_dim d (a, b, c) :: go rest items
+        let d = slice_dim d (a, b, c) in
+        Plain d :: go rest items
     | Point i :: items, d :: rest when not (Z3utils.is_list_var d) ->
         check_index d i;
         go rest items
     | Points is :: items, d :: rest when not (Z3utils.is_list_var d) ->
         List.iter (check_index d) is;
-        Z3utils.add_to_solver (mk_int_numeral (List.length is)) :: go rest items
-    | _ :: _, (d :: _ as dims) ->
-        if Z3utils.can_unfold d then (
-          Z3utils.unfold ~right:false d;
-          go dims items)
-        else
-          raise
-            (TypeError
-               ("can't slice " ^ string_of_dims dims
-              ^ ": the dims to slice aren't known"))
+        let n = Z3utils.add_to_solver (mk_int_numeral (List.length is)) in
+        Indexed [ n ] :: go rest items
+    | Ints i :: items, d :: rest when not (Z3utils.is_list_var d) -> (
+        match i with
+        | LiteralInt _ | SymInt _ | Int ->
+            check_index d i;
+            go rest items
+        | i ->
+            let l = shape_of "ints" i in
+            Indexed l :: go rest items)
+    | _ :: _, (d :: _ as dims) -> go (unfolded d dims) items
+  and unfolded d dims =
+    if Z3utils.can_unfold d then (
+      Z3utils.unfold ~right:false d;
+      dims)
+    else
+      raise
+        (TypeError
+           ("can't slice " ^ string_of_dims dims
+          ^ ": the dims to slice aren't known"))
+  (* the dims after those that a mask takes, which have to be its own *)
+  and masked whole mask dims =
+    let mismatch () =
+      raise
+        (TypeError
+           (Printf.sprintf "a mask of shape %s can't index dims %s"
+              (string_of_dims whole) (string_of_dims dims)))
+    in
+    match (mask, Z3utils.expand dims) with
+    | [], rest -> rest
+    | m :: mask, d :: rest when m = d -> masked whole mask rest
+    | m :: mask, d :: rest
+      when not (Z3utils.is_list_var m || Z3utils.is_list_var d) ->
+        if Z3utils.prove_int_eq (Z3utils.mk_int m) (Z3utils.mk_int d) then
+          masked whole mask rest
+        else mismatch ()
+    | m :: _, (d :: _ as dims)
+      when Z3utils.is_list_var d && not (Z3utils.is_list_var m) ->
+        masked whole mask (unfolded d dims)
+    | _ -> mismatch ()
   in
   let rec split before = function
     | [] -> None
     | Rest :: after -> Some (List.rev before, after)
     | i :: rest -> split (i :: before) rest
   in
+  place_indexed
+  @@
   match split [] items with
   | None -> go dims items
   | Some (before, after) ->
       (* the items after ... take the last dims *)
       let taken =
-        List.length
-          (List.filter (function NewAxis -> false | _ -> true) after)
+        List.fold_left
+          (fun n -> function
+            | NewAxis -> n
+            | Mask m ->
+                let l = mask_dims m in
+                if List.exists Z3utils.is_list_var l then
+                  raise
+                    (TypeError
+                       ("how many dims a mask of shape " ^ string_of_dims l
+                      ^ " takes after ... isn't known"));
+                n + List.length l
+            | _ -> n + 1)
+          0 after
       in
       let rec last_dims k dims =
         let dims = Z3utils.expand dims in
@@ -3468,6 +3610,8 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               | Range (a, b, c) -> Range (opt a, opt b, opt c)
               | Point i -> Point (eval locals i)
               | Points is -> Points (List.map (eval locals) is)
+              | Ints i -> Ints (eval locals i)
+              | Mask m -> Mask (eval locals m)
               | NewAxis -> NewAxis
               | Rest -> Rest)
             items

@@ -57,6 +57,7 @@ from typing import Union
 
 from . import comprehensions, conditions, ir, patterns
 from .configs import OR_STR, PostInit, number_or_str
+from .dtypes import BOOLS, INTS, NUMBER, Dtypes, Every, Kind, clash, of_annotation
 from .ir import Json
 from .shapes import Scope, ShapeError
 from .signatures import (
@@ -103,6 +104,7 @@ class ModuleClass:
     # attributes declared at class level, e.g. pe: Float[Tensor, "1 max_len d"]:
     # their IR types, over the instance dims
     attrs: dict[str, Json] = field(default_factory=dict)
+    attr_dtypes: dict[str, Kind] = field(default_factory=dict)  # see dtypes.py
     # user classes: __init__'s config parameters, and for each instance dim
     # that's a config's field, the parameter and the field
     configs: dict[str, ConfigClass] = field(default_factory=dict)
@@ -232,7 +234,7 @@ class State:
     config_locals: dict[str, Config]
     nones: set[str]
     value_locals: dict[str, str]
-    masks: set[str]
+    dtypes: dict[str, Kind]
     lists: set[str]
     after_loop: set[str]
     one_branch: set[str]
@@ -758,7 +760,7 @@ class NeedFlag(Exception):
 Arg = Union[ast.expr, tuple[str, Json]]
 
 
-class Translator:
+class Translator(Dtypes):
     def __init__(self, stubs: Stubs, source: str):
         self.stubs = stubs
         self.source = source
@@ -779,7 +781,8 @@ class Translator:
         self.configs: dict[str, ConfigClass] = {}  # user config classes
         self.nones: set[str] = set()  # locals that are None here
         self.value_locals: dict[str, str] = {}  # locals that aren't shapes, e.g. a torch.device
-        self.masks: set[str] = set()  # locals known to be boolean arrays
+        self.dtypes: dict[str, Kind] = {}  # what the values in locals are, if it's known
+        self.field_dtypes: dict[tuple[str, str, bool], Kind] = {}  # and in attributes
         self.permuted: dict[str, Permuted] = {}  # locals that may not be contiguous
         self.lists: set[str] = set()  # locals that are lists of arrays, which can grow
         self.growing: set[str] = set()  # the names that the body appends to
@@ -1500,6 +1503,11 @@ class Translator:
         cls.attrs = declared_attributes(
             node, cls.ints, stub=False, errors=errors, skip=cls.constants
         )
+        cls.attr_dtypes = {
+            s.target.id: of_annotation(s.annotation)
+            for s in node.body
+            if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name)
+        }
         self.errors += [Error(e.line or node.lineno, node.name, e.message) for e in errors]
         self.classes[node.name] = cls
         for m in methods:
@@ -1733,12 +1741,14 @@ class Translator:
             self.config_locals,
             self.nones,
             self.value_locals,
+            self.dtypes,
             self.terms,
             self.cls,
             self.self_name,
             self.in_init,
             self.in_instance,
         )
+        self.dtypes = dict.fromkeys(cls.ints, NUMBER)
         self.locals = {n: n for n in cls.ints if n not in cls.sources}
         self.module_locals, self.nones, self.value_locals = {}, set(), {}
         self.config_locals = {p: Config.of(c, flags=False) for p, c in cls.configs.items()}
@@ -1755,6 +1765,7 @@ class Translator:
                 self.config_locals,
                 self.nones,
                 self.value_locals,
+                self.dtypes,
                 self.terms,
                 self.cls,
                 self.self_name,
@@ -2293,7 +2304,7 @@ class Translator:
         }
         self.nones = set(v.nones)
         self.value_locals = {p.name: p.value for p in present if p.value is not None}
-        self.masks = {a.arg for a in all_args(f.node) if is_bool_array(a.annotation)}
+        self.dtypes = {a.arg: of_annotation(a.annotation) for a in all_args(f.node)}
         self.lists = set()
         self.permuted = {}
         self.growing = appended_names(f.node.body)
@@ -2303,7 +2314,7 @@ class Translator:
         self.sig = case.sig
         self.case = case.flags
         # fields may depend on the flags, so they're computed again per case
-        self.field_terms = {}
+        self.field_terms, self.field_dtypes = {}, {}
         self.own = True
         self.terms = {}
         self.scope = v.scope
@@ -2545,7 +2556,7 @@ class Translator:
             dict(self.config_locals),
             set(self.nones),
             dict(self.value_locals),
-            set(self.masks),
+            dict(self.dtypes),
             set(self.lists),
             set(self.after_loop),
             set(self.one_branch),
@@ -2555,7 +2566,7 @@ class Translator:
     def restore(self, s: State) -> None:
         self.locals, self.module_locals = dict(s.locals), dict(s.module_locals)
         self.config_locals, self.nones = dict(s.config_locals), set(s.nones)
-        self.value_locals, self.masks = dict(s.value_locals), set(s.masks)
+        self.value_locals, self.dtypes = dict(s.value_locals), dict(s.dtypes)
         self.lists, self.permuted = set(s.lists), dict(s.permuted)
         self.after_loop, self.one_branch = set(s.after_loop), set(s.one_branch)
         # a term may depend on what was known, e.g. on whether a local is None
@@ -2587,8 +2598,8 @@ class Translator:
                             stmts.append(ir.Let(name, ir.Var(s.locals[n])))
                     self.locals[n] = name
                 names.append(name)
-                if n not in b.masks:
-                    self.masks.discard(n)
+                if a.dtypes.get(n) != b.dtypes.get(n):
+                    self.dtypes.pop(n, None)
         self.permuted.update((n, p) for n, p in b.permuted.items() if n in self.locals)
         self.one_branch |= b.one_branch
         self.after_loop |= b.after_loop
@@ -2600,7 +2611,7 @@ class Translator:
         self.config_locals.pop(name, None)
         self.nones.discard(name)
         self.value_locals.pop(name, None)
-        self.masks.discard(name)
+        self.dtypes.pop(name, None)
         self.lists.discard(name)
         self.permuted.pop(name, None)
 
@@ -2690,7 +2701,7 @@ class Translator:
         configs_before = dict(self.config_locals)
         nones_before = set(self.nones)
         values_before = dict(self.value_locals)
-        masks_before = set(self.masks)
+        dtypes_before = dict(self.dtypes)
         lists_before = set(self.lists)
         assigned = assigned_names(s.body)
         if arrays is not None and over.id in assigned:
@@ -2699,8 +2710,8 @@ class Translator:
         if modules:
             raise FrontendError(f"the loop can't reassign the module `{modules[0]}`", s)
         target = targets[-1].id
-        # a mask the body reassigns may not be one from the second iteration
-        self.masks -= assigned
+        # an array the body reassigns may be of another type from the second iteration
+        self.dtypes = {n: k for n, k in self.dtypes.items() if n not in assigned}
         # and an array may be as the last assignment to it in the body leaves it
         permuted_before = dict(self.permuted)
         last_values = {
@@ -2714,6 +2725,8 @@ class Translator:
             if p is not None:
                 self.permuted[name] = p
         var = self.assign(target)
+        if items is None and arrays is None:
+            self.dtypes[target] = NUMBER
         first: list[Json] = []
         if items is not None:
             del self.locals[target]
@@ -2762,7 +2775,7 @@ class Translator:
         # hold anything, so they're dropped
         self.locals, self.module_locals, self.nones = locals_before, modules_before, nones_before
         self.config_locals, self.value_locals = configs_before, values_before
-        self.masks = masks_before - assigned
+        self.dtypes = {n: k for n, k in dtypes_before.items() if n not in assigned}
         for _, _, state in jumps:
             permuted_before.update(state.permuted)
         self.permuted = {
@@ -3310,7 +3323,12 @@ class Translator:
             if isinstance(target, ast.Tuple) and all(isinstance(x, ast.Name) for x in target.elts):
                 t = self.term(s.value)
                 p = self.permutation(s.value)
+                k = self.dtype(s.value)
                 names = [self.assign(x.id) for x in target.elts]
+                if isinstance(k, Every):
+                    self.dtypes.update((x.id, k[0]) for x in target.elts)
+                elif isinstance(k, tuple) and len(k) == len(target.elts):
+                    self.dtypes.update((x.id, i) for x, i in zip(target.elts, k))
                 if p is not None:
                     self.permuted.update((x.id, p) for x in target.elts)
                 return ir.Unpack(names, t)
@@ -3335,13 +3353,12 @@ class Translator:
                 self.lists.add(target.id)
                 return ir.Let(name, t)
             t = self.term(s.value)
-            mask = self.is_mask(s.value)
+            k = self.dtype(s.value)
             p = self.permutation(s.value)
             name = self.assign(target.id)
             if p is not None:
                 self.permuted[target.id] = p
-            if mask:
-                self.masks.add(target.id)
+            self.dtypes[target.id] = k
             return ir.Let(name, t)
         if isinstance(s, ast.AnnAssign):
             if (
@@ -3358,7 +3375,13 @@ class Translator:
             typ, _ = typ_of(inner or s.annotation, self.scope, True, s.target.id)
             t = self.term(s.value)
             p = self.permutation(s.value)
+            k, declared = self.dtype(s.value), of_annotation(s.annotation)
+            if clash(k, declared):
+                raise FrontendError(
+                    f"`{ast.unparse(s.value)}` is an array of {k}, not of {declared}", s
+                )
             name = self.assign(s.target.id)
+            self.dtypes[s.target.id] = declared or k
             if p is not None:
                 self.permuted[s.target.id] = p
             return ir.LetAnnot(name, typ, t)
@@ -3457,14 +3480,13 @@ class Translator:
         old = self.term(x)
         self.check_writable(x, s)
         t = self.in_place(old, value, s)
-        mask = self.is_mask(value)
+        k = self.dtype(value)
         # an array keeps its layout, and an int has none
         p = self.permuted.get(s.target.id)
         name = self.assign(s.target.id)
         if p is not None:
             self.permuted[s.target.id] = p
-        if mask:
-            self.masks.add(s.target.id)
+        self.dtypes[s.target.id] = k
         return ir.Let(name, t)
 
     def list_local(self, e: ast.AST) -> Json | None:
@@ -3546,7 +3568,7 @@ class Translator:
 
     def assign(self, name: str) -> str:
         self.nones.discard(name)
-        self.masks.discard(name)
+        self.dtypes.pop(name, None)
         self.lists.discard(name)
         self.permuted.pop(name, None)
         self.value_locals.pop(name, None)
@@ -3839,23 +3861,25 @@ class Translator:
         if not all(isinstance(t, ast.Name) for t in targets):
             raise FrontendError("a comprehension's variables must be names", gen.target)
         over = self.term(source)
-        saved = (dict(self.locals), set(self.nones), set(self.masks))
+        saved = (dict(self.locals), set(self.nones), dict(self.dtypes))
         names = [f"{t.id} (item)" for t in targets]
         for t, name in zip(targets, names):
             self.nones.discard(t.id)
-            self.masks.discard(t.id)
+            self.dtypes.pop(t.id, None)
             self.locals[t.id] = name
         try:
             item = self.term(e.elt)
         finally:
-            self.locals, self.nones, self.masks = saved
+            self.locals, self.nones, self.dtypes = saved
         return ir.Each(names[0] if len(names) == 2 else None, names[-1], over, item)
 
     def subscript(self, e: ast.Subscript) -> Json:
         """x[a:b:c, i, [j], ...]: each item indexes one of x's leading dims. A
         slice has Python's rules for negative and out-of-range bounds (see
         slice_dim in the checker), an int drops the dim, and a list of ints
-        keeps it with as many entries. An int or a list must be in range. None
+        keeps it with as many entries. An int or a list must be in range. An
+        array of ints or bools has its own rules (see place_indexed there),
+        and which it is must be known (see dtypes.py). None
         is a new dim, and ... is the dims that no item takes. x may also be a
         shape, as in x.shape[:-1]."""
         items = e.slice.elts if isinstance(e.slice, ast.Tuple) else [e.slice]
@@ -3881,8 +3905,14 @@ class Translator:
                     f"a bool as an index adds a dim, and isn't supported: `{self.text(e)}`", e
                 )
             else:
-                # an int; the checker rejects anything else, like a mask
-                out.append(ir.IndexItem(self.term(item)))
+                k = self.dtype(item)
+                if k == INTS:
+                    out.append(ir.IntsItem(self.term(item)))
+                elif k == BOOLS:
+                    out.append(ir.MaskItem(self.term(item)))
+                else:
+                    # an int; the checker rejects anything else
+                    out.append(ir.IndexItem(self.term(item)))
         xs = self.list_local(e.value)
         if xs is not None and [x[0] for x in out] != ["Index"]:
             raise FrontendError(f"a list only takes an int as its index: `{self.text(e)}`", e)
@@ -3898,7 +3928,7 @@ class Translator:
             raise FrontendError(
                 "only slices of local variables and of `self`'s attributes can be assigned", target
             )
-        if self.is_mask(target.slice):
+        if self.dtype(target.slice) == BOOLS:
             callee = self.stubs.functions.get("operator.setmask")
             if callee is None:
                 raise FrontendError("no stub for mask assignment (operator.setmask)", s)
@@ -3909,22 +3939,6 @@ class Translator:
             raise FrontendError("no stub for slice assignment (operator.setitem)", s)
         t = self.stub_call(callee, [("target", self.subscript(target)), value], {}, s)
         return ir.Let(f"({self.text(target)})", t)
-
-    def is_mask(self, e: ast.expr) -> bool:
-        """Whether e is a boolean array: a comparison, a parameter annotated
-        Bool[...], a local assigned one, or ~, & or | of those. The checker
-        doesn't know dtypes, and x[i] means something else for ints."""
-        if isinstance(e, ast.Compare):
-            return len(e.ops) == 1 and type(e.ops[0]) in COMPARISONS
-        if isinstance(e, ast.UnaryOp):
-            return isinstance(e.op, ast.Invert) and self.is_mask(e.operand)
-        if isinstance(e, ast.BinOp):
-            return (
-                isinstance(e.op, (ast.BitAnd, ast.BitOr, ast.BitXor))
-                and self.is_mask(e.left)
-                and self.is_mask(e.right)
-            )
-        return isinstance(e, ast.Name) and e.id in self.masks
 
     def qualname(self, e: ast.expr) -> str | None:
         """The qualified name an expression like F.relu or torch.nn.functional
@@ -4520,6 +4534,13 @@ class Translator:
             raise BindError(self.value_error(a, self.value_kind(a)))
         if isinstance(a, ast.Tuple):
             raise BindError("a tuple isn't expected here")
+        if p is not None and p.annotation is not None:
+            k, wanted = self.dtype(a), of_annotation(p.annotation)
+            if clash(k, wanted):
+                raise FrontendError(
+                    f"`{p.name}` takes an array of {wanted}, and `{ast.unparse(a)}` is one of {k}",
+                    a,
+                )
         return self.term(a)
 
 
@@ -4986,11 +5007,6 @@ def bound_arguments(fn: ast.FunctionDef, call: ast.Call) -> Env:
 
 def annotated(fn: ast.FunctionDef) -> bool:
     return fn.returns is not None or any(x.annotation is not None for x in all_args(fn))
-
-
-def is_bool_array(ann: ast.expr | None) -> bool:
-    """Whether an annotation is Bool[...]."""
-    return isinstance(ann, ast.Subscript) and last(ann.value) == "Bool"
 
 
 def is_docstring(s: ast.stmt) -> bool:

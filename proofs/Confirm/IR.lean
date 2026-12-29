@@ -110,6 +110,9 @@ inductive Part
   | range (a b c : Option Term)
   | point (i : Term)
   | points (l : List Term)
+  /-- an array of ints -/
+  | ints (i : Term)
+  | mask (m : Term)
   | newAxis
   | rest
 inductive Cond
@@ -270,6 +273,8 @@ partial def part (j : Json) : R Part := do
   match ← arr j with
   | [.str "Index", i] => return .point (← term i)
   | [.str "List", l] => return .points (← listOf term l)
+  | [.str "Ints", i] => return .ints (← term i)
+  | [.str "Mask", m] => return .mask (← term m)
   | [.str "NewAxis"] => return .newAxis
   | [.str "Rest"] => return .rest
   | [a, b, c] => return .range (← maybe term a) (← maybe term b) (← maybe term c)

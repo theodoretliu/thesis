@@ -173,7 +173,7 @@ def Stacked(xs: Json) -> Json:
 
 def Slice(t: Json, items: list[Json]) -> Json:
     """t[start:stop:step, i, [j], ...]: each item is [start, stop, step],
-    where None is a bound left out, IndexItem(i) or ListItem([j])."""
+    where None is a bound left out, or one of the items below."""
     return ["Slice", t, items]
 
 
@@ -185,6 +185,16 @@ def IndexItem(i: Json) -> Json:
 def ListItem(ints: list[Json]) -> Json:
     """A list index, x[[i, j]], which keeps the dim with as many entries."""
     return ["List", ints]
+
+
+def IntsItem(i: Json) -> Json:
+    """An array of ints as an index, whose dims stand for the one it indexes."""
+    return ["Ints", i]
+
+
+def MaskItem(m: Json) -> Json:
+    """An array of bools as an index, which takes as many dims as it has."""
+    return ["Mask", m]
 
 
 def If(cond: Json, a: Json, b: Json) -> Json:

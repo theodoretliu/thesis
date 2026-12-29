@@ -128,13 +128,15 @@ let rec term (j : Yojson.Safe.t) : term =
       let item = function
         | `List [ `String "Index"; i ] -> Point (term i)
         | `List [ `String "List"; is ] -> Points (list term is)
+        | `List [ `String "Ints"; i ] -> Ints (term i)
+        | `List [ `String "Mask"; m ] -> Mask (term m)
         | `List [ `String "NewAxis" ] -> NewAxis
         | `List [ `String "Rest" ] -> Rest
         | `List [ a; b; c ] -> Range (part a, part b, part c)
         | j ->
             bad
-              "an index item ([start, stop, step], [\"Index\", i] or \
-               [\"List\", is])"
+              "an index item ([start, stop, step], [\"Index\", i], [\"List\", \
+               is], [\"Ints\", i] or [\"Mask\", m])"
               j
       in
       Slice (term t, list item items)

@@ -545,6 +545,10 @@ inductive PartK
   | range (a b c : Bool)
   | point
   | points (n : Nat)
+  /-- an array of ints, whose dims stand for the one it indexes -/
+  | ints
+  /-- an array of bools, which takes as many dims as it has -/
+  | mask
   | newAxis
   | rest
 deriving BEq, Repr
@@ -597,13 +601,42 @@ def conj : List Fact → Fact
   | [φ] => φ
   | φ :: l => .and φ (conj l)
 
+/-- A dim of x[parts], or the shape of an array of indices. -/
+inductive Slot
+  | plain (i : Item)
+  | indexed (s : Shape)
+
+def Slot.plain? : Slot → Option Item
+  | .plain i => some i
+  | .indexed _ => none
+
+/-- The dims after those that a mask takes, which have to be its own. -/
+def masked : Shape → Shape → M Shape
+  | [], s => return s
+  | .dim a :: m, .dim b :: s => do
+    requireEq a b
+    masked m s
+  | .lst A :: m, .lst B :: s =>
+    if A = B then masked m s else fail "a mask whose dims aren't known to be the array's"
+  | _, _ => fail "a mask whose dims aren't known to be the array's"
+
 /-- The dims of x[parts], as a list of x's dims from the first. -/
-def slices (parts : List PartK) (s : Shape) (args : List Ty) : M (Shape × Shape × List Ty) := do
+def slices (parts : List PartK) (s : Shape) (args : List Ty) :
+    M (List Slot × Shape × List Ty) := do
   match parts with
   | [] => return ([], s, args)
   | .newAxis :: ps => do
     let (r, s, args) ← slices ps s args
-    return (.dim (.lit 1) :: r, s, args)
+    return (.plain (.dim (.lit 1)) :: r, s, args)
+  | .mask :: ps => do
+    let .arr m :: args := args | fail "a mask that isn't an array"
+    if m.isEmpty then fail "a mask with no dims"
+    let rest ← masked m s
+    let d ← existential
+    ensure (.le (.lit 0) d)
+    if let [.dim n] := m then ensure (.le d n)
+    let (r, s, args) ← slices ps rest args
+    return (.indexed [.dim d] :: r, s, args)
   | p :: ps =>
     let .dim n :: s := s | fail "a slice of dims that aren't known, or too many indices"
     match p with
@@ -616,7 +649,16 @@ def slices (parts : List PartK) (s : Shape) (args : List Ty) : M (Shape × Shape
         let .int i := τ | fail "an index that isn't an int"
         inRange n i
       let (r, s, args) ← slices ps s (args.drop k)
-      return (.dim (.lit k) :: r, s, args)
+      return (.indexed [.dim (.lit k)] :: r, s, args)
+    | .ints =>
+      match args with
+      | .int i :: args =>
+        inRange n i
+        slices ps s args
+      | .arr l :: args =>
+        let (r, s, args) ← slices ps s args
+        return (.indexed l :: r, s, args)
+      | _ => fail "an index that isn't an array of ints"
     | .range a b c =>
       let (a, args) ← get a args
       let (b, args) ← get b args
@@ -634,7 +676,7 @@ def slices (parts : List PartK) (s : Shape) (args : List Ty) : M (Shape × Shape
             requirePos k
             pure (.bin .max (.lit 0) (.bin .div (.bin .add len (.bin .sub k (.lit 1))) k))
       let (r, s, args) ← slices ps s args
-      return (.dim d :: r, s, args)
+      return (.plain (.dim d) :: r, s, args)
     | _ => fail "a second ..."
 where
   inRange (n i : Dim) : M Unit := do
@@ -661,20 +703,59 @@ where
       ensure (.imp (.lt b (.lit 0)) (.eq d (.bin .max (.lit 0) (.bin .add n b))))
       return d
 
+/-- torch's advanced indexing: the arrays of indices broadcast to one shape, which goes
+where they are if they're next to each other, and first otherwise. An array with no dims
+only drops the dim it indexes. -/
+def placed (slots : List Slot) : M Shape := do
+  let slots := slots.filter fun | .indexed [] => false | _ => true
+  let arrays := slots.filterMap fun | .indexed s => some s | .plain _ => none
+  let plain := (·.filterMap Slot.plain?)
+  let isPlain := fun s : Slot => s.plain?.isSome
+  match arrays with
+  | [] => return plain slots
+  | s :: ss => do
+    let shape ← ss.foldlM (fun s t => bcast s.reverse t.reverse []) s
+    let before := slots.takeWhile isPlain
+    let rest := slots.drop before.length
+    let after := (rest.reverse.takeWhile isPlain).reverse
+    let middle := plain (rest.take (rest.length - after.length))
+    let before := plain before
+    let after := plain after
+    if middle.isEmpty then return before ++ shape ++ after
+    if ss.any (· != s) && arrays.any (·.all isLst) then
+      fail "arrays of indices, one of which may have no dims"
+    if !before.isEmpty && middle.all isLst then
+      fail "arrays of indices with dims between them that may be none"
+    return shape ++ before ++ middle ++ after
+
 def sliced (parts : List PartK) (s : Shape) (args : List Ty) : M Shape := do
-  let lists := (parts.filter fun | .points _ => true | _ => false).length
-  if lists > 1 || (lists = 1 && parts.contains .point) then
-    fail "a list index with another one, which moves dims in torch"
   let front := parts.takeWhile (· != .rest)
   let back := (parts.drop front.length).drop 1
-  let k := (back.filter (· != .newAxis)).length
+  let plain (s : Shape) := s.map Slot.plain
   if back.isEmpty then
     let (r, s, _) ← slices front s args
-    return r ++ s
+    return ← placed (r ++ plain s)
+  -- how many dims the parts after ... take, whose arguments are the last
+  let mut k := 0
+  let mut rest := args.drop (front.foldl (fun n p => n + arity p) 0)
+  for p in back do
+    match p, rest with
+    | .newAxis, _ => pure ()
+    | .mask, .arr m :: _ =>
+      if m.any isLst then fail "a mask after ... with dims that aren't known"
+      k := k + m.length
+    | _, _ => k := k + 1
+    rest := rest.drop (arity p)
   if k > s.length then fail "too many indices"
   let (r, mid, args) ← slices front (s.take (s.length - k)) args
   let (r', _, _) ← slices back (s.drop (s.length - k)) args
-  return r ++ mid ++ r'
+  placed (r ++ plain mid ++ r')
+where
+  arity : PartK → Nat
+    | .point | .ints | .mask => 1
+    | .points n => n
+    | .range a b c => a.toNat + b.toNat + c.toNat
+    | .newAxis | .rest => 0
 
 /-- A slice of a tuple's items, whose bounds are numbers. -/
 def sliceTuple {α} (parts : List PartK) (l : List α) (lst : α → Bool) (args : List Ty) :

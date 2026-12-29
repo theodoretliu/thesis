@@ -91,6 +91,7 @@ class Param:
     same_as: str | None = None  # stubs: the parameter whose value is the default
     strings: list[str] | None = None  # stubs: it takes one of these, and isn't passed
     whole: bool = False  # stubs: int | float, for a number that has to be whole here
+    annotation: Any = None  # what it's annotated, if it's passed as it is
 
 
 @dataclass
@@ -567,6 +568,7 @@ def build_signature(
                 witness=witness,
                 same_as=same_as,
                 whole=whole,
+                annotation=ann,
             )
         )
         ir_params.append([name, typ])

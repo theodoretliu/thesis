@@ -172,6 +172,106 @@ class Conditionals(Checks):
         """)
 
 
+class ArrayIndices(Checks):
+    """What an array of indices holds, which decides x[i]'s shape (see dtypes.py)."""
+
+    def test_assigned(self):
+        self.accepts("""
+            def f(x: Float[Tensor, "n d"], i: Int[Tensor, "m"], v: Float[Tensor, "m d"]) -> Float[Tensor, "n d"]:
+                x[i] = 0
+                x[i] = v
+                x[i] += v
+                x[i, 0] = 1.0
+                return x
+        """, {"f": ["d >= 1"]})  # fmt: skip
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "n d"], i: Int[Tensor, "m"], v: Float[Tensor, "n d"]) -> Float[Tensor, "n d"]:
+                x[i] = v
+                return x
+            """,
+            "operator.setitem",
+        )
+
+    def test_attributes(self):
+        # known from __init__, or from the class's annotation
+        self.accepts("""
+            class Table(nn.Module):
+                other: Int[Tensor, "n"]
+
+                def __init__(self, n: int, d: int):
+                    super().__init__()
+                    order = torch.arange(n)
+                    self.register_buffer("order", order.flip(0))
+                    self.other = order
+                    self.w = nn.Parameter(torch.zeros(n, d))
+
+                def forward(self, i: Int[Tensor, "b"]) -> Float[Tensor, "b d"]:
+                    return self.w[self.order[i]] + self.w[self.other][i]
+        """, {"Table.__init__": ["n >= 0", "d >= 0"]})  # fmt: skip
+
+    def test_calls(self):
+        self.accepts("""
+            def order(x: Float[Tensor, "n"]) -> Int[Tensor, "n"]:
+                return x.argsort()
+
+            def both(x: Float[Tensor, "n"]) -> tuple[Float[Tensor, "n"], Int[Tensor, "n"]]:
+                return x, x.argsort()
+
+            def f(x: Float[Tensor, "n d"], y: Float[Tensor, "n"]) -> Float[Tensor, "n d"]:
+                _, i = both(y)
+                return x[order(y)] + x[both(y)[1]] + x[i]
+        """)
+
+    def test_annotated_locals(self):
+        self.accepts("""
+            def g(x):
+                return x
+
+            def f(x: Float[Tensor, "n d"], y: Float[Tensor, "m"]) -> Float[Tensor, "m d"]:
+                i: Int[Tensor, "m"] = y.round().long()
+                return x[i]
+        """)
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "n d"], y: Float[Tensor, "n"]) -> Float[Tensor, "n d"]:
+                i: Int[Tensor, "n"] = y > 0
+                return x[i]
+            """,
+            "`y > 0` is an array of bools, not of ints",
+        )
+
+    def test_not_known(self):
+        # either one, so its shape as an index isn't known
+        for body in [
+            "i = i if p > 0 else m",
+            "i = i\n    if p > 0:\n        i = m",
+            "for _ in range(k):\n        y = x[i]\n        i = m",
+        ]:
+            self.rejects(
+                f"""
+def f(
+    x: Float[Tensor, "n d"], i: Int[Tensor, "n"], m: Bool[Tensor, "n"], p: float, k: int
+) -> Float[Tensor, "n d"]:
+    {body}
+    return x[i]
+""",
+                "an index must be an int, or an array that's known",
+            )
+
+    def test_uint8(self):
+        # torch takes it for a mask
+        self.rejects(
+            """
+            from jaxtyping import UInt8
+
+            def f(x: Float[Tensor, "n d"], i: UInt8[Tensor, "n"]) -> Float[Tensor, "n d"]:
+                return x[i]
+            """,
+            "an index must be an int, or an array that's known",
+        )
+
+
 class Sampling(Checks):
     def test_masks(self):
         self.accepts("""
@@ -184,11 +284,11 @@ class Sampling(Checks):
         """, {"f": ["d >= 1"]})  # fmt: skip
         self.rejects(
             """
-            def f(x: Float[Tensor, "n d"], i: Int[Tensor, "n"]) -> Float[Tensor, "n d"]:
+            def f(x: Float[Tensor, "n d"], i: Float[Tensor, "n"]) -> Float[Tensor, "n d"]:
                 x[i] = 0
                 return x
             """,
-            "an index must be an int, got array of shape [n]",
+            "an index must be an int, or an array that's known to hold ints or bools",
         )
         # a mask doesn't broadcast
         self.rejects(

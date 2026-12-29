@@ -121,7 +121,8 @@ same work around one target, the Transformer, and adds what it needs (modules, i
    attribute's assignment ([16-stacks.md](16-stacks.md)). Modules as returns and locals, and subclassing
    user classes, remain.
 5. **Indexing:** slices check ([16-stacks.md](16-stacks.md)), and so do int indices and one list index
-   ([21-the-model.md](21-the-model.md)). `None`, `...`, masks and other advanced indexing remain.
+   ([21-the-model.md](21-the-model.md)). Arrays and masks do too
+   ([43-indexing.md](43-indexing.md)).
 6. **Lists:** `torch.cat`, `torch.stack`. (Tuple returns and unpacking are done.)
 7. **Single broadcastable dims (`#b`)**, and an in-place `Broadcast` ("broadcasts *to* A") for `x += y`.
 8. **NumPy stubs**, and more of torch.

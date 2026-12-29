@@ -206,6 +206,8 @@ partial def term (t : Term) : E (List Cmd × Nat) := do
           (PartK.range a.isSome b.isSome c.isSome, a.toList ++ b.toList ++ c.toList)
         | .point i => (.point, [i])
         | .points l => (.points l.length, l)
+        | .ints i => (.ints, [i])
+        | .mask m => (.mask, [m])
         | .newAxis => (.newAxis, [])
         | .rest => (.rest, [])
       let (d, zs) ← terms ts
