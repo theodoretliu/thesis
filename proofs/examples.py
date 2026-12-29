@@ -24,6 +24,10 @@ CHECKER = ROOT / "checker/_build/default/bin/shapecheck.exe"
 RUN = "its signature has a run of dims that broadcasts, in a parameter"
 OVER = "a comprehension over a shape"
 BLOCK = "norm_layer=nn.LayerNorm,act_layer=nn.GELU"
+STAGE = (
+    "depth=2,norm_layer=nn.LayerNorm,input_resolution=(7,7),window_size=7,"
+    "downsample=PatchMerging"
+)
 SIDE = "min(input_resolution[0],input_resolution[1])"
 UNCONFIRMED = {
     ("lists", "windows"): "a change to another number of dims",
@@ -44,6 +48,16 @@ UNCONFIRMED = {
             f"window_size>={SIDE}",
             f"window_size<{SIDE},shift_size>0",
             f"window_size<{SIDE},shift_size<=0",
+        )
+    },
+    # a last stage that makes its image smaller, which can't run and nothing makes
+    **{
+        ("swin", f"BasicLayer[drop_path={rates},{STAGE}].forward"): (
+            "the checker rejects it"
+        )
+        for rates in (
+            "[0.1818181872367859,0.20000000298023224]",
+            "[0.2869565188884735,0.30000001192092896]",
         )
     },
     ("settings", "SwiGLU.__init__[scale!=None]"): (

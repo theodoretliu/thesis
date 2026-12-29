@@ -81,6 +81,10 @@ def alike(messages: list[tuple[int, str]], specialised: dict[str, str]) -> list[
     return out
 
 
+# what the checker says of a call that contradicts what the function asserts
+ALWAYS_FAILS = "this call always fails: "
+
+
 def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     source = path.read_text()
     program, t = translate(source, stubs, str(path))
@@ -91,10 +95,20 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     lines = {v: t.functions[name].node.lineno for v, name in t.owners.items()}
     results = run_checker(program, checker) if program["functions"] else []
     seen = set()
+    impossible = []
     for r in results:
         if r["error"] is None:
             continue
         m = LOCATED.match(r["error"])
+        if (
+            m
+            and ALWAYS_FAILS in m.group(3)
+            and t.owners.get(r["name"], r["name"]).rpartition(".")[0] in t.unused
+        ):
+            # a case of a class that can't work, and that nothing makes
+            impossible.append((int(m.group(2)), f"{m.group(1)} can't run: {m.group(3)}"))
+            r["error"] = None
+            continue
         if m:
             # the same error in several cases of a function is reported once
             key = (t.owners.get(r["name"], r["name"]), m.group(2), m.group(3))
@@ -109,10 +123,14 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     inferred = {
         r["name"]: r["inferred"] for r in results if r.get("inferred") and r["name"] not in cases
     }
-    notes = [(n.line, n.message) for n in t.notes] + [
-        (lines.get(name, 1), f"{name} requires {', '.join(cs)} (inferred from its body)")
-        for name, cs in inferred.items()
-    ]
+    notes = (
+        [(n.line, n.message) for n in t.notes]
+        + impossible
+        + [
+            (lines.get(name, 1), f"{name} requires {', '.join(cs)} (inferred from its body)")
+            for name, cs in inferred.items()
+        ]
+    )
     assumed = {r["name"]: r["assumed"] for r in results if r.get("assumed")}
     notes += [
         (lines.get(name, 1), f"{name} assumes {', '.join(cs)}, which the checker can't know")

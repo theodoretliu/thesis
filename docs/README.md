@@ -76,6 +76,7 @@ methods check.
 | U-Net 1 | Classes specialised to values, methods unrolled, sizes that depend on settings | done | [42-structure.md](42-structure.md) |
 | edits | Arrays of ints and masks as indices, and which an array is | done | [43-indexing.md](43-indexing.md) |
 | Swin | Check Swin Transformer: sizes as pairs, windows, structure that depends on floats | done, 22 of 22 | [44-swin-goal.md](44-swin-goal.md) |
+| edits | A call that breaks what the function asserts is an error | done | [45-asserts-at-calls.md](45-asserts-at-calls.md) |
 
 ## Scorecard after steps 0–9
 

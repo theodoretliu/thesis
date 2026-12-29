@@ -411,8 +411,9 @@ An `ok` means that no shape error can happen, for any sizes, as long as:
   that isn't known. An unannotated method that assigns `self.k` is taken to keep it
 - what's skipped, which a note says, doesn't change what is checked
 - the stubs are right about torch, and callers pass what the annotations say
-- `assert`s hold. One in `__init__` that's known to be false is an error where the
-  module is made, but one that may be false isn't
+- `assert`s hold. One that's known to be false for a call is an error there, if the function
+  always runs it and it's about ints and dims in the signature, but one that may be false
+  isn't. See [docs/45-asserts-at-calls.md](../docs/45-asserts-at-calls.md)
 
 `view` also needs an array that's contiguous in memory, so it's an error after
 `transpose`, `permute`, `.T` or `expand`, and after what keeps their layout, like

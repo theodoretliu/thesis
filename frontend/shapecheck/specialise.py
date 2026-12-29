@@ -213,6 +213,7 @@ class Generic:
     # the methods that __init__ runs, whose statements are in its body
     inlined: set[str] = field(default_factory=set)
     leaves: list[Leaf] = field(default_factory=list)
+    used: set[str] = field(default_factory=set)  # the names of those that calls make
     # the parameters that decide the sizes in its methods' annotations
     sizes: list[str] = field(default_factory=list)
     # the conditions on ints that decide what it makes, by their keys
@@ -606,6 +607,7 @@ class Specialiser:
             tree = tree.options[static(tree.choice)]
         if tree.raises is not None:
             raise Raises(tree.raises.stmt, tree.raises.what)
+        g.used.add(tree.name)
         for p, (n, exact) in tree.lengths.items():
             self.check_length(env[p], n, exact, p, call)
         keywords = []

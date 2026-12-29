@@ -3360,6 +3360,130 @@ class OptionalLayers(Checks):
         self.rejects(src.replace("if self.c.gated", "if not self.c.gated"), "is None here")
 
 
+class CallsThatFail(Checks):
+    """What a function asserts whenever it returns is known of a call, which is an
+    error if it can't be so."""
+
+    ALWAYS = "this call always fails: it asserts "
+
+    def calls(self, body: str, call: str, n: str = "n: int") -> str:
+        """f, with this body, and a call of it."""
+        body = textwrap.indent(textwrap.dedent(body).strip(), "    ")
+        return (
+            f"def f(x: Float[Tensor, 'b h'], {n}) -> Float[Tensor, 'b h']:\n{body}\n    return x\n\n"
+            f"def g(x: Float[Tensor, 'b 12']) -> Float[Tensor, 'b 12']:\n    return {call}\n"
+        )
+
+    def test_a_multiple(self):
+        body = "b, h = x.shape\nassert n > 0 and h % n == 0, 'whole windows'"
+        self.accepts(self.calls(body, "f(x, 4)"))
+        self.rejects(self.calls(body, "f(x, 5)"), "in g, `return f(x, 5)`", self.ALWAYS)
+        self.rejects(self.calls(body, "f(x, 0)"), self.ALWAYS + "n = 0 > 0")
+
+    def test_what_a_local_is(self):
+        for body in (
+            "assert x.shape[1] == n",
+            "assert x.size(-1) == n",
+            "h = x.shape[1]\nassert n == h",
+            "b, h = x.size()\nk = h // 2\nassert k * 2 == n",
+            "n = n + 1\nassert n == 13",
+        ):
+            with self.subTest(body):
+                self.accepts(self.calls(body, "f(x, 12)"))
+                self.rejects(self.calls(body, "f(x, 13)"), self.ALWAYS)
+
+    def test_an_assert_that_may_not_run(self):
+        for body in (
+            "if n == 13:\n    return x\nassert n == 12",
+            "for _ in range(n - 13):\n    assert n == 12",
+            "if n < 13:\n    assert n == 12",
+        ):
+            with self.subTest(body):
+                self.accepts(self.calls(body, "f(x, 13)"))
+
+    def test_a_name_that_changes(self):
+        self.accepts(self.calls("n = n - 1\nassert n == 12", "f(x, 13)"))
+        self.accepts("""
+            def f(x: Float[Tensor, "b h"]) -> Float[Tensor, "h b"]:
+                x = x.transpose(0, 1)
+                assert x.shape[0] == 3
+                return x
+
+            def g(x: Float[Tensor, "5 3"]) -> Float[Tensor, "3 5"]:
+                return f(x)
+        """)
+
+    def test_a_flag(self):
+        body = "if big:\n    assert n == 4"
+        self.accepts(self.calls(body, "f(x, 3, False)", "n: int, big: bool"))
+        body = "assert n == 4\nif big:\n    x = x + 1"
+        self.rejects(self.calls(body, "f(x, 3, False)", "n: int, big: bool"), self.ALWAYS + "n = 3")
+
+    MODULES = """
+        class A(nn.Module):
+            def __init__(self, size: Tuple[int, int], d: int):
+                super().__init__()
+                self.size = size
+                self.f = nn.Linear(d, d)
+
+            def forward(self, x: Float[Tensor, "b n d"]) -> Float[Tensor, "b n d"]:
+                h, w = self.size
+                b, n, d = x.shape
+                assert n == h * w, "wrong size"
+                return self.f(x)
+
+        class B(nn.Module):
+            def __init__(self, d: int):
+                super().__init__()
+                self.a = A((3, 4), d)
+
+            def forward(self, x: Float[Tensor, "b 12 d"]) -> Float[Tensor, "b 12 d"]:
+                return self.a(x)
+    """
+
+    def test_a_method(self):
+        requires = {"A.__init__": ["d >= 0"], "B.__init__": ["d >= 0"]}
+        self.accepts(self.MODULES, requires)
+        self.rejects(self.MODULES.replace("b 12 d", "b 13 d"), "in B.forward", self.ALWAYS)
+
+    def test_a_case_that_nothing_makes(self):
+        src = """
+            class Half(nn.Module):
+                def __init__(self, n: int):
+                    super().__init__()
+                    self.n = n
+
+                def forward(self, x: Float[Tensor, "b h"]) -> Float[Tensor, "b h//2"]:
+                    b, h = x.shape
+                    assert h % 2 == 0
+                    return x[:, : h // 2]
+
+            class Stage(nn.Module):
+                def __init__(self, sizes: Tuple[int, ...], half: bool):
+                    super().__init__()
+                    self.n = sizes[0]
+                    self.layers = nn.ModuleList()
+                    for i in range(len(sizes)):
+                        self.layers.append(nn.Linear(sizes[i], sizes[i]))
+                    self.half = Half(sizes[0]) if half else nn.Identity()
+                    self.out = sizes[0] // 2 if half else sizes[0]
+
+                def forward(self, x: Float[Tensor, "b {self.n}"]) -> Float[Tensor, "b {self.out}"]:
+                    for f in self.layers:
+                        x = f(x)
+                    return self.half(x)
+
+            def make() -> Stage:
+                return Stage((7, 7), False)
+        """
+        r = report(src)
+        self.assertEqual(r.errors, [])
+        self.assertIn("can't run", "\n".join(r.notes))
+        self.rejects(src.replace("(7, 7), False", "(7, 7), True"), "h % 2 == 0")
+        # another error is one, even there
+        self.rejects(src.replace("Half(sizes[0])", "nn.Linear(9, 3)"), "nn.Linear.forward")
+
+
 class Windows(Checks):
     """What Swin Transformer needs: sizes as (height, width), and what depends on them."""
 

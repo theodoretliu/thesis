@@ -605,6 +605,10 @@ ENTRY_OPS = {
     "operator.floordiv": "Div", "builtins.min": "Min", "builtins.max": "Max",
 }  # fmt: skip
 
+# arithmetic that an assert can state, and the entries of a shape that are one dim
+ARITH = {ast.Add: "Add", ast.Sub: "Sub", ast.Mult: "Mul", ast.FloorDiv: "Div"}
+SINGLE = {"Id", "Int", "BroadcastDim", "Prod", "Rank", *ARITH.values(), "Min", "Max"}
+
 MODULE_LIST = "torch.nn.ModuleList"
 MODULE_LIST_FORM = (
     "`nn.ModuleList([Module(...) for _ in range(n)])`, or as `nn.ModuleList()` and then "
@@ -828,6 +832,7 @@ class Translator(Dtypes):
         # or its specialisations (see specialise.py)
         self.origins: dict[str, list[str]] = {}
         self.specialised: dict[str, str] = {}  # a specialisation's class
+        self.unused: set[str] = set()  # specialisations that no call here makes
         self.given: dict[str, dict[str, bool]] = {}  # the conditions it was chosen for
         self.functions_of: dict[str, dict[str, ast.expr]] = {}
         # the attributes that the file assigns, of any object
@@ -1053,6 +1058,8 @@ class Translator(Dtypes):
                 f"{r.name}.__init__ always raises {r.raises.what} here, so there's nothing to "
                 "check",
             )
+        if g.used:
+            self.unused |= {x.name for x in g.leaves if x.name not in g.used}
         for leaf in g.leaves:
             self.specialised[leaf.name] = name
             self.given[leaf.name] = leaf.conditions
@@ -2355,6 +2362,8 @@ class Translator(Dtypes):
             stmts.pop(0)
         facts = self.config_facts(f)
         out, returned = self.block(stmts)
+        if not self.in_init:
+            self.sig["ensures"] += self.asserted(stmts)
         out = self.case_conditions(f, case) + self.case_facts(f, case) + facts + out
         # falling off the end returns None
         if self.returns_none and not returned:
@@ -3303,7 +3312,7 @@ class Translator(Dtypes):
         for test in conjuncts:
             mark = len(lets)
             try:
-                cs += self.comparison(test, lets)
+                cs += self.comparison(test, lambda e: self.assert_arith(e, lets))
             except (Unstated, FrontendError, BindError):
                 del lets[mark:]
                 try:
@@ -3321,7 +3330,109 @@ class Translator(Dtypes):
             self.sig["ensures"] += [c for c in cs if about_ints(c, self.cls.ints)]
         return out
 
-    def comparison(self, test: ast.expr, lets: list[tuple[str, Json]]) -> list[Json]:
+    def asserted(self, stmts: list[ast.stmt]) -> list[Json]:
+        """What a function asserts whenever it returns, about the dims and ints
+        in its signature. The body proves these, and a call that contradicts one
+        always fails."""
+        ints: dict[str, Json] = {}  # what a name stands for
+        arrays: dict[str, list[Json]] = {}
+        names: set[str] = set()
+        for name, ty in self.sig["params"]:
+            if ty[0] == "Int":
+                ints[name] = ir.Id(name)
+                names.add(name)
+            elif ty[0] == "Array":
+                arrays[name] = ty[1]
+                names |= ids(ty[1])
+        own = {self.self_name, *self.config_locals}
+
+        def dims(e: ast.expr) -> list[Json] | None:
+            """x.shape or x.size(), of an array that was given."""
+            if isinstance(e, ast.Call) and not e.args and not e.keywords and last(e.func) == "size":
+                e = ast.Attribute(e.func.value, "shape") if isinstance(e.func, ast.Attribute) else e
+            if isinstance(e, ast.Attribute) and e.attr == "shape" and isinstance(e.value, ast.Name):
+                return arrays.get(e.value.id)
+            return None
+
+        def at_index(given: list[Json], i: ast.expr) -> Json:
+            i = i.operand if (minus := isinstance(i, ast.UnaryOp)) else i
+            if not isinstance(i, ast.Constant) or type(i.value) is not int:
+                raise Unstated
+            k = -i.value if minus else i.value
+            before = given[: k + 1] if k >= 0 else given[k:]
+            if not -len(given) <= k < len(given) or not all(x[0] in SINGLE for x in before):
+                raise Unstated
+            return given[k]
+
+        def arith(e: ast.expr) -> Json:
+            if isinstance(e, ast.Name):
+                if e.id not in ints:
+                    raise Unstated
+                return ints[e.id]
+            if isinstance(e, ast.Subscript) and (given := dims(e.value)) is not None:
+                return at_index(given, e.slice)
+            if isinstance(e, ast.Call) and len(e.args) == 1 and not e.keywords:
+                if isinstance(e.func, ast.Attribute) and e.func.attr == "size":
+                    if (given := dims(ast.Call(e.func, [], []))) is not None:
+                        return at_index(given, e.args[0])
+            if isinstance(e, (ast.Attribute, ast.Subscript)):
+                root = e
+                while isinstance(root, (ast.Attribute, ast.Subscript)):
+                    root = root.value
+                if isinstance(root, ast.Name) and root.id in own - rebound:
+                    return self.entry(self.term(e), e)
+            if isinstance(e, ast.BinOp) and type(e.op) in ARITH:
+                return ir.binop(ARITH[type(e.op)], arith(e.left), arith(e.right))
+            if isinstance(e, ast.Constant) and type(e.value) is int:
+                return ir.Int(e.value)
+            raise Unstated
+
+        def attempt(e: ast.expr) -> Json | None:
+            try:
+                return arith(e)
+            except (Unstated, FrontendError, BindError, NeedFlag):
+                return None
+
+        out: list[Json] = []
+        rebound: set[str] = set()
+        for s in stmts:
+            if any(isinstance(n, ast.Return) for n in ast.walk(s)):
+                break  # what follows may not run
+            if isinstance(s, ast.Assert):
+                both = isinstance(s.test, ast.BoolOp) and isinstance(s.test.op, ast.And)
+                for test in s.test.values if both else [s.test]:
+                    try:
+                        cs = self.comparison(test, arith)
+                    except (Unstated, FrontendError, BindError, NeedFlag):
+                        continue
+                    out += [c for c in cs if about_ints(c, names) and c not in out]
+                continue
+            new: dict[str, Json | None] = {}
+            if isinstance(s, ast.Assign) and len(s.targets) == 1:
+                target, value = s.targets[0], s.value
+                if isinstance(target, ast.Name):
+                    new[target.id] = attempt(value)
+                elif isinstance(target, ast.Tuple) and all(
+                    isinstance(x, ast.Name) for x in target.elts
+                ):
+                    values = dims(value) or []
+                    if isinstance(value, ast.Tuple):
+                        values = [attempt(x) for x in value.elts]
+                    elif isinstance(value, ast.Attribute) and not values:
+                        items = [ast.Constant(i) for i in range(len(target.elts))]
+                        values = [attempt(ast.Subscript(value, i, ast.Load())) for i in items]
+                    elif not all(x[0] in SINGLE for x in values):
+                        values = []
+                    if len(values) == len(target.elts):
+                        new = {x.id: v for x, v in zip(target.elts, values)}
+            for n in assigned_names([s]):
+                rebound.add(n)
+                ints.pop(n, None)
+                arrays.pop(n, None)
+            ints.update({n: v for n, v in new.items() if v is not None and ids([v]) <= names})
+        return out
+
+    def comparison(self, test: ast.expr, arith: Callable[[ast.expr], Json]) -> list[Json]:
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             test = negated(test.operand)
         if not isinstance(test, ast.Compare):
@@ -3334,13 +3445,13 @@ class Translator(Dtypes):
             # a % b == 0: b divides a
             mod = a if is_zero(b) else b if is_zero(a) else None
             if isinstance(mod, ast.BinOp) and isinstance(mod.op, ast.Mod):
-                x = self.assert_arith(mod.left, lets)
-                y = self.assert_arith(mod.right, lets)
+                x = arith(mod.left)
+                y = arith(mod.right)
                 return [["Eq", ir.binop("Mul", y, ir.binop("Div", x, y)), x]]
         out = []
-        left = self.assert_arith(a, lets)
+        left = arith(a)
         for op, right_e in zip(test.ops, test.comparators):
-            right = self.assert_arith(right_e, lets)
+            right = arith(right_e)
             if isinstance(op, ast.Eq):
                 out.append(["Eq", left, right])
             elif isinstance(op, ast.LtE):
@@ -3358,10 +3469,9 @@ class Translator(Dtypes):
 
     def assert_arith(self, e: ast.expr, lets: list[tuple[str, Json]]) -> Json:
         """An int expression in an assert, over the body's int locals."""
-        ops = {ast.Add: "Add", ast.Sub: "Sub", ast.Mult: "Mul", ast.FloorDiv: "Div"}
-        if isinstance(e, ast.BinOp) and type(e.op) in ops:
+        if isinstance(e, ast.BinOp) and type(e.op) in ARITH:
             return ir.binop(
-                ops[type(e.op)], self.assert_arith(e.left, lets), self.assert_arith(e.right, lets)
+                ARITH[type(e.op)], self.assert_arith(e.left, lets), self.assert_arith(e.right, lets)
             )
         if isinstance(e, ast.Constant) and isinstance(e.value, (bool, int)):
             return ir.Int(int(e.value))
@@ -5041,6 +5151,17 @@ def negated(test: ast.expr) -> ast.expr:
 
 def is_zero(e: ast.expr) -> bool:
     return isinstance(e, ast.Constant) and type(e.value) is int and e.value == 0
+
+
+def ids(entries: list[Json]) -> set[str]:
+    """The names in entries of a shape that are single dims."""
+    out: set[str] = set()
+    for e in entries:
+        if e[0] == "Id":
+            out.add(e[1])
+        elif e[0] in (*ARITH.values(), "Min", "Max"):
+            out |= ids(e[1:])
+    return out
 
 
 def about_ints(c: Json, ints: list[str]) -> bool:
