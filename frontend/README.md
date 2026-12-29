@@ -366,6 +366,12 @@ a flag tested only under another is only split there (`[self.fast=False,shift=Tr
   [docs/26-optional-settings.md](../docs/26-optional-settings.md).
 - `self.training`, `nn.Module`'s flag, is a flag too, unless `__init__` assigns it. `train()` and
   `eval()` set it between calls, so each call is in one case. Used as a value, it's its case's value.
+- A comparison of ints that are fixed once the module is made is like a flag, where an attribute's value
+  depends on it: `self.up = nn.Linear(d, e) if e != 0 else None` gives `forward[e!=0]` and `forward[e=0]`,
+  and each case assumes its condition. It doesn't matter how the condition is written, so `if self.e > 0:`
+  goes with `if e >= 1:`. An error in a case is only reported if the case's conditions and the asserts before it can
+  hold together. See [docs/39-optional-layers.md](../docs/39-optional-layers.md).
+- A config's `bool` fields are flags too.
 - A function may test at most 4 flags (16 cases, for each case of its `Optional` parameters).
 
 See [docs/19-flags.md](../docs/19-flags.md) and [docs/20-causal-attention.md](../docs/20-causal-attention.md).

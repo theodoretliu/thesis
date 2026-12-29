@@ -167,6 +167,7 @@ let rec stmt (j : Yojson.Safe.t) : stmt =
   | `List [ `String "Cond"; c; a; b; names ] ->
       Cond (cond c, list stmt a, list stmt b, list string names)
   | `List [ `String "Raise" ] -> Raise
+  | `List [ `String "Never"; m ] -> Never (string m)
   | `List [ `String "Break"; names ] -> Break (list string names)
   | `List [ `String "Continue"; names ] -> Continue (list string names)
   | `List [ `String "Loop"; carried; body ] ->

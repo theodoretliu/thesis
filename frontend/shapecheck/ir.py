@@ -272,6 +272,11 @@ def Raise() -> Json:
     return ["Raise"]
 
 
+def Never(message: str) -> Json:
+    """An error, unless this point can't be reached."""
+    return ["Never", message]
+
+
 def Loop(carried: list[list[str]], body: list[Json]) -> Json:
     """A body that runs any number of times. carried pairs each local the body
     reassigns, before it and after it: it must keep its shape."""

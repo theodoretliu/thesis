@@ -90,12 +90,17 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     # a function with Optional parameters is several checker functions
     lines = {v: t.functions[name].node.lineno for v, name in t.owners.items()}
     results = run_checker(program, checker) if program["functions"] else []
+    seen = set()
     for r in results:
         if r["error"] is None:
             continue
         m = LOCATED.match(r["error"])
         if m:
-            errors.append((int(m.group(2)), f"in {m.group(1)}, {m.group(3)}"))
+            # the same error in several cases of a function is reported once
+            key = (t.owners.get(r["name"], r["name"]), m.group(2), m.group(3))
+            if key not in seen:
+                errors.append((int(m.group(2)), f"in {m.group(1)}, {m.group(3)}"))
+            seen.add(key)
         else:
             errors.append((lines.get(r["name"], 1), r["error"]))
     # a function's cases share its signature, so what they infer is reported

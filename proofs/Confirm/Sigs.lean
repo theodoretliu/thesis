@@ -567,6 +567,8 @@ inductive PrimF
   | stacked
   /-- how many modules a list has -/
   | count
+  /-- what goes wrong if it's reached -/
+  | never
   /-- a float parameter's value: an int is a number too -/
   | asArr
   /-- for asserting a fact about ints: something else is an int that isn't known,
@@ -787,6 +789,9 @@ def PrimF.at (p : PrimF) (args : List Ty) : Except String Sig := do
       let d ← existential
       ensure (.le (.lit 0) d)
       finish n [] (.int d)
+    | .never, _ => do
+      require .ff
+      finish n [] .unit
     | .asArr, [.int _] => finish n args (.arr [])
     | .asArr, [τ] => finish n args τ
     | .asInt, [.int e] => finish n args (.int e)

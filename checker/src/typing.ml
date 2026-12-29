@@ -2249,6 +2249,10 @@ type stmt =
        names, which both branches have, are whichever the branch that ran
        leaves. a branch that returns or raises doesn't get there *)
   | Raise (* raise: this point isn't passed *)
+  | Never of string
+    (* this point isn't reached: if it may be, it's this error. a module's
+       method is checked for each case of its settings, and one of them may
+       come to something wrong that the settings rule out *)
   | Break of string list
   | Continue of string list
     (* nor is this one, in a loop: names are what its carried locals are called
@@ -2319,6 +2323,7 @@ let rec string_of_stmt = function
   | Assert c -> "assert " ^ string_of_cond c
   | Cond (c, _, _, _) -> "if " ^ string_of_cond c ^ ": ..."
   | Raise -> "raise"
+  | Never _ -> "..."
   | Break _ -> "break"
   | Continue _ -> "continue"
   | Loop _ | For _ -> "for ..."
@@ -2364,6 +2369,9 @@ let keep_inferred (saved : constr list) : unit =
 
 let inferred_so_far () : constr list =
   match !inference with Some inf -> inf.inferred | None -> []
+
+(* the code being checked can't run, whatever it's given *)
+exception Unreachable
 
 let satisfiable () : bool = Z3utils.check [] <> Z3.Solver.UNSATISFIABLE
 
@@ -3397,7 +3405,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
         match (a, b) with
         | Some a, Some b -> merge c a b
         | Some v, None | None, Some v -> v
-        | None, None -> raise (TypeError "this code can't be reached"))
+        | None, None -> raise Unreachable)
     | Slice (t, items) -> (
         let opt = Option.map (eval locals) in
         let items =
@@ -3580,7 +3588,13 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
   (* kinds: the names annotations may use; mapping: their values. in a loop's
      body, or a branch, the walk may fall off the end, and gives the locals
      there. it's None if every path returns or raises *)
-  let rec walk ?at ?(loop = false) locals kinds mapping = function
+  let rec walk ?at ?(loop = false) locals kinds mapping stmts =
+    try steps ?at ~loop locals kinds mapping stmts
+    with Unreachable ->
+      (* what's known by now contradicts itself, so it doesn't run *)
+      Derivation.note Dead;
+      None
+  and steps ?at ~loop locals kinds mapping = function
     | [] -> Some locals
     | At (line, text, stmt) :: rest ->
         walk ~at:(line, text) ~loop locals kinds mapping (stmt :: rest)
@@ -3615,6 +3629,10 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                   fd.sg.ensures);
             None
         | Raise -> None
+        | Never message ->
+            if satisfiable () then here (fun () -> raise (TypeError message));
+            Derivation.note Dead;
+            None
         | Break names ->
             !on_break
               (List.map (fun x -> here (fun () -> local x locals)) names);
@@ -3709,7 +3727,8 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                 Z3utils.add [ not_c ];
                 continue (after l)
             | _ ->
-                if rest <> [] then
+                (* if this can't be reached, neither branch need return *)
+                if rest <> [] && satisfiable () then
                   here (fun () -> raise (TypeError "statements after return"));
                 Derivation.note (If (false, on_a, on_b));
                 None)

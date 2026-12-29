@@ -2760,6 +2760,110 @@ class MoreStubs(Checks):
         self.rejects(src.replace('"n"]] = None if', '"n+1"]] = None if'), "in f")
 
 
+class OptionalLayers(Checks):
+    """Layers that are only made when a setting is on (docs/39). See also
+    tests/fuzz_cases.py, which compares random ones with torch."""
+
+    SRC = """
+        class M(nn.Module):
+            def __init__(self, d: int, e: int = 0):
+                super().__init__()
+                self.e = e
+                self.up = nn.Linear(d, e) if MADE else None
+                self.down = nn.Linear(e, d) if MADE else None
+
+            def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                if USED:
+                    x = self.down(self.up(x))
+                return x
+        """
+
+    def written(self, made: str, used: str) -> str:
+        return self.SRC.replace("MADE", made).replace("USED", used)
+
+    def test_conditions(self):
+        """The ways to write a condition agree."""
+        for made, used in [
+            ("e != 0", "self.e != 0"),
+            ("e != 0", "self.e"),
+            ("e", "not self.e == 0"),
+            ("e > 0", "self.e >= 1"),
+            ("0 < e", "self.e > 0"),
+            ("e > 0", "self.up is not None"),
+            ("e > 0", "self.e > 0 and self.up is not None"),
+            ("e != d", "self.up is not None"),
+            # stronger than what's needed
+            ("e > 0", "self.e > 3"),
+            ("e != 0", "self.e % 2 == 1"),
+        ]:
+            with self.subTest(made=made, used=used):
+                self.assertEqual(report(self.written(made, used)).errors, [])
+
+    def test_wrong_conditions(self):
+        for made, used, message in [
+            ("e != 0", "True", "in M.forward[e=0]"),
+            ("e > 1", "self.e > 0", "in M.forward[e<=1]"),
+            ("e > 1", "self.e != 0", "in M.forward[e<=1]"),
+            ("e != 0", "self.e == 0", "is None here, so it can't be called"),
+            # -1 is odd
+            ("e > 0", "self.e % 2 == 1", "in M.forward[e<=0]"),
+        ]:
+            with self.subTest(made=made, used=used):
+                self.rejects(self.written(made, used), message)
+
+    def test_shapes_in_a_case(self):
+        src = self.written("e != 0", "self.e != 0")
+        self.rejects(src.replace("nn.Linear(e, d)", "nn.Linear(d, d)"), "in M.forward[e!=0]")
+
+    def test_assert_rules_out_a_case(self):
+        src = self.written("e != 0", "True")
+        made = src.replace("if True:", "assert ASSERTED\n                if True:")
+        for asserted, ok in [
+            ("self.up is not None", True),
+            ("self.e > 2", True),
+            ("self.e % 2 == 1", True),
+            ("self.e >= 0", False),
+        ]:
+            with self.subTest(asserted):
+                r = report(made.replace("ASSERTED", asserted))
+                self.assertEqual(not r.errors, ok, r.errors)
+
+    def test_named_test(self):
+        src = """
+            class M(nn.Module):
+                def __init__(self, d: int, e: int = 0, on: bool = False):
+                    super().__init__()
+                    self.has_up = on and e != 0
+                    if self.has_up:
+                        self.up = nn.Linear(d, e)
+                        self.down = nn.Linear(e, d)
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    return self.down(self.up(x)) if self.has_up else x
+            """
+        self.assertEqual(report(src).errors, [])
+        self.rejects(src.replace("x)) if self.has_up else x", "x))"), "isn't assigned in this case")
+
+    def test_config(self):
+        src = """
+            @dataclass
+            class Config:
+                d: int = 4
+                gated: bool = False
+
+            class M(nn.Module):
+                def __init__(self, c: Config):
+                    super().__init__()
+                    self.c = c
+                    self.gate = nn.Linear(c.d, c.d) if c.gated else None
+
+                def forward(self, x: Float[Tensor, "b {self.c.d}"]) -> Float[Tensor, "b {self.c.d}"]:
+                    return self.gate(x) if self.c.gated else x
+            """
+        self.assertEqual(report(src).errors, [])
+        self.rejects(src.replace("if self.c.gated", "if not self.c.gated"), "is None here")
+
+
 class Unsound(Checks):
     """Wrong code that once checked, found by working out the theory."""
 

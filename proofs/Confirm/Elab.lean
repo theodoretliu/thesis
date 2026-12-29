@@ -308,6 +308,7 @@ partial def stmt (s : Stmt) : E (List Cmd) := do
     let (cs, t) ← cond c
     return cs ++ [.ite t (block (← stmts a)) (block (← stmts b))]
   | .raise => return [.raise]
+  | .never => return (← prim .never []).1 ++ [.raise]
   | .brk l => do return (← move ((← get).carried.map (·.1)) l) ++ [.brk]
   | .cont l => do return (← move ((← get).carried.map (·.1)) l) ++ [.cont]
   | .loop carried b => do

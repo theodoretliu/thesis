@@ -36,7 +36,9 @@ Its value isn't known
 statically, so a function is checked once for each value of each flag it
 tests, as separate checker functions (LayerNorm.forward[bias=False]). Callers
 can't pick a case, so the cases share the function's signature, which is
-what calls use.
+what calls use. A comparison of instance dims that decides what an attribute
+is, like `if d_emb != 0:` around a layer, makes cases in the same way, and each
+assumes what it says of the dims (see conditions.py).
 
 A config is a @dataclass of settings, like GPTConfig. A parameter annotated
 with one is passed as its int and bool fields, as int parameters named by
@@ -53,7 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Union
 
-from . import ir, patterns
+from . import conditions, ir, patterns
 from .configs import OR_STR, PostInit, number_or_str
 from .ir import Json
 from .shapes import Scope, ShapeError
@@ -772,6 +774,12 @@ class Translator:
         self.flag_fields: set[tuple[str, str]] = set()  # flag attributes being evaluated
         self.flag_checks: set[tuple[str, str]] = set()  # attributes is_flag_expression is in
         self.none_fields: set[tuple[str, str]] = set()  # attributes static_none is in
+        self.test_fields: set[tuple[str, str]] = set()  # attributes test_field is in
+        # the conditions on instance dims that cases are for, by key
+        self.conditions: dict[str, Json] = {}
+        # whether the test translated must be decided in the case, since what
+        # an attribute is depends on it
+        self.deciding = False
         self.returns_none = False
         self.making: ModuleClass | None = None  # what the function translated makes
         # a field's value, as terms over its class's instance dims, in the
@@ -813,6 +821,7 @@ class Translator:
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and self.is_dataclass(node):
                 self.config_def(node)
+        tree = self.branched(tree)
         for node in self.specialise(tree):
             if isinstance(node, ast.FunctionDef):
                 unknown = [d for d in node.decorator_list if not self.is_transparent(d)]
@@ -874,6 +883,40 @@ class Translator:
             "env": [{"name": k, "overloads": v} for k, v in self.env.items()],
             "functions": functions,
         }
+
+    def branched(self, tree: ast.Module) -> ast.Module:
+        """The program, where a layer that __init__ may make, as in self.up =
+        nn.Linear(a, b) if a else None, is assigned in an `if`."""
+        modules = {
+            n.name for n in tree.body if isinstance(n, ast.ClassDef) and self.is_module_def(n)
+        }
+        makers = {
+            n.name
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef)
+            and n.returns is not None
+            and (last(n.returns) in modules or self.qualname(n.returns) in self.stubs.classes)
+        }
+
+        def makes(f: ast.expr) -> bool:
+            if isinstance(f, ast.Name) and f.id in modules | makers:
+                return True
+            q = self.qualname(f)
+            return q in self.stubs.classes or q in (MODULE_LIST, MODULE_DICT, SEQUENTIAL)
+
+        new = copy.copy(tree)
+        new.body = []
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name in modules:
+                node = copy.copy(node)
+                node.body = [
+                    conditions.branched(m, makes)
+                    if isinstance(m, ast.FunctionDef) and m.name == "__init__"
+                    else m
+                    for m in node.body
+                ]
+            new.body.append(node)
+        return new
 
     def note_once(self, line: int, message: str) -> None:
         if not any((n.line, n.message) == (line, message) for n in self.notes):
@@ -955,7 +998,8 @@ class Translator:
                 case.body = self.body(f, v, case)
             except NeedFlag as need:
                 if len(flags) < MAX_FLAGS:
-                    todo[:0] = [{**flags, need.key: True}, {**flags, need.key: False}]
+                    both = [{**flags, need.key: True}, {**flags, need.key: False}]
+                    todo[:0] = [x for x in both if conditions.possible(x)]
                     continue
                 e = FrontendError(
                     f"at most {MAX_FLAGS} flags can be tested: each one doubles the cases "
@@ -1669,7 +1713,11 @@ class Translator:
                 if all(self.static_test(t, t, what) == want for t, want in guards)
             ]
 
-        values = self.as_instance(base.cls, taken, base.own)
+        deciding, self.deciding = self.deciding, True
+        try:
+            values = self.as_instance(base.cls, taken, base.own)
+        finally:
+            self.deciding = deciding
         if len(values) > 1:
             raise FrontendError(
                 f"`self.{name}` is assigned more than once in this case of "
@@ -2074,7 +2122,9 @@ class Translator:
         if inst.cls.user:
             f = self.functions.get(key)
             if name in inst.cls.fields:
-                self.field(inst, name, e)  # it must be assigned once
+                value = self.field(inst, name, e)  # it must be assigned once
+                if is_none(value):
+                    raise FrontendError(f"`self.{name}` is None here, so it can't be called", e)
                 raise FrontendError(f"`self.{name}` isn't a module, so it can't be called", e)
             if f is None:
                 if key in self.unannotated:
@@ -2183,7 +2233,7 @@ class Translator:
             stmts.pop(0)
         facts = self.config_facts(f)
         out, returned = self.block(stmts)
-        out = self.case_facts(f, case) + facts + out
+        out = self.case_conditions(f, case) + self.case_facts(f, case) + facts + out
         # falling off the end returns None
         if self.returns_none and not returned:
             out.append(ir.Return(ir.Tuple([])))
@@ -2199,6 +2249,17 @@ class Translator:
                 test = inlined(fact, {CONFIG: ast.Name(name, ast.Load())})
                 out += self.assertion(ast.copy_location(ast.Assert(test), fact))
         self.terms = {}
+        return out
+
+    def case_conditions(self, f: Function, case: Case) -> list[Json]:
+        """What the case says of self's instance dims, which don't change once
+        it's made."""
+        out = []
+        for key, value in case.flags.items():
+            if key in self.conditions:
+                c = self.conditions[key]
+                fact = ir.Assert(c if value else ir.Not(c))
+                out.append(ir.At(f.node.lineno, f"the case {flag_label(key, value)}", fact))
         return out
 
     def case_facts(self, f: Function, case: Case) -> list[Json]:
@@ -2224,22 +2285,38 @@ class Translator:
         local is None is decided here, so only the branch taken is
         translated."""
         out: list[Json] = []
+        try:
+            return out, self.statements(stmts, out)
+        except FrontendError as err:
+            if not any(key in self.conditions for key in self.case):
+                raise
+            # it may be only this case that's wrong, and one that can't be: the
+            # settings that make it may break another assert or condition
+            text = "" if err.node is None else self.text(err.node)
+            out.append(ir.At(err.line or stmts[0].lineno, text, ir.Never(err.message)))
+            return out, True
+
+    def statements(self, stmts: list[ast.stmt], out: list[Json]) -> bool:
+        """block, adding to out."""
         for i, s in enumerate(stmts):
             if isinstance(s, ast.Raise):
                 out.append(ir.At(s.lineno, self.text(s), ir.Raise()))
-                return out, True
+                return True
             if isinstance(s, (ast.Break, ast.Continue)):
                 # the loop fills in names, once it knows what it carries
                 names: list[str] = []
                 self.jumps.append((s, names, self.state()))
                 jump = ir.Break if isinstance(s, ast.Break) else ir.Continue
                 out.append(ir.At(s.lineno, self.text(s), jump(names)))
-                return out, True
+                return True
             if isinstance(s, ast.Pass) or (
                 isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
             ):
                 continue
             if isinstance(s, ast.Assert):
+                if self.never(s.test):
+                    out.append(ir.At(s.lineno, self.text(s), ir.Raise()))
+                    return True
                 out += self.assertion(s)
                 continue
             if self.in_init and is_super_init(s):
@@ -2251,7 +2328,7 @@ class Translator:
                 inner, returned = self.block(s.body)
                 out += inner
                 if returned:
-                    return out, True
+                    return True
                 continue
             if isinstance(s, ast.Expr) and self.is_mode_call(s.value):
                 continue
@@ -2266,12 +2343,12 @@ class Translator:
                     inner, returned, done = self.branch(s, test, stmts[i + 1 :])
                     out += inner
                     if returned or done:
-                        return out, returned
+                        return returned
                     continue
                 inner, returned = self.block(s.body if test else s.orelse)
                 out += inner
                 if returned:
-                    return out, True
+                    return True
                 continue
             targets = s.targets if isinstance(s, ast.Assign) else []
             if isinstance(s, ast.AnnAssign) and s.value and optional_inner(s.annotation):
@@ -2299,8 +2376,8 @@ class Translator:
             if stmt is not None:
                 out.append(ir.At(s.lineno, self.text(s), stmt))
             if isinstance(s, ast.Return):
-                return out, True
-        return out, False
+                return True
+        return False
 
     def branch(self, s: ast.If, test: Json, rest: list[ast.stmt]) -> tuple[list[Json], bool, bool]:
         """An `if` whose test isn't known until the code runs: both branches
@@ -2656,21 +2733,108 @@ class Translator:
             return self.static_test(test, test, "a test")
         except NotStatic:
             pass
+        value = self.test_field(test)
+        if value is not None:
+            # self.has_up = d_emb != 0
+            return self.in_test_field(test, lambda: self.condition(value))
+        c = self.int_condition(test)
+        if c is not None:
+            return c
         if isinstance(test, ast.Compare) and all(type(op) in COMPARISONS for op in test.ops):
-            terms = [self.term(x) for x in [test.left, *test.comparators]]
-            cs = []
-            for op, a, b in zip(test.ops, terms, terms[1:]):
-                if isinstance(op, (ast.Gt, ast.GtE)):
-                    a, b = b, a
-                if isinstance(op, (ast.Lt, ast.Gt)):
-                    cs.append(ir.Compare("Lt", a, b))
-                elif isinstance(op, (ast.LtE, ast.GtE)):
-                    cs.append(ir.Compare("Le", a, b))
-                else:
-                    c = ir.Compare("Eq", a, b)
-                    cs.append(c if isinstance(op, ast.Eq) else ir.Not(c))
-            return cs[0] if len(cs) == 1 else ir.And(cs)
+            return self.compared(test)
         return ir.Unknown([self.term(test)])
+
+    def compared(self, test: ast.Compare) -> Json:
+        """The IR of a comparison, or a chain of them."""
+        terms = [self.term(x) for x in [test.left, *test.comparators]]
+        cs = []
+        for op, a, b in zip(test.ops, terms, terms[1:]):
+            if isinstance(op, (ast.Gt, ast.GtE)):
+                a, b = b, a
+            if isinstance(op, (ast.Lt, ast.Gt)):
+                cs.append(ir.Compare("Lt", a, b))
+            elif isinstance(op, (ast.LtE, ast.GtE)):
+                cs.append(ir.Compare("Le", a, b))
+            else:
+                c = ir.Compare("Eq", a, b)
+                cs.append(c if isinstance(op, ast.Eq) else ir.Not(c))
+        return cs[0] if len(cs) == 1 else ir.And(cs)
+
+    def int_condition(self, test: ast.expr) -> Json | None:
+        """The IR of a test of self's instance dims: a comparison, or an int
+        that's true unless it's 0. None if it isn't one."""
+        if self.cls is None or not self.own or not self.cls.ints:
+            return None
+        allowed = (ast.Name, ast.Attribute, ast.Constant, ast.BinOp, ast.Compare)
+        if not isinstance(test, allowed) or any(
+            isinstance(n, ast.expr) and not isinstance(n, allowed) for n in ast.walk(test)
+        ):
+            return None
+        if isinstance(test, ast.Compare):
+            if len(test.ops) != 1 or type(test.ops[0]) not in COMPARISONS:
+                return None
+        elif isinstance(test, ast.Constant):
+            return None
+        try:
+            if isinstance(test, ast.Compare):
+                c = self.compared(test)
+            else:
+                if self.setting(test) is not None and self.is_none_setting(test):
+                    return None
+                c = ir.Not(ir.Compare("Eq", self.term(test), ir.Lit(0)))
+        except FrontendError:
+            return None
+        return None if conditions.canonical(c, set(self.cls.ints)) is None else c
+
+    def decided(self, test: ast.expr) -> bool | None:
+        """Whether a test of self's instance dims holds in the case. One that
+        the case doesn't have yet is added if it must be decided."""
+        c = self.int_condition(test)
+        if c is None:
+            return None
+        key, base, holds = conditions.canonical(c, set(self.cls.ints))
+        self.conditions[key] = base
+        if key not in self.case:
+            # what the case says already may settle it: not 0 < x, where x == 0
+            for value in (True, False):
+                if not conditions.possible({**self.case, key: not value}):
+                    return value == holds
+            if not self.deciding:
+                return None
+        return self.flag(key) == holds
+
+    def test_field(self, e: ast.expr) -> ast.expr | None:
+        """For an attribute that __init__ sets to a test, like self.has_up =
+        d_emb != 0, the test."""
+        if not isinstance(e, ast.Attribute):
+            return None
+        base = self.field_of(e)
+        if base is None or not base.own or (base.cls.name, e.attr) in self.test_fields:
+            return None
+        value = base.cls.fields[e.attr]
+        if not isinstance(value, ast.expr):
+            return None
+        test = self.as_instance(base.cls, lambda: self.is_test(value), own=True)
+        return value if test else None
+
+    def is_test(self, e: ast.expr) -> bool:
+        """Whether e is written as a test: a comparison, or not/and/or of some
+        or of flags."""
+        if isinstance(e, ast.UnaryOp):
+            return isinstance(e.op, ast.Not)
+        if isinstance(e, ast.BoolOp):
+            # n or 4 is an int
+            return any(self.is_test(v) or self.is_flag_expression(v) for v in e.values)
+        return isinstance(e, ast.Compare)
+
+    def in_test_field(self, e: ast.Attribute, f):
+        base = self.field_of(e)
+        key = (base.cls.name, e.attr)
+        self.test_fields.add(key)
+        try:
+            return self.as_instance(base.cls, f, own=True)
+        finally:
+            self.test_fields.discard(key)
 
     def static_test(self, test: ast.expr, node: ast.AST, what: str) -> bool:
         """The value of a test that's known in each variant and case: on
@@ -2706,10 +2870,19 @@ class Translator:
         value = self.flag_value(test)
         if value is not None:
             return value
+        field = self.test_field(test)
+        if field is not None:
+            return self.in_test_field(test, lambda: self.static_test(field, node, what))
+        if self.setting(test) is not None and self.is_none_setting(test):
+            return False  # None
+        value = self.decided(test)
+        if value is not None:
+            return value
         raise NotStatic(
             f"{what} isn't supported yet, except on whether variables are None "
-            "(`x is None`, `x is not None`) and on flags (a bool parameter of `__init__`, "
-            f"or an attribute it sets to one or to `hasattr(...)`): `{self.text(node)}`",
+            "(`x is None`, `x is not None`), on flags (a bool parameter of `__init__`, "
+            "or an attribute it sets to one or to `hasattr(...)`), and on the ints that "
+            f"`__init__` is given: `{self.text(node)}`",
             node,
         )
 
@@ -2761,6 +2934,19 @@ class Translator:
             return self.flag(e.id)
         if not isinstance(e, ast.Attribute):
             return None
+        cfg = self.config_flag(e)
+        if cfg is not None:
+            if not cfg.own:
+                raise FrontendError(
+                    f"`{ast.unparse(e)}` is a flag of another module; only the flags of `self` "
+                    "can be tested",
+                    e,
+                )
+            # in __init__ it's also an int that a run-time `if` can test, which
+            # needn't double the cases
+            if e.attr not in self.case and cfg.terms[e.attr] is not None and not self.deciding:
+                return None
+            return self.flag(e.attr)
         if self.is_training(e):
             return self.flag(TRAINING)
         constant = self.class_constant(e)
@@ -2794,6 +2980,13 @@ class Translator:
         finally:
             self.flag_fields.discard(key)
 
+    def config_flag(self, e: ast.expr) -> Config | None:
+        """The config whose bool field e is."""
+        cfg = self.config_value(e.value) if isinstance(e, ast.Attribute) else None
+        if cfg is None or self.cls is None or cfg.cls.kinds.get(e.attr) != "bool":
+            return None
+        return cfg
+
     def is_training(self, e: ast.Attribute) -> bool:
         """Whether e is nn.Module's training, of self: a flag, which train()
         and eval() set between calls."""
@@ -2823,6 +3016,8 @@ class Translator:
             return all(self.is_flag_expression(v) for v in e.values)
         if isinstance(e, ast.Name):
             return self.names_flag(e.id)
+        if self.config_flag(e) is not None:
+            return True
         if isinstance(e, ast.Attribute):
             base = self.field_of(e)
             value = None if base is None else base.cls.fields[e.attr]
@@ -2866,7 +3061,11 @@ class Translator:
             return not stop
         if self.is_hasattr(e):
             return self.flag(key or self.text(e))
-        value = self.flag_value(e)
+        deciding, self.deciding = self.deciding, True
+        try:
+            value = self.flag_value(e)
+        finally:
+            self.deciding = deciding
         if value is None:
             raise FrontendError(f"`{ast.unparse(e)}` isn't a flag", e)
         return value
@@ -2902,6 +3101,21 @@ class Translator:
         return False
 
     # ---- asserts ----
+
+    def never(self, test: ast.expr) -> bool:
+        """Whether an assert of test fails in the case translated, so that what
+        follows doesn't run. That a parameter isn't None isn't counted: for a
+        caller that gives None it's better to say where that matters."""
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+            return any(self.never(v) for v in test.values)
+        if any(isinstance(n, ast.Name) and n.id in self.nones for n in ast.walk(test)):
+            return False
+        try:
+            return not self.static_test(test, test, "an assert")
+        except NeedFlag:
+            raise
+        except (FrontendError, BindError):
+            return False
 
     def assertion(self, s: ast.Assert) -> list[Json]:
         """An assert, which the rest of the body may assume: comparisons of
@@ -3286,6 +3500,9 @@ class Translator:
         name = f"{target.value.id}.{target.attr}"
         if self.is_flag_expression(value):
             # a flag: its value is the case's wherever it's tested
+            return None
+        if self.is_test(value):
+            self.condition(value)  # like a flag, but it may be an error
             return None
         if self.static_none(value):
             return ir.Let(name, ir.Tuple([]))
@@ -4214,6 +4431,9 @@ def dim_names(e: Json) -> set[str]:
 
 
 def flag_label(key: str, value: bool) -> str:
+    name = conditions.label(key, value)
+    if name is not None:
+        return name
     if key.endswith(IS_NONE):
         return key if value else key.replace(IS_NONE, "!=None")
     return f"{key}={value}"

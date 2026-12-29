@@ -130,6 +130,8 @@ inductive Stmt
   | assert (c : Cond)
   | cond (c : Cond) (a b : List Stmt)
   | raise
+  /-- an error if it's reached -/
+  | never
   | brk (l : List String)
   | cont (l : List String)
   | loop (carried : List (String × String)) (b : List Stmt)
@@ -296,6 +298,7 @@ partial def stmt (j : Json) : R Stmt := do
   | ("Assert", [c]) => return .assert (← cond c)
   | ("Cond", [c, a, b, _]) => return .cond (← cond c) (← listOf stmt a) (← listOf stmt b)
   | ("Raise", []) => return .raise
+  | ("Never", [_]) => return .never
   | ("Break", [l]) => return .brk (← listOf str l)
   | ("Continue", [l]) => return .cont (← listOf str l)
   | ("Loop", [c, b]) => return .loop (← listOf (pair str str) c) (← listOf stmt b)

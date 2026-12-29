@@ -54,6 +54,7 @@ class FrontendError(Exception):
     def __init__(self, message: str, node: ast.AST | None = None):
         super().__init__(message)
         self.message = message
+        self.node = node
         self.line = getattr(node, "lineno", None)
 
 
