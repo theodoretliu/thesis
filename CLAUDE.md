@@ -61,6 +61,24 @@ once in this clone. After changing `typing.ml`'s rules, or what the frontend
 sends, expect to change `proofs/Confirm/` too. `UNCONFIRMED` in
 `proofs/examples.py` lists what isn't confirmed, and why.
 
+## Stopping processes
+
+Other sessions, and the user's own programs, run on this machine. Only stop
+processes that you started, by PID:
+
+- Note the PID when you start one (`cmd & pid=$!`), or use the harness's own
+  background tasks, and then `kill "$pid"`. Better, start it with `timeout`.
+- Don't use `pkill` or `killall`, not even for `shapecheck.exe`: other sessions
+  run the checker too.
+- If you've lost the PID, list the candidates with `ps -axo pid,ppid,etime,command`,
+  check that each one is yours, and `kill` those PIDs.
+
+This has gone wrong: `pkill -f "shapecheck.exe" -u $USER -P 1` probably killed
+the user's other Claude Code sessions. macOS's `pkill` and `pgrep` stop reading
+options at the first pattern, so `-u`, the user name, `-P` and `1` were patterns
+too, and with `-f` they match nearly every command line. `2>/dev/null` hid any
+errors.
+
 ## Landing on main
 
 Several sessions and agents work on this repository at once, and all land on
