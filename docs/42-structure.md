@@ -42,6 +42,11 @@ of levels and blocks are known, it's straight-line code.
 Along the way, a bug in the core: after an assert that `e == 0`, it could infer `e >= 1` to prove what needed another
 fact, and then reject every caller. A fact that contradicts what's known is no longer considered.
 
+And a slow case: a ResNet's blocks need `(planes * base_width) % 64 == 0`, for `planes` of `width`, `2 * width` and so on.
+That's nonlinear, so the solver gave up on each after 2 seconds, and a requirement was inferred for each. Now `64` divides
+`2 * width * base_width` because it's required to divide `width * base_width`, by cancelling factors. The ResNet with
+squeeze-and-excitation didn't finish in 5 minutes before.
+
 ## Results
 
 - All 22 functions of the goal check, in about 25 seconds. Lean confirms the
@@ -60,6 +65,8 @@ fact, and then reject every caller. A fact that contradicts what's known is no l
 - **It's checked for the structures in the file, not for all.** `UNet(dim, mults)` is right for the `mults` that
   something in the file gives. Other ints, like `dim`, can still be anything.
 - **Cases multiply.** A class is checked once for each structure, choice of classes, flag that decides a module, and size that
-  depends on a setting. Our ResNet with squeeze-and-excitation has 19 classes, and takes minutes.
+  depends on a setting. Our ResNet with squeeze-and-excitation has 19 classes, and takes about 20 seconds.
+- **A case that can't work is an error, even if nothing uses it.** That ResNet's constructor asks whether
+  `width != 4 * width`, so `width == 0` is a case, and no convolution there may have 0 channels. `assert width > 0` settles it.
 - A list is only popped from its end. `break` in a loop over the structure, `while`, and `del` aren't supported.
 - A class that makes a specialised class from its own `Optional` setting or list has to be given a value for it too.

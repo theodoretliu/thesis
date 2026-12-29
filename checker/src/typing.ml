@@ -578,14 +578,16 @@ let product (es : Z3.Expr.expr list) : Z3.Expr.expr =
    provably equals one of total's cancels it *)
 let cancel_factors (total : Z3.Expr.expr) (rest : Z3.Expr.expr) :
     Z3.Expr.expr list * Z3.Expr.expr list =
-  let rec cancel ts unmatched = function
+  let rec cancel same ts unmatched = function
     | [] -> (ts, unmatched)
     | f :: fs -> (
-        match List.find_opt (Z3utils.prove_int_eq f) ts with
-        | Some g -> cancel (List.filter (fun t -> t != g) ts) unmatched fs
-        | None -> cancel ts (f :: unmatched) fs)
+        match List.find_opt (same f) ts with
+        | Some g -> cancel same (List.filter (fun t -> t != g) ts) unmatched fs
+        | None -> cancel same ts (f :: unmatched) fs)
   in
-  cancel (factors total) [] (factors rest)
+  (* the same ones first, which takes no proof *)
+  let ts, unmatched = cancel Z3.Expr.equal (factors total) [] (factors rest) in
+  cancel Z3utils.prove_int_eq ts [] (List.rev unmatched)
 
 (* total // rest, for a positive rest, where rest's factors are some of
    total's: (d * h) // h = d, which the solver can't always find. a number
@@ -1496,8 +1498,48 @@ let prove_or_infer_le ~(strict : bool) (a : Z3.Expr.expr) (b : Z3.Expr.expr) :
   | Some r -> infer_relation r
   | None -> false
 
+(* the a % b == 0 that the body being checked requires, as b and a *)
+let required_divides : (Z3.Expr.expr * Z3.Expr.expr) list ref = ref []
+
+(* b and a, for a fact that divides_expr made *)
+let divides_args (fact : Z3.Expr.expr) : (Z3.Expr.expr * Z3.Expr.expr) option =
+  if not (Z3.Boolean.is_eq fact) then None
+  else
+    match Z3.Expr.get_args fact with
+    | [ product; a ] when Z3.Arithmetic.is_mul product -> (
+        match Z3.Expr.get_args product with
+        | [ b; q ] when Z3.Arithmetic.is_idiv q -> (
+            match Z3.Expr.get_args q with
+            | [ a'; b' ] when Z3.Expr.equal a a' && Z3.Expr.equal b b' ->
+                Some (b, a)
+            | _ -> None)
+        | _ -> None)
+    | _ -> None
+
+(* whether b divides a since it's required to divide a product of some of a's
+   factors: 64 divides 2 * n * w if it divides n * w. it's nonlinear, so the
+   solver often can't tell, and takes long to give up. it may assume it then *)
+let divides_factor (b : Z3.Expr.expr) (a : Z3.Expr.expr) : bool =
+  let inferred =
+    match !inference with
+    | None -> []
+    | Some inf ->
+        List.filter_map
+          (fun (fact, c) ->
+            if List.mem c inf.inferred then divides_args fact else None)
+          inf.relations
+  in
+  let holds =
+    List.exists
+      (fun (b', a') -> Z3.Expr.equal b b' && snd (cancel_factors a a') = [])
+      (inferred @ !required_divides)
+  in
+  if holds then Z3utils.add [ divides_expr b a ];
+  holds
+
 let prove_or_infer_divides (b : Z3.Expr.expr) (a : Z3.Expr.expr) : bool =
-  Z3utils.prove (divides_expr b a)
+  divides_factor b a
+  || Z3utils.prove (divides_expr b a)
   || match divisibility b a with Some r -> infer_relation r | None -> false
 
 let without_inference (f : unit -> 'a) : 'a =
@@ -2059,6 +2101,13 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
           | Lt (a, (Id _ | Prod _)) -> is [ 0 ] a
           | _ -> false
         in
+        let by_factors = function
+          | Eq (Mul (b, Div (a, _)), _) as c when divides c -> (
+              match (expr_of_dim b mapping, expr_of_dim a mapping) with
+              | Ok b, Ok a -> divides_factor b a
+              | _ -> false)
+          | _ -> false
+        in
         List.iter
           (fun (c, inferred) ->
             let positive e =
@@ -2066,6 +2115,7 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
               if inferred then prove_or_infer e else Z3utils.prove e
             in
             match constr_expr ~positive c mapping with
+            | Ok _ when by_factors c -> ()
             | Ok e
               when (if inferable c then prove_or_infer else Z3utils.prove) e ->
                 ()
@@ -4304,8 +4354,13 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
       in_fn "" (fun () ->
           assume_invariant fd.sg mapping;
           let assume ?positive c =
-            Z3utils.add [ constr_value ?positive mapping c ]
+            let fact = constr_value ?positive mapping c in
+            Option.iter
+              (fun r -> required_divides := r :: !required_divides)
+              (divides_args fact);
+            Z3utils.add [ fact ]
           in
+          required_divides := [];
           List.iter (fun c -> assume c) fd.sg.requires;
           (* callers prove an inferred a % b == 0's divisor positive *)
           List.iter (assume ~positive:(fun _ -> true)) fd.sg.inferred;

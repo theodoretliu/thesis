@@ -242,8 +242,8 @@ def possible(case: dict[str, bool]) -> bool:
 
 class Branches(ast.NodeTransformer):
     """In __init__, self.f = A if c else B as an `if` with an assignment in each
-    branch, where A or B makes a module; and self.f = self.g = None as two
-    assignments."""
+    branch, where A or B makes a module; and self.f = self.g = None, and
+    self.f, self.g = a, b, as two assignments."""
 
     def __init__(self, makes: Callable[[ast.expr], bool]):
         self.makes = makes
@@ -266,6 +266,11 @@ class Branches(ast.NodeTransformer):
                 ]
         if len(s.targets) == 1 and isinstance(s.targets[0], ast.Attribute):
             return self.split(s.targets[0], s.value, s)
+        if len(s.targets) == 1 and one_by_one(s.targets[0], s.value):
+            return [
+                self.split(t, v, ast.copy_location(ast.Assign([t], v), s))
+                for t, v in zip(s.targets[0].elts, s.value.elts)
+            ]
         return s
 
     def visit_AnnAssign(self, s: ast.AnnAssign) -> ast.AST | list[ast.stmt]:
@@ -279,6 +284,35 @@ class Branches(ast.NodeTransformer):
         body = self.split(copy.copy(target), value.body, s)
         orelse = self.split(copy.copy(target), value.orelse, s)
         return ast.copy_location(ast.If(value.test, [body], [orelse]), s)
+
+
+def one_by_one(target: ast.expr, value: ast.expr) -> bool:
+    """Whether self.f, self.g = a, b may assign one after the other: it does if
+    a and b don't read self.f or self.g, themselves or in a method."""
+    if not (isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple)):
+        return False
+    if len(target.elts) != len(value.elts):
+        return False
+    fields = set()
+    for t in target.elts:
+        if not (isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)):
+            return False
+        fields.add((t.value.id, t.attr))
+    objects = {x for x, _ in fields}
+    reads = [n for v in value.elts for n in ast.walk(v)]
+    if any(isinstance(n, (ast.Starred, ast.NamedExpr)) for n in reads):
+        return False
+    called = {id(n.func) for n in reads if isinstance(n, ast.Call)}
+    # self may only be read as self.x, for another x that isn't called
+    known = {
+        id(n.value)
+        for n in reads
+        if isinstance(n, ast.Attribute)
+        and isinstance(n.value, ast.Name)
+        and (n.value.id, n.attr) not in fields
+        and id(n) not in called
+    }
+    return all(id(n) in known for n in reads if isinstance(n, ast.Name) and n.id in objects)
 
 
 def branched(init: ast.FunctionDef, makes: Callable[[ast.expr], bool]) -> ast.FunctionDef:

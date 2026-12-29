@@ -2858,6 +2858,74 @@ class SeveralDims(Checks):
                 )
 
 
+class SeveralFields(Checks):
+    CLASS = """
+        class C(nn.Module):
+            def __init__(self, a: int, b: int):
+                super().__init__()
+                self.a, self.b = VALUES
+                self.proj = nn.Linear(self.a, self.b)
+
+            def twice(self) -> int:
+                return 2 * self.a
+
+            def forward(self, x: Float[Tensor, "n {self.a}"]) -> Float[Tensor, "n {self.b}"]:
+                return self.proj(x)
+        """
+
+    def test_assigned_together(self):
+        needs = {"C.__init__": ["a >= 0", "b >= 0"]}
+        self.accepts(self.CLASS.replace("VALUES", "a, b"), needs)
+        self.rejects(
+            self.CLASS.replace("VALUES", "a, b").replace("(self.a, self.b)", "(self.b, self.a)"),
+            "in C.forward",
+        )
+
+    def test_a_value_that_reads_another(self):
+        for values in ("a, self.a", "a, self.twice()", "a, len([self])", "(a, b)[::-1]"):
+            with self.subTest(values):
+                self.rejects(self.CLASS.replace("VALUES", values), "in C.__init__")
+
+
+class Multiples(Checks):
+    """64 divides 2 * n * w if it divides n * w, which the solver can't tell."""
+
+    BLOCK = """
+        class Block(nn.Module):
+            def __init__(self, planes: int, base: int):
+                super().__init__()
+                self.conv = nn.Conv2d(planes, int(planes * (base / 64.0)), 1)
+
+        class Net(nn.Module):
+            def __init__(self, width: int, base: int):
+                super().__init__()
+                self.a = Block(width, base)
+                self.b = Block(2 * width, base)
+                self.c = Block(FACTOR, base)
+        """
+    NEEDS = {"Block.__init__": ["(planes * base) % 64 == 0", "planes >= 1", "base >= 1"]}
+    SIGNS = ["width >= 1", "base >= 1"]
+
+    def test_a_multiple_needs_nothing_more(self):
+        self.accepts(
+            self.BLOCK.replace("FACTOR", "8 * width"),
+            {**self.NEEDS, "Net.__init__": ["(width * base) % 64 == 0", *self.SIGNS]},
+        )
+
+    def test_another_size_does(self):
+        code = self.BLOCK.replace("FACTOR", "width + 1")
+        needs = ["(width * base) % 64 == 0", *self.SIGNS, "((width + 1) * base) % 64 == 0"]
+        self.accepts(code, {**self.NEEDS, "Net.__init__": needs})
+        self.rejects(
+            code
+            + """
+        def f() -> Net:
+            return Net(2, 32)
+        """,
+            "((width + 1) * base) % 64 == 0",
+        )
+
+
 class Structure(Checks):
     """Modules made of lists of different modules, whose methods are unrolled
     (docs/42). See also tests/fuzz_unroll.py, which compares random ones with
