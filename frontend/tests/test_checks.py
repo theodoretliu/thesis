@@ -2760,6 +2760,98 @@ class MoreStubs(Checks):
         self.rejects(src.replace('"n"]] = None if', '"n+1"]] = None if'), "in f")
 
 
+class Comprehensions(Checks):
+    """Lists of arrays that a comprehension makes, which are checked as loops."""
+
+    MODULE = """
+        class Heads(nn.Module):
+            def __init__(self, d: int, n: int, o: int):
+                super().__init__()
+                self.score = nn.Linear(d, n)
+                self.fs = nn.ModuleList([nn.Linear(d, o) for _ in range(n)])
+
+            def forward(self, x: Float[Tensor, "b s d"]) -> Float[Tensor, "b s o"]:
+                y = torch.stack([f(x) for f in self.fs], dim=2)
+                return (y * self.score(x).unsqueeze(-1)).sum(dim=2)
+        """
+
+    def test_module_list(self):
+        self.assertEqual(report(self.MODULE).errors, [])
+        # n is where the dims of a head's output are
+        self.rejects(self.MODULE.replace("dim=2)\n", "dim=1)\n", 1), "in Heads.forward")
+        self.rejects(self.MODULE.replace("[f(x) ", "[f(x.mT) "), "in Heads.forward", "f(x.mT)")
+
+    def test_assigned(self):
+        src = self.MODULE.replace(
+            "y = torch.stack([f(x) for f in self.fs], dim=2)",
+            "ys = [f(x) for f in self.fs]\n                y = torch.stack(ys, dim=2)",
+        )
+        self.assertEqual(report(src).errors, [])
+
+    def test_range(self):
+        src = """
+            def f(x: Float[Tensor, "b t"], k: int) -> Float[Tensor, "b t {k}"]:
+                assert 1 <= k and k <= x.size(1)
+                h = 7
+                y = torch.stack([F.pad(x[:, h:], (0, h)) for h in range(k)], dim=2)
+                return y * h
+            """
+        self.accepts(src)
+        self.rejects(src.replace("(0, h)", "(0, k)"), "must all have the same shape")
+        self.rejects(src.replace("{k}", "{k+1}"), "in f")
+
+    def test_its_variable_is_its_own(self):
+        src = """
+            def f(x: Float[Tensor, "b t"], y: Float[Tensor, "b t"]) -> Float[Tensor, "b t"]:
+                z = torch.stack([y[i] for i in range(y.size(0))])
+                return z + i
+            """
+        self.rejects(src, "`i` isn't a local variable")
+
+    def test_of_ints_is_a_shape(self):
+        self.accepts("""
+            def f(x: Float[Tensor, "b t"]) -> Float[Tensor, "2*b 2*t"]:
+                return torch.zeros([2 * d for d in x.shape])
+            """)
+
+
+class SeveralDims(Checks):
+    """Reductions over a tuple of dims."""
+
+    def test_shapes(self):
+        for call, shape in [
+            ("x.mean((2, 3))", "b c"),
+            ("x.mean(dim=[-2, -1])", "b c"),
+            ("x.sum((3, 1), keepdim=True)", "b 1 h 1"),
+            ("torch.amax(x, dim=(0, 2))", "c w"),
+            ("torch.mean(x, (-1, -3), True)", "b 1 h 1"),
+            ("x.flip(dims=[1, 2])", "b c h w"),
+            ("x.std((1,))", "b h w"),
+        ]:
+            src = f"""
+                def f(x: Float[Tensor, "b c h w"]) -> Float[Tensor, "{shape}"]:
+                    return {call}
+                """
+            with self.subTest(call):
+                self.assertEqual(report(src).errors, [])
+                self.rejects(src.replace(f'{shape}"]:', f'{shape} 1"]:'), "in f")
+
+    def test_rejected(self):
+        for call, message in [
+            ("x.mean((1, 1))", "is over the same dim twice"),
+            ("x.mean((3, -1), keepdim=True)", "counted both from the first and from the last"),
+            ("x.mean((1, 4))", "in f"),
+        ]:
+            with self.subTest(call):
+                self.rejects(
+                    f"""
+                    def f(x: Float[Tensor, "b c h w"]) -> Float[Tensor, "_ _"]:
+                        return {call}
+                    """,
+                    message,
+                )
+
+
 class OptionalLayers(Checks):
     """Layers that are only made when a setting is on (docs/39). See also
     tests/fuzz_cases.py, which compares random ones with torch."""

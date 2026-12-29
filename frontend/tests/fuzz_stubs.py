@@ -153,6 +153,7 @@ def pattern() -> Call:
 def reduction() -> Call:
     calls = """a.max() | a.min() | a.max(D K)[0] | a.min(D K)[1] | torch.max(a, D K)[0]
         | a.std(D K) | a.var(D K) | a.prod(D K) | torch.std(a) | a.logsumexp(D K) | a.argmin(D)
+        | a.any(D K) | a.all(D K)
         | a.squeeze(D) | a.flip(D) | torch.roll(a, 2, D) | a.repeat_interleave(N, dim=D)
         | torch.index_select(a, D, torch.zeros(0).long()) | a.cumprod(D) | a.sort(D)[0]
         | a.argsort(dim=D) | a.topk(N, D)[1] | F.normalize(a, dim=D) | F.glu(a, D)
@@ -161,6 +162,35 @@ def reduction() -> Call:
     call = call.replace(" K", pick(["", ", keepdim=True", ", keepdim=False"]))
     call = re.sub(r"\bD\b", lambda _: str(dim()), call)
     return [shape()], re.sub(r"\bN\b", lambda _: str(random.randint(0, 3)), call)
+
+
+def several_dims() -> Call:
+    dims = [dim() for _ in range(pick([1, 2, 2, 2, 3]))]
+    if random.random() < 0.7:
+        dims = [abs(d) if dims[0] >= 0 else -abs(d) for d in dims]
+    dims = pick([str(tuple(dims)), str(dims)])
+    calls = """a.mean(D K) | a.sum(dim=D K) | torch.mean(a, D K) | torch.sum(a, dim=D K)
+        | a.amax(D K) | a.std(D K) | a.var(dim=D K) | a.logsumexp(D K) | a.flip(D)
+        | torch.flip(a, D) | a.flip(dims=D)"""
+    call = pick(calls.split("|")).strip()
+    call = call.replace(" K", pick(["", ", keepdim=True", ", keepdim=False"]))
+    return [shape()], call.replace("D", dims)
+
+
+def made_from() -> Call:
+    s = shape(least=1)
+    k = dim()
+    t = list(s)
+    if random.random() < 0.8:
+        t[k % len(s)] = pick(SIZES)
+    n, m, d = random.randint(0, 3), random.randint(0, 3), dim()
+    calls = f"""a.new_zeros({n}, {m}) | a.new_ones(({n}, {m})) | a.new_full(({n},), 1.0)
+        | a.new_empty(b.shape) | a.unfold({d}, {n}, {m}) | a.unfold({d}, {n}, 1)
+        | a.scatter({k}, (b * 0).long(), b) | a.scatter({k}, (b * 0).long(), 1.0)
+        | a.scatter_({k}, (b * 0).long(), b) | a.scatter_add({k}, (b * 0).long(), b)
+        | torch.stack([a * i for i in range({n})], {d}) | torch.cat([a for _ in range({n})], {d})
+        | torch.cat([a[i:] for i in range(2)], {d}) | torch.stack([a[i] for i in range({n})])"""
+    return [s, t], pick(calls.split("|")).strip()
 
 
 def repeated() -> Call:
@@ -240,7 +270,7 @@ CALLS = [
     one_array, along_a_dim, along_a_dim, permutation, two_arrays, two_arrays, product, product,
     new_shape, new_shape, joined, image, pattern, numbers, numbers, loss, attention,
     reduction, reduction, reduction, repeated, padded, compared,
-    image_module, image_module, resized,
+    image_module, image_module, resized, several_dims, made_from,
 ]  # fmt: skip
 
 

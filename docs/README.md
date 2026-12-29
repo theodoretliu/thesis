@@ -71,6 +71,7 @@ methods check.
 | ResNet | Check torchvision's ResNet: modules as values, `nn.Sequential`, a constructor that calls methods | in progress | [34-resnet-goal.md](34-resnet-goal.md) |
 | proof | Derivations, and a second checker for them that's proved right in Lean | done | [38-derivations.md](38-derivations.md) |
 | edits | Layers that are only made when a setting is on | done | [39-optional-layers.md](39-optional-layers.md) |
+| edits | Comprehensions that make lists of arrays, reductions over several dims, more stubs | done | [40-comprehensions.md](40-comprehensions.md) |
 
 ## Scorecard after steps 0–9
 

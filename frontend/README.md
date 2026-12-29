@@ -319,6 +319,12 @@ class GPTConfig:
 
 See [docs/18-configs.md](../docs/18-configs.md).
 
+## Comprehensions
+
+`torch.stack([f(x) for f in self.heads], dim=1)` is checked as the loop that it is, and so is `ys = [f(x) for f in self.heads]`.
+It's required to run at least once, since torch can't stack no arrays. A comprehension over a shape makes a shape:
+`x.view([2 * d for d in x.shape])`. See [docs/40-comprehensions.md](../docs/40-comprehensions.md).
+
 ## Flags
 
 A flag is a `bool` a module's code branches on: a `bool` parameter of `__init__`, or an attribute that

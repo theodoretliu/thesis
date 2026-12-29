@@ -55,7 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Union
 
-from . import conditions, ir, patterns
+from . import comprehensions, conditions, ir, patterns
 from .configs import OR_STR, PostInit, number_or_str
 from .ir import Json
 from .shapes import Scope, ShapeError
@@ -582,6 +582,9 @@ LIST_FUNCTIONS = {
     "torch.concat": "builtins.list_cat",
 }
 
+# functions that take a dim, or a tuple of them to do the same for each
+OVER_DIMS = {"mean", "sum", "amax", "amin", "std", "var", "logsumexp", "flip"}
+
 # functions from a number to an int, like int itself (see to_int)
 TO_INT = {"math.floor": "floor", "math.ceil": "ceil"}
 
@@ -821,7 +824,7 @@ class Translator:
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and self.is_dataclass(node):
                 self.config_def(node)
-        tree = self.branched(tree)
+        tree = self.hoisted(self.branched(tree))
         for node in self.specialise(tree):
             if isinstance(node, ast.FunctionDef):
                 unknown = [d for d in node.decorator_list if not self.is_transparent(d)]
@@ -916,6 +919,24 @@ class Translator:
                     for m in node.body
                 ]
             new.body.append(node)
+        return new
+
+    def hoisted(self, tree: ast.Module) -> ast.Module:
+        """The program, where [f(x) for f in self.heads] is a loop."""
+
+        def joins(f: ast.expr) -> bool:
+            return self.qualname(f) in LIST_FUNCTIONS
+
+        def rewritten(node: ast.stmt) -> ast.stmt:
+            if isinstance(node, ast.FunctionDef) and node.name != "__init__":
+                return comprehensions.hoisted(node, joins)
+            if isinstance(node, ast.ClassDef):
+                node = copy.copy(node)
+                node.body = [rewritten(m) for m in node.body]
+            return node
+
+        new = copy.copy(tree)
+        new.body = [rewritten(node) for node in tree.body]
         return new
 
     def note_once(self, line: int, message: str) -> None:
@@ -3853,6 +3874,9 @@ class Translator:
         to_int = "int" if self.is_builtin(f, "int") else TO_INT.get(self.qualname(f) or "")
         if to_int is not None:
             return self.to_int(to_int, e)
+        several = self.over_dims(e)
+        if several is not None:
+            return self.term(several)
         if any(k.arg is None for k in e.keywords):
             raise FrontendError("**kwargs in calls aren't supported", e)
         keywords = keywords_of(e)
@@ -3953,6 +3977,50 @@ class Translator:
                 )
             return self.stub_call(callee, [("receiver", x)] + args, keywords, e)
         raise FrontendError(f"unsupported call `{ast.unparse(e)}`", e)
+
+    def over_dims(self, e: ast.Call) -> ast.expr | None:
+        """x.mean((2, 3)) as x.mean(3).mean(2), which has its shape, for
+        whichever of OVER_DIMS e calls. None if it's over one dim."""
+        f, q = e.func, self.qualname(e.func)
+        name = f.attr if isinstance(f, ast.Attribute) else None
+        if name not in OVER_DIMS or q not in (None, f"torch.{name}"):
+            return None
+        if q is None and self.instance(f.value) is not None:
+            return None
+        args = list(e.args)
+        first = [] if q is None else args[:1]
+        args = args[len(first) :]
+        names = ("dims",) if name == "flip" else ("dim", "axis")
+        given = [k for k in e.keywords if k.arg in names]
+        dims = args[0] if args else given[0].value if given else None
+        if not isinstance(dims, (ast.Tuple, ast.List)):
+            return None
+        try:
+            values = [ast.literal_eval(d) for d in dims.elts]
+        except ValueError:
+            values = []
+        if not values or not all(type(v) is int for v in values):
+            raise FrontendError(f"`{name}` over dims that aren't written out isn't supported", e)
+        if len({v < 0 for v in values}) > 1:
+            # -1 and 3 may be the same dim, which torch rejects
+            raise FrontendError(
+                f"`{name}` over dims counted both from the first and from the last isn't "
+                f"supported: `{self.text(dims)}`",
+                e,
+            )
+        if len(set(values)) < len(values):
+            raise FrontendError(f"`{name}` is over the same dim twice: `{self.text(dims)}`", e)
+        rest = [k for k in e.keywords if k not in given]
+        out = first[0] if first else f.value if q is None else None
+        if out is None:
+            return None
+        # removing a dim renumbers those after it, or before it if they're
+        # counted from the last
+        for v in sorted(values, reverse=values[0] >= 0):
+            d = ast.copy_location(ast.Constant(v), dims)
+            method = ast.copy_location(ast.Attribute(out, name, ast.Load()), f)
+            out = ast.copy_location(ast.Call(method, [d, *args[1:]], rest), e)
+        return out
 
     def split_call(
         self, x: ast.expr, args: list[Arg], keywords: dict[str, ast.expr], e: ast.Call
