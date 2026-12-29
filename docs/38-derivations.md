@@ -79,5 +79,5 @@ Reading the program, its translation to the calculus, what declared types and Py
 [`proofs/README.md`](../proofs/README.md#whats-trusted) has the list. The frontend and the stubs are as before.
 A type annotation on a local isn't checked by `confirm`, so a yes doesn't cover it.
 
-`python3 proofs/examples.py` reruns the first two rows, and fails if anything else stops being confirmed. It needs Lean, so
-`scripts/land.sh` doesn't run it: run it after changing `typing.ml`'s rules, or the notes that it makes for `--derivation`.
+`python3 proofs/examples.py` reruns the first two rows, and fails if anything else stops being confirmed. `scripts/test.sh`
+builds the proofs and runs it, so every landing does. That needs Lean, which `scripts/get-lean.sh` puts in `proofs/_lean`.

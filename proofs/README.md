@@ -8,15 +8,15 @@ existentials, `if`, loops whose arrays grow, `break`, `continue`, recursion, tup
 
 ## Checking it
 
-It needs only Lean, at the version in `lean-toolchain` (4.37.1), and no libraries. With
-[elan](https://github.com/leanprover/elan), or with that release of Lean unpacked and on the `PATH`:
+It needs only Lean, at the version in `lean-toolchain` (4.37.1), and no libraries. `scripts/get-lean.sh` puts that
+release in `proofs/_lean` and changes nothing else. `scripts/test.sh` uses it to build the proofs and to confirm the
+examples, and so does every landing. By hand, with that release or [elan](https://github.com/leanprover/elan) on the `PATH`:
 
 ```sh
 cd proofs && lake build
 ```
 
-To leave the machine as it was, set `ELAN_HOME` to a temporary directory before installing elan. The build
-writes only to `proofs/.lake`.
+The build writes only to `proofs/.lake`.
 
 There's no `sorry` and no added axiom. `ShapeCalculus/Axioms.lean` prints what the theorems depend on, and the
 build fails if it's ever more than Lean's own `propext`, `Classical.choice` and `Quot.sound`.
@@ -54,8 +54,7 @@ It exits with 0 if every answer is yes, 1 if one isn't, and 2 if it can't read i
 questions for Z3, each with its facts and its goal, and `--verbose` prints them under each function. `--json` prints a line for each function.
 `--z3 PATH` says which Z3 to run.
 
-`examples.py` runs all this for the examples, and is the list of what isn't confirmed. It's not part of
-`scripts/test.sh`, since that would need Lean.
+`examples.py` runs all this for the examples, and is the list of what isn't confirmed.
 
 ### What a derivation has
 

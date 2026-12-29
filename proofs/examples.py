@@ -16,6 +16,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CHECKER = ROOT / "checker/_build/default/bin/shapecheck.exe"
@@ -81,19 +82,24 @@ def main():
         "--confirm", default=ROOT / "proofs/.lake/build/bin/confirm", type=pathlib.Path
     )
     ap.add_argument("--z3", default="z3")
+    ap.add_argument("--jobs", default=6, type=int, help="files at a time")
     ap.add_argument("names", nargs="*")
     o = ap.parse_args()
     wrong = 0
     n = collections.Counter()
     seen = set()
-    for kind in ("pass", "goal", "fail"):
-        for path in sorted((ROOT / "examples" / kind).glob("*.py")):
-            name = path.stem
-            if name.startswith("run_") or o.names and name not in o.names:
-                continue
-            got = confirm(o, path, forge=kind == "fail")
+    files = [
+        (kind, path)
+        for kind in ("pass", "goal", "fail")
+        for path in sorted((ROOT / "examples" / kind).glob("*.py"))
+        if not path.stem.startswith("run_") and (not o.names or path.stem in o.names)
+    ]
+    with ThreadPoolExecutor(o.jobs) as pool:
+        every = pool.map(lambda f: confirm(o, f[1], forge=f[0] == "fail"), files)
+        for (kind, path), got in zip(files, every):
             if got is None:
                 continue
+            name = path.stem
             answers, said = got
             for f, v in said.items():
                 if kind == "fail":

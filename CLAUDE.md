@@ -51,6 +51,15 @@ check.
 `test_mamba_goal.py` and `test_resnet_goal.py` ratchet which of their functions check: when one starts
 checking, add it to `PASSING`.
 
+## The proofs
+
+`proofs/` proves the calculus sound in Lean, and builds `confirm`, which checks
+the checker's answers again (docs/38-derivations.md). `scripts/test.sh` builds
+it and confirms the examples. It needs `scripts/get-lean.sh` to have been run
+once in this clone. After changing `typing.ml`'s rules, or what the frontend
+sends, expect to change `proofs/Confirm/` too. `UNCONFIRMED` in
+`proofs/examples.py` lists what isn't confirmed, and why.
+
 ## Landing on main
 
 Several sessions and agents work on this repository at once, and all land on
