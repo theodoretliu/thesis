@@ -206,6 +206,8 @@ It also keeps which dtypes each array may have (`elements.py`), and an operation
 is an error, like `mean` of an array of bools, or float64 given to an `nn.Linear`. What each function takes and gives
 is in `stubs/names.json` too: `names.py` calls them to find out. See [docs/63-dtypes.md](../docs/63-dtypes.md). They're followed
 through attributes, datasets and calls: see [docs/66-followed-dtypes.md](../docs/66-followed-dtypes.md).
+`weights.py` keeps the dtype of each network's weights, which `model.half()` changes: see
+[docs/67-converted-networks.md](../docs/67-converted-networks.md).
 
 ## Optional parameters
 
@@ -465,7 +467,7 @@ settings, on an input of the shape it declares. See
 torch happens to allow it. The checker takes any other array to be contiguous: a
 parameter, a function's result, an attribute and a slice.
 
-Some errors that aren't about sizes are missed: a wrong dtype, and a Python float
+Some errors that aren't about sizes are missed: some wrong dtypes, and a Python float
 where torch wants an array, like `torch.sin(0.5)`, since a float is read as an array
 with no dims.
 

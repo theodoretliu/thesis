@@ -34,7 +34,7 @@ The core, the IR and the proofs are the same.
 
 ## Limitations
 
-- The dtype of a converted network isn't kept: `model.half()` and then `model(x)` is accepted. That was the most common of the errors that still get through.
+- The dtype of a converted network isn't kept: `model.half()` and then `model(x)` is accepted. That was the most common of the errors that still get through, and [67-converted-networks.md](67-converted-networks.md) finds it.
 - Labels that are floats, given to a `cross_entropy` that gets ints in another call of the same function.
 - An attribute that's set in two places, or from outside the class, isn't known.
 - `self.x` in a method that's checked by itself has only the dtype that the constructor's annotation says.

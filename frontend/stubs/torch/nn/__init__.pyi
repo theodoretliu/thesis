@@ -7,10 +7,10 @@
 # instance satisfies them, so its methods may assume them. A class-level
 # annotation declares an attribute's shape, over the instance dims.
 
-from typing import Literal, overload
+from typing import Literal, Optional, overload
 
 from jaxtyping import Float, Int, Shaped
-from torch import Tensor
+from torch import Tensor, device, dtype
 
 class Module: ...
 
@@ -24,7 +24,7 @@ class Linear(Module):
     in_features: int
     out_features: int
     weight: Float[Tensor, "out_features in_features"]
-    def __init__(self, in_features: int, out_features: int, bias: bool = True) -> None:
+    def __init__(self, in_features: int, out_features: int, bias: bool = True, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
         assert in_features >= 0 and out_features >= 0
     def forward(self, input: Float[Tensor, "*B in_features"]) -> Float[Tensor, "*B out_features"]: ...
 
@@ -32,14 +32,14 @@ class Embedding(Module):
     num_embeddings: int
     embedding_dim: int
     weight: Float[Tensor, "num_embeddings embedding_dim"]
-    def __init__(self, num_embeddings: int, embedding_dim: int) -> None:
+    def __init__(self, num_embeddings: int, embedding_dim: int, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
         assert num_embeddings >= 0 and embedding_dim >= 0
     def forward(self, input: Int[Tensor, "*A"]) -> Float[Tensor, "*A embedding_dim"]:
         assert input.max() < num_embeddings
 
 # normalized_shape as an int: the last dim
 class LayerNorm(Module):
-    def __init__(self, normalized_shape: int, eps: float = 1e-5, elementwise_affine: bool = True, bias: bool = True) -> None:
+    def __init__(self, normalized_shape: int, eps: float = 1e-5, elementwise_affine: bool = True, bias: bool = True, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
         assert normalized_shape >= 0
     def forward(self, input: Float[Tensor, "*B normalized_shape"]) -> Float[Tensor, "*B normalized_shape"]: ...
 
@@ -76,7 +76,7 @@ class BatchNorm2d(Module):
     num_features: int
     weight: Float[Tensor, "num_features"]
     bias: Float[Tensor, "num_features"]
-    def __init__(self, num_features: int, eps: float = 1e-5, momentum: float = 0.1, affine: bool = True, track_running_stats: bool = True) -> None:
+    def __init__(self, num_features: int, eps: float = 1e-5, momentum: float = 0.1, affine: bool = True, track_running_stats: bool = True, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
         assert num_features >= 1
     def forward(self, input: Float[Tensor, "b num_features h w"]) -> Float[Tensor, "b num_features h w"]: ...
 
@@ -91,7 +91,7 @@ class Conv1d(Module):
     out_channels: int
     groups: int
     weight: Float[Tensor, "out_channels in_channels//groups kernel_size"]
-    def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0, dilation: int = 1, groups: int = 1, bias: bool = True) -> None:
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0, dilation: int = 1, groups: int = 1, bias: bool = True, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
         assert in_channels >= 0 and out_channels >= 1 and kernel_size >= 1
         assert stride >= 1 and padding >= 0 and dilation >= 1 and groups >= 1
         assert groups * (in_channels // groups) == in_channels
@@ -110,7 +110,7 @@ class Conv2d(Module):
     out_channels: int
     groups: int
     weight: Float[Tensor, "out_channels in_channels//groups kernel_size_h kernel_size_w"]
-    def __init__(self, in_channels: int, out_channels: int, kernel_size: int | tuple[int, int], stride: int | tuple[int, int] = 1, padding: int | tuple[int, int] = 0, dilation: int | tuple[int, int] = 1, groups: int = 1, bias: bool = True) -> None:
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int | tuple[int, int], stride: int | tuple[int, int] = 1, padding: int | tuple[int, int] = 0, dilation: int | tuple[int, int] = 1, groups: int = 1, bias: bool = True, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
         assert in_channels >= 0 and out_channels >= 1 and kernel_size_h >= 1 and kernel_size_w >= 1
         assert stride_h >= 1 and stride_w >= 1 and padding_h >= 0 and padding_w >= 0 and dilation_h >= 1 and dilation_w >= 1 and groups >= 1
         assert groups * (in_channels // groups) == in_channels
@@ -185,7 +185,7 @@ class Softmax(Module):
 # normalized_shape is one dim, the last: torch allows several
 class RMSNorm(Module):
     weight: Float[Tensor, "normalized_shape"]
-    def __init__(self, normalized_shape: int, eps: float = 1e-5, elementwise_affine: bool = True) -> None:
+    def __init__(self, normalized_shape: int, eps: float = 1e-5, elementwise_affine: bool = True, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
         assert normalized_shape >= 0
     def forward(self, input: Float[Tensor, "*B normalized_shape"]) -> Float[Tensor, "*B normalized_shape"]: ...
 
@@ -193,7 +193,7 @@ class RMSNorm(Module):
 class GroupNorm(Module):
     num_groups: int
     num_channels: int
-    def __init__(self, num_groups: int, num_channels: int, eps: float = 1e-5, affine: bool = True) -> None:
+    def __init__(self, num_groups: int, num_channels: int, eps: float = 1e-5, affine: bool = True, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
         assert num_groups >= 1 and num_channels >= 1
         assert num_groups * (num_channels // num_groups) == num_channels
     def forward(self, input: Float[Tensor, "b num_channels *D"]) -> Float[Tensor, "b num_channels *D"]:
@@ -204,7 +204,7 @@ class BatchNorm1d(Module):
     num_features: int
     weight: Float[Tensor, "num_features"]
     bias: Float[Tensor, "num_features"]
-    def __init__(self, num_features: int, eps: float = 1e-5, momentum: float = 0.1, affine: bool = True, track_running_stats: bool = True) -> None:
+    def __init__(self, num_features: int, eps: float = 1e-5, momentum: float = 0.1, affine: bool = True, track_running_stats: bool = True, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
         assert num_features >= 1
     @overload
     def forward(self, input: Float[Tensor, "b num_features l"]) -> Float[Tensor, "b num_features l"]: ...
@@ -233,7 +233,7 @@ class ConvTranspose2d(Module):
     in_channels: int
     out_channels: int
     groups: int
-    def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0, output_padding: int = 0, groups: int = 1, bias: bool = True) -> None:
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0, output_padding: int = 0, groups: int = 1, bias: bool = True, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
         assert in_channels >= 1 and out_channels >= 1 and kernel_size >= 1 and stride >= 1 and padding >= 0
         assert 0 <= output_padding and output_padding < stride and groups >= 1
         assert groups * (in_channels // groups) == in_channels

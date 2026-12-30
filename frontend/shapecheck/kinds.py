@@ -25,13 +25,14 @@ import builtins
 import json
 from collections import Counter
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache, reduce
 from pathlib import Path
 from typing import Any
 
 from . import elements
 from .signatures import last_name as last
+from .weights import CONVERTS, MAY_CONVERT, SAME, Weights, identities, part_of, union
 
 MODULE, FUNCTION, CLASS, NETWORK = "module", "function", "class", "network"
 NUMBER, STRING, ARRAY, SHAPE, OBJECT = "number", "string", "array", "shape", "object"
@@ -60,6 +61,14 @@ SETTERS = ("attr", "register", "add_module", "patch")
 RETURNS_SELF = {"to", "cuda", "cpu", "train", "eval", "float", "double", "half", "bfloat16", "type"}
 RETURNS_SELF |= {"requires_grad_", "to_empty", "apply"}
 COLLATED = {NUMBER, STRING, SHAPE, TUPLE, LIST, NONE}  # what's something else in a batch
+# exceptions that none of the mistakes that are found here raises
+UNRELATED = {"KeyboardInterrupt", "SystemExit", "GeneratorExit", "StopIteration", "EOFError"}
+UNRELATED |= {"ImportError", "ModuleNotFoundError", "PackageNotFoundError", "OSError", "IOError"}
+UNRELATED |= {"FileNotFoundError", "FileExistsError", "PermissionError", "TimeoutError"}
+UNRELATED |= {"ConnectionError", "JSONDecodeError", "UnicodeDecodeError", "KeyError"}
+UNRELATED |= {"ZeroDivisionError", "OverflowError", "MemoryError", "OutOfMemoryError"}
+UNRELATED |= {"CalledProcessError", "Empty", "Full"}
+IS_MAIN = "__name__ == '__main__'"
 LOOSE = {"batch", "item", "parts", "result"}  # names of tuples whose size isn't said here
 LISTS_OF_NETWORKS = ("torch.nn.ModuleList", "torch.nn.Sequential")
 PLACES = elements.WITH_PLACES | elements.PLACES  # give .values and .indices
@@ -88,6 +97,7 @@ class Kind:
     # the kinds of a tuple's items, of a Sequential's networks or of what a
     # TensorDataset has; a constant's value; or an array's dtypes (see elements.py)
     of: Any = None
+    made: Any = None  # which network it is (see weights.py)
 
     def said(self) -> str:
         short = self.name.rpartition(".")[2]
@@ -114,6 +124,9 @@ def join(a: Kind | None, b: Kind | None) -> Kind | None:
         return a
     if a is not None and b is not None and a.tag == b.tag == ARRAY:
         return Kind(ARRAY, of=None if a.of is None or b.of is None else a.of | b.of)
+    if a is not None and b is not None and a.tag == b.tag == NETWORK:
+        a, b = replace(a, made=None), replace(b, made=None)
+        return a if a == b else None
     same = a is not None and b is not None and a.tag == b.tag and a.tag in (NUMBER, STRING)
     return Kind(a.tag) if same else None
 
@@ -165,7 +178,7 @@ def find(tree: ast.Module, stubs: Any) -> tuple[list[Misuse], set[tuple[int, int
     return flow.run(), {at for at, floats in flow.probabilities.items() if floats}
 
 
-class Flow(elements.Dtypes):
+class Flow(elements.Dtypes, Weights):
     def __init__(self, tree: ast.Module, names: Names, stubs: Any) -> None:
         self.tree = tree
         self.names = names
@@ -228,8 +241,11 @@ class Flow(elements.Dtypes):
             isinstance(n, ast.Attribute) and n.attr == "__version__" for n in nodes
         )
         self.attributes: dict[Any, Kind | None] = {}
-        # for each x.double(), whether x is an array, by whether a call is followed
-        self.conversions: dict[ast.Call, dict[bool, set[bool]]] = {}
+        self.start_weights(
+            nodes,
+            [n for n in nodes if isinstance(n, ast.ClassDef)],
+            [s for s in tree.body if isinstance(s, FUNCTIONS)],
+        )
 
     def stores_of_self(self, nodes: list[ast.AST]) -> dict[str, dict[str, int]]:
         """How often each class sets each attribute of its self. One that's set in
@@ -262,22 +278,13 @@ class Flow(elements.Dtypes):
             self.quiet = quiet  # any of them may convert a network's weights
             for f, c in functions:
                 self.alone(f, c)
-            self.converts = self.converts or self.may_convert()
+            self.settle_conversions()
             self.results.clear()
             self.attributes.clear()
         self.top = {}
+        self.changed = {}
         self.block(self.tree.body, self.top)
         return [self.found[line] for line in sorted(self.found)]
-
-    def conversion(self, e: ast.Call, of: Kind | None) -> None:
-        """Notes what x is in x.double(), for each call that's followed."""
-        array = of is not None and of.tag == ARRAY
-        self.conversions.setdefault(e, {}).setdefault(bool(self.called), set()).add(array)
-
-    def may_convert(self) -> bool:
-        """Whether some x.double() may be of a network. In a function that's called,
-        what it's given says."""
-        return any(False in by.get(True, by.get(False)) for by in self.conversions.values())
 
     # ---- what's reported ----
 
@@ -300,7 +307,9 @@ class Flow(elements.Dtypes):
             env[first] = None if "classmethod" in decorators(f) else Kind(SELF, cls.name, cls)
         outer, self.function = self.function, f"{cls.name}.{f.name}" if cls else f.name
         self.returning.append(self.annotated_result(f))
+        self.context, before, self.changed = f, self.changed, {}
         self.block(f.body, env)
+        self.context, self.changed = None, before
         self.returning.pop()
         self.function = outer
 
@@ -364,9 +373,11 @@ class Flow(elements.Dtypes):
             or not decorators(f) <= PLAIN
             or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(f))
         ):
+            for x in [*call.args, *(k.value for k in call.keywords)]:
+                self.hold(self.quietly(x, env))
             return None
         given = self.arguments(f, own, call, env)
-        return returns if given is None else self.through_body(f, own, given, call.lineno)
+        return returns if given is None else self.through_body(f, own, given, call)
 
     def arguments(
         self, f: ast.FunctionDef, own: Kind | None, call: ast.Call, env: Env
@@ -411,26 +422,41 @@ class Flow(elements.Dtypes):
         return given
 
     def through_body(
-        self, f: ast.FunctionDef, own: Kind | None, given: Env, line: int
+        self, f: ast.FunctionDef, own: Kind | None, given: Env, call: ast.AST
     ) -> Kind | None:
         """What a function gives for arguments of some kinds."""
         returns = self.annotated_result(f)
         key = (f, own, tuple(sorted((x, k) for x, k in given.items() if k is not None and x)),
-               bool(self.quiet))  # fmt: skip
+               bool(self.quiet), self.state())  # fmt: skip
+        # one that makes a network gives another one for each call
+        here = (*key, *self.sites, call)
         try:
-            if key in self.results:
-                return narrower(self.results[key], returns)
+            for x in (key, here):
+                if x in self.results:
+                    if x is here:
+                        self.creates = [True] * len(self.creates)
+                    out, self.changed = self.results[x]
+                    return narrower(out, returns)
         except TypeError:
+            self.hold(own, *given.values())
             return returns
         if f in self.following or len(self.following) >= MAX_DEPTH or len(self.results) > MAX_CALLS:
+            self.hold(own, *given.values())
+            if any(n in self.conversion_calls for n in ast.walk(f)):
+                self.converts = self.converts or any(
+                    True for k in [own, *given.values()] for _ in identities(k)
+                )
             return returns
-        self.results[key] = None
+        self.results[key] = None, self.changed
         outer, self.function = (
             self.function,
             (f"{own.name.rpartition('.')[2]}.{f.name}" if own is not None else f.name),
         )
         self.following.append(f)
-        self.called.append(line)
+        self.followed.add(f)
+        self.called.append(call.lineno)
+        self.sites.append(call)
+        self.creates.append(False)
         self.returning.append(returns)
         self.failed.append(False)
         gives: list[Kind | None] = []
@@ -438,17 +464,20 @@ class Flow(elements.Dtypes):
             ends = self.block(f.body, given, gives)
         finally:
             self.called.pop()
+            self.sites.pop()
+            creates = self.creates.pop()
             self.returning.pop()
             self.failed.pop()
             self.following.pop()
             self.function = outer
-        if own is not None and own.tag == SELF:
-            return returns  # a subclass's may give something else
         if not ends:
             gives.append(None if is_empty(f) else Kind(NONE))
-        if gives:
-            self.results[key] = reduce(join, gives)
-        return narrower(self.results[key], returns)
+        out = reduce(join, gives) if gives else None
+        if own is not None and own.tag == SELF:
+            out = None  # a subclass's may give something else
+        del self.results[key]
+        self.results[here if creates else key] = out, self.changed
+        return narrower(out, returns)
 
     def annotated_as(self, e: ast.expr, what: str, x: str, k: Kind, hint: Kind) -> None:
         """Whether an array has the dtype that an annotation says, if not its size."""
@@ -475,10 +504,12 @@ class Flow(elements.Dtypes):
             if self.once() and isinstance(s, ast.If) and leaves(s):
                 # what's after it may not run for this call
                 self.quiet += 1
+                self.uncertain += 1
                 try:
                     return self.block(stmts[i + 1 :], env, gives)
                 finally:
                     self.quiet -= 1
+                    self.uncertain -= 1
         return False
 
     def statement(self, s: ast.stmt, env: Env, gives: list | None) -> bool:
@@ -528,9 +559,46 @@ class Flow(elements.Dtypes):
         elif isinstance(s, ast.ClassDef):
             env[s.name] = Kind(CLASS, s.name, s) if self.classes.get(s.name) is s else None
         elif not isinstance(s, (ast.Pass, ast.Global, ast.Nonlocal)):
-            # try, match, del
+            if isinstance(s, ast.Try):
+                return self.tried(s, env, gives)
+            # match, del, try with except*
             self.unsure([s], env, gives)
         return False
+
+    def tried(self, s: ast.Try, env: Env, gives: list | None) -> bool:
+        """What's wrong in a try is reported if its handlers don't catch it."""
+        if not s.handlers:
+            return self.block([*s.body, *s.orelse], env, gives) or self.block(
+                s.finalbody, env, gives
+            )
+        sees = all(reraises(h) or caught(h) <= UNRELATED for h in s.handlers)
+        before, after = dict(env), dict(env)
+        # any part of it may have run when it's left
+        changed = self.changed
+        self.quiet += not sees
+        try:
+            ends = self.block([*s.body, *s.orelse], after, gives if sees else [])
+        finally:
+            self.quiet -= not sees
+        before.update(dict.fromkeys(bindings(s.body)))
+        ways = [] if ends else [after]
+        converted = [] if ends else [self.changed]
+        self.either(
+            changed, self.changed, {x: union(elements.DEFAULT, to) for x, to in self.by.items()}
+        )
+        caught_with = self.changed
+        for h in s.handlers:
+            handled, self.changed = dict(before), caught_with
+            if not self.block(h.body, handled, gives if sees else []):
+                ways.append(handled)
+                converted.append(self.changed)
+        self.either(*converted or [caught_with])
+        if not sees:
+            self.unsure([s], env, gives)
+            return self.block(s.finalbody, env, gives)
+        for x in {x for way in ways for x in way}:
+            env[x] = reduce(join, [way.get(x) for way in ways])
+        return self.block(s.finalbody, env, gives) or not ways
 
     def unsure(self, stmts: list[ast.stmt], env: Env, gives: list | None) -> None:
         """Statements that may stop anywhere."""
@@ -577,15 +645,20 @@ class Flow(elements.Dtypes):
     def branches(self, s: ast.If, env: Env, gives: list | None) -> bool:
         self.kind(s.test, env)
         self.asked(s.test, env)
-        if ast.unparse(s.test) in ("TYPE_CHECKING", "typing.TYPE_CHECKING"):
+        if ast.unparse(s.test) in ("TYPE_CHECKING", "typing.TYPE_CHECKING", IS_MAIN):
             return self.block(s.body, env, gives)
         one, other = dict(env), dict(env)
         self.quiet += self.once()
+        before = self.changed
         try:
             ends = self.block(s.body, one, gives)
+            after, self.changed = self.changed, before
             ends_other = self.block(s.orelse, other, gives)
         finally:
             self.quiet -= self.once()
+        # what a function has done when it returns there counts for its caller
+        if not (ends and s.body and isinstance(s.body[-1], ast.Raise)):
+            self.either(after, self.changed)
         for x in {*one, *other}:
             a, b = one.get(x), other.get(x)
             env[x] = b if ends else a if ends_other else join(a, b)
@@ -615,10 +688,12 @@ class Flow(elements.Dtypes):
             if self.loops <= 2:
                 # the first time, of which most is known
                 self.firsts += 1
+                before = self.changed
                 try:
                     once(dict(env), [])
                 finally:
                     self.firsts -= 1
+                self.either(before, self.changed)
             if jumps or self.loops > 4:
                 env.update(dict.fromkeys(bindings([s])))
             self.settle(bindings([s]), env, once)
@@ -654,16 +729,16 @@ class Flow(elements.Dtypes):
                 self.wrong(e, f"{show(e)} is {over.said()}, so it can't be looped over")
             return None
         if over.name == "torch.nn.ModuleList" and over.of:
-            return over.of[0]
+            return part_of(over, over.of[0])
         if over.tag == OBJECT:
-            return self.items_of(over, e.lineno)
+            return self.items_of(over, e)
         if over.tag == TUPLE and over.of:
             return reduce(join, over.of)
         return {ARRAY: Kind(ARRAY, of=over.of), SHAPE: Kind(NUMBER), STRING: Kind(STRING)}.get(
             over.tag
         )
 
-    def items_of(self, data: Kind | None, line: int) -> Kind | None:
+    def items_of(self, data: Kind | None, e: ast.AST) -> Kind | None:
         """What each item of a dataset is, or each batch of a DataLoader's."""
         if data is None or data.tag != OBJECT:
             return None
@@ -674,7 +749,7 @@ class Flow(elements.Dtypes):
             return None
         given: Env = dict.fromkeys(bindings(f.body))
         given.update(zip((a.arg for a in f.args.args), (data, Kind(NUMBER))))
-        return self.through_body(f, data, given, line)
+        return self.through_body(f, data, given, e)
 
     def each(self, target: ast.expr, e: ast.expr, item: Kind | None, env: Env) -> None:
         """Assigns a loop's target."""
@@ -725,6 +800,7 @@ class Flow(elements.Dtypes):
                 self.assign(x, k, None, env)
         elif isinstance(t, (ast.Attribute, ast.Subscript)):
             base = self.kind(t.value, env)
+            self.hold(value, base)
             if isinstance(t, ast.Subscript):
                 self.kind(t.slice, env)
                 if base is not None and base.tag in (MODULE, FUNCTION, CLASS, NUMBER, STRING):
@@ -787,10 +863,12 @@ class Flow(elements.Dtypes):
     def quietly(self, e: ast.expr, env: Env) -> Kind | None:
         """What e is, where what's wrong in it is reported elsewhere."""
         self.quiet += 1
+        changed = self.changed  # it has been gone through, so it converts nothing more
         try:
             return self.kind(e, env)
         finally:
             self.quiet -= 1
+            self.changed = changed
 
     def kind(self, e: ast.expr, env: Env) -> Kind | None:
         """What e is, after going through its parts."""
@@ -805,6 +883,7 @@ class Flow(elements.Dtypes):
         if isinstance(e, (ast.Tuple, ast.List)):
             items = [self.kind(x, env) for x in e.elts]
             if isinstance(e, ast.List):
+                self.hold(*items)
                 return Kind(LIST)
             starred = any(isinstance(x, ast.Starred) for x in e.elts)
             return None if starred else Kind(TUPLE, of=tuple(items))
@@ -847,21 +926,25 @@ class Flow(elements.Dtypes):
             return None
         if isinstance(e, ast.BoolOp):
             inner = dict(env)
+            self.uncertain += 1
             for x in e.values:
-                self.kind(x, inner)
+                self.hold(self.kind(x, inner))
                 self.asked(x, inner)
                 if self.once():
                     break  # the others may not run
+            self.uncertain -= 1
             return None
         if isinstance(e, ast.IfExp):
             self.kind(e.test, env)
             inner = dict(env)
             self.asked(e.test, inner)
             self.quiet += self.once()
+            self.uncertain += 1
             try:
                 a, b = self.kind(e.body, inner), self.kind(e.orelse, inner)
             finally:
                 self.quiet -= self.once()
+                self.uncertain -= 1
             return join(a, b)
         if isinstance(e, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
             self.comprehension(e, env)
@@ -878,7 +961,7 @@ class Flow(elements.Dtypes):
         if not isinstance(e, ast.Lambda):
             for x in ast.iter_child_nodes(e):
                 if isinstance(x, ast.expr):
-                    self.kind(x, env)
+                    self.hold(self.kind(x, env))
         return None
 
     def comprehension(self, e: ast.expr, env: Env) -> Kind | None:
@@ -893,11 +976,13 @@ class Flow(elements.Dtypes):
                 self.asked(test, inner)
         some = self.once() and any(g.ifs for g in e.generators)
         self.quiet += some
+        self.loops += 1
         try:
             parts = [e.key, e.value] if isinstance(e, ast.DictComp) else [e.elt]
             return [self.kind(x, inner) for x in parts][-1]
         finally:
             self.quiet -= some
+            self.loops -= 1
 
     def name(self, x: str, env: Env) -> Kind | None:
         if x in env:
@@ -918,7 +1003,7 @@ class Flow(elements.Dtypes):
         if of.tag == MODULE:
             return self.of_library(of.name, x, e)
         if of.tag in (NETWORK, SELF, OBJECT) and of.node is not None and x in self.stored:
-            return self.of_self(of, x)
+            return part_of(of, self.of_self(of, x))
         if x in self.stored or x in self.named or self.sets_any:
             return None
         if of.tag == ARRAY:
@@ -1114,9 +1199,10 @@ class Flow(elements.Dtypes):
                         self.refuse(e, part, k.of, "an index has ints or bools")
             return of
         if of.name == "torch.nn.ModuleList" and of.of:
-            return of.of[0] if index is not None and index.tag == NUMBER else None
+            one = index is not None and index.tag == NUMBER
+            return part_of(of, of.of[0]) if one else None
         if of.tag == OBJECT and index is not None and index.tag == NUMBER:
-            return None if of.name.endswith("DataLoader") else self.items_of(of, e.lineno)
+            return None if of.name.endswith("DataLoader") else self.items_of(of, e)
         if of.tag == SHAPE and not isinstance(e.slice, ast.Slice):
             return Kind(NUMBER) if index is not None and index.tag == NUMBER else None
         if of.tag in (STRING, LIST, TUPLE) and isinstance(e.slice, ast.Tuple):
@@ -1165,20 +1251,19 @@ class Flow(elements.Dtypes):
         given = [self.kind(a, env) for a in values]
         for k in e.keywords:
             self.kind(k.value, env)
-        if last(e.func) in ("double", "half", "bfloat16", "to", "type"):
-            of = self.quietly(e.func.value, env) if isinstance(e.func, ast.Attribute) else None
-            dtyped = last(e.func) not in ("to", "type") or any(
-                k is None and "device" not in (last(a) or "") or k == Kind(OBJECT, "torch.dtype")
-                or k is not None and k.tag == OBJECT and k.name == "torch.dtype"
-                for a, k in zip(values, given)
-            ) or any(k.arg == "dtype" for k in e.keywords)  # fmt: skip
-            if dtyped and (f is None or f.node is None):
-                self.conversion(e, of)
+        if last(e.func) in CONVERTS | {"float"} and isinstance(e.func, ast.Attribute):
+            self.converting(e, f, values, given, env)
         if f is None and last(e.func) in ("long", "int", "bool", "byte", "short"):
             # which networks don't have, so it's an array whatever else is known
             if isinstance(e.func, ast.Attribute) and not given and not e.keywords:
                 if self.quietly(e.func.value, env) is None and last(e.func) not in self.methods:
                     return Kind(ARRAY, of=frozenset({elements.CONVERTS[last(e.func)]}))
+        followed = f is not None and (f.tag == NETWORK or f.tag == FUNCTION and f.node is not None)
+        if not followed:
+            keywords = [self.quietly(k.value, env) for k in e.keywords]
+            self.hold(*given, *keywords)
+            if f is None and any(x in (last(e.func) or "").lower() for x in MAY_CONVERT):
+                self.lose(*given, *keywords)
         if f is None:
             return self.of_method(e, env)
         if not self.can(f, "call"):
@@ -1201,6 +1286,32 @@ class Flow(elements.Dtypes):
                 return None
             return Kind(NUMBER) if use == "len" else None
         return self.library_call(f.name, e, env)
+
+    def converting(self, e: ast.Call, f: Kind | None, values, given, env: Env) -> None:
+        """Notes what x.half() or x.to(...) converts, if it's a network."""
+        name, own = e.func.attr, self.quietly(e.func.value, env)
+        if own is not None and own.tag == NETWORK and name not in self.methods:
+            to: Any = elements.CONVERTS.get(name)
+            if to is None:
+                named = {k.arg: k.value for k in e.keywords}
+                to = self.converted(SAME, e, list(e.args), named, env)
+            else:
+                to = frozenset({to})
+            self.converted_network(e, own, to)
+            self.conversion(e, True)
+            return
+        if f is not None and f.node is not None:
+            return
+        dtyped = name not in ("to", "type") or any(k.arg in ("dtype", "other") for k in e.keywords)
+        for a, k in zip(values, given):
+            if k is None:
+                dtyped |= "device" not in (last(a) or "")
+            else:
+                dtyped |= k.tag == ARRAY or k.tag == OBJECT and k.name == "torch.dtype"
+        if dtyped:
+            self.conversion(e, own is not None and own.tag == ARRAY)
+        else:
+            self.conversion(e, True)
 
     def of_method(self, e: ast.Call, env: Env) -> Kind | None:
         """A call of a method of one of the file's networks."""
@@ -1232,7 +1343,7 @@ class Flow(elements.Dtypes):
         if f.name == "torch.nn.Sequential" and f.of and any(p and p.node for p in f.of):
             x = self.kind(e.args[0], env) if len(e.args) == 1 and not e.keywords else None
             for part in f.of:
-                x = self.applied(part, x, e)
+                x = self.applied(part_of(f, part), x, e)
             return x
         if "MaxPool" in f.name:
             return None  # return_indices gives two
@@ -1244,7 +1355,7 @@ class Flow(elements.Dtypes):
             name = {"M": "mse_loss", "L": "l1_loss", "S": "smooth_l1_loss"}[f.name[9]]
             loss = self.loss(e, name, e.args, [x, self.quietly(e.args[1], env)])
             return Kind(ARRAY, of=loss)
-        why, gives = self.through(f, x.of)
+        why, gives = self.through(f, x.of, self.weights_of(f))
         if why is not None:
             self.refuse(e, e.args[0], x.of, why)
         want = elements.NETWORKS_WANT.get(f.name)
@@ -1261,7 +1372,7 @@ class Flow(elements.Dtypes):
         if net is None or net.tag != NETWORK or x is None or x.tag != ARRAY:
             return None
         if net.node is None:
-            why, gives = self.through(net, x.of)
+            why, gives = self.through(net, x.of, self.weights_of(net))
             if why is not None:
                 self.refuse(e, e.func, x.of, why)
             return Kind(ARRAY, of=gives)
@@ -1271,7 +1382,7 @@ class Flow(elements.Dtypes):
         given: Env = dict.fromkeys([*bindings(f.body), *(a.arg for a in parameters(f))])
         given.update((y, self.quietly(d, {})) for y, d in defaults(f))
         given[f.args.args[0].arg], given[f.args.args[1].arg] = net, x
-        return self.through_body(f, net, given, e.lineno)
+        return self.through_body(f, net, given, e)
 
     def made(
         self, f: Kind, e: ast.Call, given: list[Kind | None], starred: bool, env: Env
@@ -1282,6 +1393,7 @@ class Flow(elements.Dtypes):
             if chain is None:
                 if self.classes_of(f.node) is None:
                     return None
+                self.hold(*given)
                 return Kind(OBJECT, f.name, f.node, self.given_to(f, e, env))
             for m in (m for c in chain[0] for m in c.body):
                 if getattr(m, "name", None) == "__init__" and isinstance(m, ast.FunctionDef):
@@ -1291,16 +1403,15 @@ class Flow(elements.Dtypes):
                     if why is not None:
                         self.wrong(e, f"{show(e)}: {why}")
                     break
-            return Kind(NETWORK, f.name, f.node, self.given_to(f, e, env))
+            of = self.given_to(f, e, env)
+            return self.new_network(Kind(NETWORK, f.name, f.node, of), e, given, env)
         if f.name in self.names.networks:
             self.library_call(f"{f.name}.__init__", e, env)
-            if any(k.arg in ("dtype", None) for k in e.keywords):
-                self.converts = True
             parts = f.name == "torch.nn.Sequential" and not starred and not e.keywords
             of = tuple(given) if parts else None
             if f.name == "torch.nn.ModuleList" and len(e.args) == 1:
                 of = self.all_alike(e.args[0], env)
-            return Kind(NETWORK, f.name, of=of)
+            return self.new_network(Kind(NETWORK, f.name, of=of), e, given, env)
         if f.name in self.names.objects:
             of = None
             if f.name.endswith(".DataLoader"):
@@ -1309,7 +1420,7 @@ class Flow(elements.Dtypes):
                 data = given[0] if given and not starred else None
                 if plain and data is not None:
                     # a batch of numbers is an array, and one of tuples a list
-                    batch = self.items_of(data, e.lineno)
+                    batch = self.items_of(data, e)
                     if batch is not None and batch.tag == ARRAY:
                         of = batch
                     elif batch is not None and batch.tag == TUPLE:
@@ -1327,7 +1438,7 @@ class Flow(elements.Dtypes):
                         break
                 of = None if items is None else Kind(TUPLE, "item", of=tuple(items))
             if f.name.endswith(".Subset") and given and not starred:
-                of = self.items_of(given[0], e.lineno)
+                of = self.items_of(given[0], e)
             return Kind(OBJECT, f.name, of=of)
         if f.name in ("int", "float", "bool"):
             return Kind(NUMBER)
@@ -1345,6 +1456,29 @@ class Flow(elements.Dtypes):
                     self.wrong(e, f"{show(a)} is {k.said()}, which can't be looped over")
                     break
         return None
+
+    def new_network(self, net: Kind, e: ast.Call, given: list[Kind | None], env: Env) -> Kind:
+        net = replace(net, made=self.identity(e))
+        given = [*given, *(self.quietly(k.value, env) for k in e.keywords)]
+        self.hold(*given)
+        plain = (NUMBER, STRING, ARRAY, SHAPE, NONE, CLASS, FUNCTION)
+        exprs = [*e.args, *(k.value for k in e.keywords)]
+        # one that's given others may have them, unless they're made right there
+        if any(
+            (k is None or k.tag not in plain and k.name != "torch.dtype")
+            and not isinstance(x, ast.Call)
+            for x, k in zip(exprs, given)
+        ):
+            self.hold(net)
+        if net.node is None:
+            dtypes = [k for k in e.keywords if k.arg in ("dtype", None)]
+            if dtypes:
+                to = self.dtype(dtypes[0].value, env) if dtypes[0].arg else None
+                if to is None or net.made is None or e in self.in_classes:
+                    self.converts = True
+                else:
+                    self.set_weights(net.made, to, True)
+        return net
 
     def given_to(self, f: Kind, e: ast.Call, env: Env) -> tuple | None:
         """The arrays that an object is made with, by the constructor's names."""
@@ -1388,7 +1522,7 @@ class Flow(elements.Dtypes):
             return Kind(NUMBER)
         if q == "torch.utils.data.random_split" and len(e.args) > 1:
             parts = e.args[1].elts if isinstance(e.args[1], (ast.List, ast.Tuple)) else []
-            of = self.items_of(self.quietly(e.args[0], env), e.lineno)
+            of = self.items_of(self.quietly(e.args[0], env), e)
             if parts and not any(isinstance(x, ast.Starred) for x in parts):
                 part = Kind(OBJECT, "torch.utils.data.Subset", of=of)
                 return Kind(TUPLE, "parts", of=(part,) * len(parts))
@@ -1575,6 +1709,18 @@ def defaults(f: ast.FunctionDef) -> list[tuple[str, ast.expr]]:
 
 def decorators(f: ast.FunctionDef) -> set[str]:
     return {last(d.func if isinstance(d, ast.Call) else d) or "?" for d in f.decorator_list}
+
+
+def reraises(h: ast.ExceptHandler) -> bool:
+    return isinstance(h.body[-1], ast.Raise)
+
+
+def caught(h: ast.ExceptHandler) -> set[str]:
+    """The names of the exceptions that a handler is for."""
+    if h.type is None:
+        return {"BaseException"}
+    types = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
+    return {last(t) or "?" for t in types}
 
 
 def leaves(s: ast.If) -> bool:

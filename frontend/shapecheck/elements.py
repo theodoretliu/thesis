@@ -217,7 +217,6 @@ class Dtypes:
 
     default: Elements = DEFAULT  # what torch.zeros gives. None if the file sets it
     mixed = False  # whether the file uses autocast, which converts what it's given
-    converts = False  # whether it may convert a network's weights
 
     def refuse(self, e, x, of: frozenset, what: str) -> None:
         self.wrong(e, f"{what}, and {self.shown(x)} is an array of {said(of)}")
@@ -472,15 +471,15 @@ class Dtypes:
 
     # ---- networks ----
 
-    def through(self, net, x: Elements) -> tuple[str | None, Elements]:
+    def through(self, net, x: Elements, weights: Elements) -> tuple[str | None, Elements]:
         """What a network of torch.nn refuses about an input of some dtypes, if
-        it does, and the dtypes of what it gives."""
+        it does, and the dtypes of what it gives. weights has those of its own."""
         short = net.name.rpartition(".")[2]
         if short == "Sequential":
             for part in net.of or ():
                 if part is None or part.tag != "network" or part.node is not None:
                     return None, None
-                why, x = self.through(part, x)
+                why, x = self.through(part, x, weights)
                 if why is not None:
                     return why, None
             return None, x if net.of else None
@@ -490,7 +489,7 @@ class Dtypes:
             right = NETWORKS_WANT[net.name][2]
             if x is not None and not x & right:
                 return f"an `{short}` takes int64", None
-            return None, None if self.converts or self.mixed else self.default
+            return None, weights
         if short in SAME_AS:
             q = f"torch.nn.functional.{SAME_AS[short]}"
             works, out = self.table.gives(q, x)
@@ -500,9 +499,10 @@ class Dtypes:
             article = "an" if short[:2] in ("LS", "RN", "RM") else "a"
             if not x & (FLOATS | COMPLEX):
                 return f"{article} `{short}` takes floats", None
-            known = self.default == DEFAULT and not (self.converts or self.mixed)
-            if short in WEIGHTED and known and not x & (DEFAULT | COMPLEX):
-                return f"the weights of {article} `{short}` are float32", None
+            if short in WEIGHTED and weights is not None:
+                if not x & (weights | COMPLEX):
+                    return f"the weights of {article} `{short}` are {said(weights)}", None
+                return None, x & weights or x
             return None, x
         return None, None
 
