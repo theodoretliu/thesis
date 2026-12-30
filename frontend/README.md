@@ -197,6 +197,10 @@ can't work for what a name holds, like `view` of an `nn.Linear`, and names that 
 `torch.view`. Those are always errors. The names are in `stubs/names.json`, which `scripts/names.py` writes from the
 installed PyTorch and NumPy. See [docs/62-kinds.md](../docs/62-kinds.md).
 
+It also keeps which dtypes each array may have (`elements.py`), and an operation that PyTorch refuses for all of them
+is an error, like `mean` of an array of bools, or float64 given to an `nn.Linear`. What each function takes and gives
+is in `stubs/names.json` too: `names.py` calls them to find out. See [docs/63-dtypes.md](../docs/63-dtypes.md).
+
 ## Optional parameters
 
 An `Optional[T]` parameter (or `Union[T, None]`, `T | None`) is `None` or a `T` at each call, and the

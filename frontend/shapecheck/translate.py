@@ -900,6 +900,7 @@ class Translator(Dtypes, Batches, Values):
         self.following: list[list[ast.stmt]] = []
         self.skipped: dict[tuple[int, int], tuple[ast.stmt, str]] | None = None
         self.misuses: dict[int, kinds.Misuse] = {}  # by line (see kinds.py)
+        self.probabilities: set[tuple[int, int]] = set()  # cross_entropy's calls with them
         self.unknown: dict[str, int] = {}
         self.without: dict[int, str | None] = {}  # see translate
         self.top_level = False  # whether any of it is checked
@@ -5282,6 +5283,11 @@ class Translator(Dtypes, Batches, Values):
         inst = self.instance(f)
         if inst is None and isinstance(f, ast.Call):
             inst = self.module_value(f, ast.unparse(f.func))  # nn.Linear(3, 4)(x)
+        likely = (e.lineno, e.col_offset) in self.probabilities and self.of_probabilities(
+            inst, args, keywords, e
+        )
+        if likely:
+            return likely
         if inst is not None:
             return self.method_call(inst, "forward", args, keywords, e)
         inst = self.instance(f.value) if isinstance(f, ast.Attribute) else None
@@ -5317,6 +5323,8 @@ class Translator(Dtypes, Batches, Values):
             t = self.from_data(args, keywords, e)
             if t is not None:
                 return t
+        if q == "torch.arange" and len(args) == 3 and any(self.is_float(x) for x in args):
+            return self.helper("arange_floats", q, [self.term(x) for x in args], e)
         if q in patterns.FUNCTIONS:
             return self.pattern_call(q, e)
         grid = self.grid(e)
@@ -5414,6 +5422,23 @@ class Translator(Dtypes, Batches, Values):
                 return ir.Opaque(self.text(e), None, t)  # an int, which isn't known
             return t
         raise FrontendError(f"unsupported call `{ast.unparse(e)}`", e)
+
+    def of_probabilities(
+        self, inst: Instance | None, args: list[Arg], keywords: dict[str, ast.expr], e: ast.Call
+    ) -> Json | None:
+        """cross_entropy whose target has the probability of each class, so it has
+        the input's shape."""
+        given = {**dict(zip(("input", "target"), args)), **keywords}
+        reduction = given.pop("reduction", None)
+        each = isinstance(reduction, ast.Constant) and reduction.value == "none"
+        smooth = given.pop("label_smoothing", None)
+        if smooth is not None:
+            self.term(smooth)
+        if given.keys() != {"input", "target"} or len(args) > 2:
+            return None  # the classes have weights
+        shown = "torch.nn.functional.cross_entropy" if inst is None else ast.unparse(e.func)
+        name = "cross_entropy_each" if each else "cross_entropy_floats"
+        return self.helper(name, shown, [self.term(given["input"]), self.term(given["target"])], e)
 
     def is_float(self, e: ast.expr) -> bool:
         """Whether arithmetic on numbers is written so that it's a float."""
@@ -6899,5 +6924,6 @@ def translate(
     except SyntaxError as e:
         t.errors.append(Error(e.lineno or 1, None, f"syntax error: {e.msg}"))
         return {"env": [], "functions": []}, t
-    t.misuses = {m.line: m for m in kinds.find(tree, stubs)}  # translating changes the tree
+    misuses, t.probabilities = kinds.find(tree, stubs)  # translating changes the tree
+    t.misuses = {m.line: m for m in misuses}
     return t.translate(tree), t

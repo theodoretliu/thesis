@@ -63,6 +63,56 @@ def members(name):
     return {k: " ".join(sorted(v)) for k, v in out.items() if v}
 
 
+# what one array is given to, with an index or a dim if there must be one
+CALLS = [lambda f, x: f(x), lambda f, x: f(x, 1), lambda f, x: f(x, dim=1), lambda f, x: f(x, x)]
+TRIED = [torch.bool, torch.int32, torch.int64, torch.float32, torch.float64]
+# what's left out of the dtypes: what works on a GPU, or changes with a setting
+UNSURE = ["histc", "histogram", "histogramdd", "nextafter", "dropout", "alpha_dropout", "lobpcg"]
+UNSURE += ["feature_alpha_dropout", "dropout1d", "dropout2d", "dropout3d", "cross_entropy"]
+UNSURE += ["normal", "poisson", "bernoulli", "exit"]
+STATE = "set_ save load seed from_file share cuda compile import fork threads register storage"
+STATE += " backward resize vmap typename get_ is_"
+
+
+def dtypes():
+    """What each function of one array gives for each dtype, by calling it: a
+    letter for each that's tried, with ! for an error (see shapecheck/elements.py)."""
+    letters = dict(zip(TRIED, "bilfd"))
+    rows = {}
+    for prefix, owner in [
+        ("torch", torch),
+        ("torch.Tensor", torch.Tensor),
+        ("torch.nn.functional", torch.nn.functional),
+        ("torch.linalg", torch.linalg),
+    ]:
+        for n in public(dir(owner)):
+            f = getattr(owner, n)
+            if not callable(f) or isinstance(f, type) or n.endswith("_"):
+                continue
+            if n in UNSURE or any(s in n for s in STATE.split()):
+                continue
+            for call in CALLS:
+                row = ""
+                for d in TRIED:
+                    try:
+                        out = call(f, (torch.rand(4, 4) * 3 + 1).to(d))
+                    except Exception as e:
+                        # a kernel that's missing here may be there on a GPU. what's
+                        # defined for no ints is defined for floats only
+                        row += "?" if "not implemented for" in str(e) and d == torch.bool else "!"
+                        if "pool" in n and row[-1] == "!":
+                            row = row[:-1] + "?"
+                        continue
+                    row += letters.get(out.dtype, "?") if isinstance(out, torch.Tensor) else "x"
+                if row.startswith("?!!"):
+                    row = "!" + row[1:]
+                if row[3] in "!x":
+                    continue
+                rows.setdefault(row, []).append(f"{prefix}.{n}")
+                break
+    return {row: " ".join(sorted(fs)) for row, fs in rows.items() if set(row) != {"?"}}
+
+
 def set_by(cls):
     """The attributes of self that a class's methods assign or register."""
     out = set()
@@ -116,6 +166,7 @@ def main():
             "method": " ".join(sorted(methods)),
             "value": " ".join(sorted(set(tensor) - methods)),
         },
+        "dtypes": dtypes(),
         "network": " ".join(module),
         "networks": networks,
         "objects": {**objects, **optimizers},

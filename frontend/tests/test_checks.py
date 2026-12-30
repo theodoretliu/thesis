@@ -4302,7 +4302,7 @@ class Unsound(Checks):
         for call, message in [
             ("x.reshape()", "`shape` needs a size, or `()` for none"),
             ("torch.zeros()", "`size` needs a size, or `()` for none"),
-            ("F.cross_entropy(torch.zeros(2, 0), torch.zeros(2))", "c = 0 >= 1"),
+            ("F.cross_entropy(torch.zeros(2, 0), torch.zeros(2).long())", "c = 0 >= 1"),
         ]:
             with self.subTest(call):
                 self.rejects(f'def f(x: Float[Tensor, ""]) -> None:\n    y = {call}\n', message)
@@ -5171,8 +5171,9 @@ class Training(Checks):
         ]:  # fmt: skip
             for right in [True, False]:
                 with self.subTest(loss, right=right):
+                    of = "Float" if "BCE" in loss else "Int"
                     self.check(f"""
-                        def f(x: Float[Tensor, "{a}"], y: Int[Tensor, "{b}"]) -> Float[Tensor, ""]:
+                        def f(x: Float[Tensor, "{a}"], y: {of}[Tensor, "{b}"]) -> Float[Tensor, ""]:
                             return {loss}(x, y{"" if right else "[1:]"})
                     """, right)  # fmt: skip
 
@@ -5428,6 +5429,113 @@ class Kinds(Checks):
                     pass
         """)
         self.assertEqual(r.errors, [])
+
+
+class ArrayDtypes(Checks):
+    """What an array's elements are, and what PyTorch refuses (see elements.py)."""
+
+    START = """
+        net, emb = nn.Linear(8, 3), nn.Embedding(9, 8)
+        x = torch.randn(4, 8)
+        y = torch.randint(0, 3, (4,))
+        mask = x > 0
+        ids = torch.arange(4)
+        d = x.double()
+    """
+
+    def after(self, code: str) -> Report:
+        return report(textwrap.dedent(self.START) + "\n".join(code.split("; ")) + "\n")
+
+    # each of these was run in PyTorch
+    def test_refused(self):
+        for code, message in [
+            ("y.mean()", "`mean` takes an array of floats, and `y` is an array of int64"),
+            ("(net(x).argmax(1) == y).mean()", "is an array of bools"),
+            ("F.softmax(y, dim=0)", "`softmax` takes an array of floats"),
+            ("nn.GELU()(ids)", "a `GELU` takes an array of floats"),
+            ("torch.relu(mask)", "`relu` takes an array of ints or floats"),
+            ("ids.std()", "`std` takes an array of floats"),
+            ("torch.linalg.norm(ids)", "`norm` takes an array of floats"),
+            ("net(ids[None].expand(8, 4).T)", "a `Linear` takes floats"),
+            ("net(d)", "the weights of a `Linear` are float32, and `d` is an array of float64"),
+            ("nn.Sequential(net, nn.ReLU())(d)", "the weights of a `Linear` are float32"),
+            ("emb(x)", "an `Embedding` takes int64, and `x` is an array of float32"),
+            ("v, i = x.topk(2); emb(v)", "an `Embedding` takes int64"),
+            ("x @ d.T", "`@` takes arrays of one dtype: `x` is an array of float32"),
+            ("torch.matmul(x, d.T)", "`matmul` takes arrays of one dtype"),
+            ("torch.einsum('ij,kj->ik', x, d)", "`einsum` takes arrays of one dtype"),
+            ("1 - mask", "`-` doesn't take bools"),
+            ("-mask", "`-` doesn't take bools"),
+            ("~x", "`~` takes bools or ints"),
+            ("mask & x", "`&` takes bools or ints, and `x` is an array of float32"),
+            ("x[y / 2]", "an index has ints or bools"),
+            ("y /= 2", "`/=` can't change `y`, an array of int64, to one of float32"),
+            ("y += 0.5", "`+=` can't change `y`"),
+            ("x.gather(1, x[:, :1])", "`gather` takes int64 for `index`"),
+            ("x.masked_fill(mask.long(), 0)", "`masked_fill` takes bools for `mask`"),
+            ("torch.where(mask.int(), x, 0.0)", "`where` takes bools for `condition`"),
+            ("F.one_hot(y.int(), 3)", "`one_hot` takes int64 for `input`"),
+            ("F.cross_entropy(net(x), y.int())", "`cross_entropy` takes int64 for `target`"),
+            ("nn.CrossEntropyLoss()(net(x), y.int())", "takes int64 for `target`"),
+            ("nn.BCEWithLogitsLoss()(x, mask.long())", "takes floats for `target`"),
+            ("F.mse_loss(ids, y)", "`mse_loss` takes floats"),
+            ("y.sum().backward()", "only floats have gradients"),
+            ("torch.zeros_like(ids).mean()", "is an array of int64"),
+            ("torch.tensor([1, 2]).mean()", "is an array of int64"),
+            ("torch.stack([y for _ in range(3)]).mean()", "is an array of int64"),
+            ("x.max(dim=1).indices.mean()", "is an array of int64"),
+            ("x.to(torch.long).mean()", "is an array of int64"),
+            ("ids.to(y).mean()", "is an array of int64"),
+        ]:
+            with self.subTest(code):
+                r = self.after(code)
+                self.assertEqual(len(r.errors), 1, r.errors)
+                self.assertIn(message, r.errors[0])
+
+    def test_right(self):
+        for code in [
+            "y.float().mean()", "emb(y // 2)", "x[mask]", "mask & (x > 1)", "(~mask).sum()",
+            "net(d.float())", "net(d.to(x))", "F.softmax(y, dim=0, dtype=torch.float32)",
+            "torch.mean(ids, dtype=torch.float32)", "torch.arange(0, 10, 2.5).mean()",
+            "(ids * 0.5).mean()", "(ids / 2).mean()", "x += ids[0]", "F.mse_loss(x[:, 0], y)",
+            "torch.where(mask, x, 0.0).mean()", "v, i = x.max(1); emb(i); v.mean()",
+            "torch.cat([ids, x[:, 0]]).mean()", "torch.eye(4)[y].mean()", "torch.sigmoid(ids).mean()",
+            "net = net.double(); net(d)", "with torch.autocast('cpu'):\n    x @ d.T",
+            "ids = ids if x.sum() > 0 else x[:, 0]; ids.mean()",
+            "ids = ids.to(torch.float if x.sum() > 0 else torch.long); ids.mean()",
+            "F.cross_entropy(net(x), F.one_hot(y, 3).float())",
+            "nn.CrossEntropyLoss()(net(x), net(x).softmax(-1))",
+            "F.cross_entropy(net(x), net(x).softmax(-1), reduction='none').view(4)",
+        ]:  # fmt: skip
+            with self.subTest(code):
+                self.assertEqual(self.after(code).errors, [])
+        r = report(
+            "torch.set_default_dtype(torch.float64)\nnn.Linear(3, 4)(torch.ones(3).double())"
+        )
+        self.assertEqual(r.errors, [])
+
+    def test_annotations(self):
+        f = """
+            def f(x: {a}[Tensor, "n"]) -> Float[Tensor, ""]:
+                return x.mean()
+
+            def g(x: Float[Tensor, "n"], i: Int[Tensor, "n"]) -> Float[Tensor, ""]:
+                return f({x})
+        """
+        self.accepts(f.format(a="Float", x="x"))
+        self.rejects(f.format(a="Int", x="i"), "in f: `mean` takes an array of floats")
+        self.rejects(f.format(a="Float", x="i"), "`f` takes an array of floats for `x`")
+
+    def test_probabilities(self):
+        """cross_entropy with a target of floats, which has the input's shape."""
+        f = """
+            def f(x: Float[Tensor, "n c"], y: Float[Tensor, "{y}"]) -> Float[Tensor, "{out}"]:
+                assert x.shape[1] >= 1
+                return F.cross_entropy(x, y{more})
+        """
+        self.accepts(f.format(y="n c", out="", more=""), {})
+        self.accepts(f.format(y="n c", out="n", more=", reduction='none'"), {})
+        self.rejects(f.format(y="n", out="", more=""), "with a target of floats")
 
 
 class ConditionsOfArrays(Checks):
@@ -5766,7 +5874,7 @@ class TopLevel(Checks):
         for lines, message in [
             ("for x, y in DataLoader(data, 7):\n    net(x).view(7, 3)", "view"),
             ("for x, y in DataLoader(data, 7):\n    net(x).view(x.size(0), 4)", "view"),
-            ("for y, x in DataLoader(data, 7):\n    net(x)", "Net.forward"),
+            ("for y, x in DataLoader(data, 7):\n    net(x)", "`x` is one of int64"),
             ("for x, in DataLoader(data, 7):\n    net(x)", "each batch has 2 arrays, and 1"),
             ("x, y = next(iter(DataLoader(data, 7)))\nnet(x.T)", "Net.forward"),
             ("d = TensorDataset(torch.randn(9, 8), torch.randn(8))", "n = 9 = m = 8"),

@@ -48,5 +48,5 @@ The core, the IR and the proofs are the same.
 
 - Dicts, and what's in a list, have no kinds.
 - What a method of `self` gives isn't known without an annotation, since a subclass may have another.
-- What's wrong with an array's values or dtype isn't found, like `mean` of an array of bools.
+- What's wrong with an array's dtype isn't found, like `mean` of an array of bools. (It is since [63-dtypes.md](63-dtypes.md).)
 - A name that a later version of PyTorch adds is an error until `names.json` is written again.

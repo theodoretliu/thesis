@@ -94,6 +94,7 @@ methods check.
 | scripts | Token ids, positions and labels that are too large | done | [60-values.md](60-values.md) |
 | scripts | Batches taken with `range(0, n, batch_size)`, and lists of what's made of them | done | [61-batches-by-hand.md](61-batches-by-hand.md) |
 | scripts | Uses that can't work for what a name holds, and names that PyTorch doesn't have | done | [62-kinds.md](62-kinds.md) |
+| scripts | Dtypes that PyTorch refuses, such as `mean` of bools | done | [63-dtypes.md](63-dtypes.md) |
 
 ## Scorecard after steps 0–9
 

@@ -40,9 +40,8 @@ def mismatched(x: Float[Tensor, "b t d"], mask: Bool[Tensor, "t"]) -> Float[Tens
     return x[mask]
 
 
-# expect-error: in unknown, `return x[i]`
-# expect-error: an index must be an int, or an array that's known to hold ints or bools
-def unknown(x: Float[Tensor, "n d"], i: Float[Tensor, "m"]) -> Float[Tensor, "m d"]:
+# expect-error: in floats: an index has ints or bools, and `i` is an array of floats
+def floats(x: Float[Tensor, "n d"], i: Float[Tensor, "m"]) -> Float[Tensor, "m d"]:
     return x[i]
 
 
@@ -50,6 +49,6 @@ def lookup(table: Float[Tensor, "n d"], idx: Int[Tensor, "m"]) -> Float[Tensor, 
     return table[idx]
 
 
-# expect-error: in given_a_mask: `idx` takes an array of ints, and `mask` is one of bools
+# expect-error: in given_a_mask: `lookup` takes an array of ints for `idx`, and `mask` is one of bools
 def given_a_mask(x: Float[Tensor, "n d"], mask: Bool[Tensor, "n"]) -> Float[Tensor, "n d"]:
     return lookup(x, mask)

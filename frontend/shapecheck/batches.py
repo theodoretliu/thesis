@@ -42,6 +42,9 @@ BARS = {f"{m}.tqdm" for m in TQDM}
 RANGES = {f"{m}.trange" for m in TQDM}  # tqdm(range(...))
 
 SHOWN = {
+    "arange_floats": " of floats",
+    "cross_entropy_floats": " (with a target of floats, the probability of each class)",
+    "cross_entropy_each": " (with a target of floats and no reduction)",
     "data_batch": " (whose last batch may be smaller)",
     "data_batches": " of a DataLoader",
     "data_full_batches": " of a DataLoader with drop_last",

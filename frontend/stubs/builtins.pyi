@@ -148,3 +148,15 @@ def data_some(x: Shaped[Tensor, "n *A"]) -> Shaped[Tensor, "k *A"]: ...
 # a dataset class's items: how many there are may not be known
 def data_items(x: Shaped[Tensor, "*A"], n: int) -> Shaped[Tensor, "max(n,0) *A"]: ...
 def data_unknown(x: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "n *A"]: ...
+
+# a range with a float in it, whose length depends on how it's rounded
+def arange_floats(start: float, end: float, step: float) -> Shaped[Tensor, "n"]: ...
+# a target of floats has the probability of each class
+@overload
+def cross_entropy_floats(input: Shaped[Tensor, "c"], target: Shaped[Tensor, "c"]) -> Shaped[Tensor, ""]:
+    assert c >= 1
+@overload
+def cross_entropy_floats(input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor, "n c *D"]) -> Shaped[Tensor, ""]:
+    assert c >= 1
+def cross_entropy_each(input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor, "n c *D"]) -> Shaped[Tensor, "n *D"]:
+    assert c >= 1
