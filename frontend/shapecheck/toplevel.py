@@ -120,6 +120,15 @@ def stored(s: ast.AST) -> set[str]:
     return out
 
 
+def everything(tree: ast.Module) -> set[str] | None:
+    """Every name that some code in the file gives a value, or None if it can't
+    be read which."""
+    if dynamic(tree) or any(isinstance(n, ast.alias) and n.name == "*" for n in ast.walk(tree)):
+        return None
+    args = {n.arg for n in ast.walk(tree) if isinstance(n, ast.arg)}
+    return stored(tree) | args | {*dir(builtins), "__file__", "__name__", "__doc__", "__class__"}
+
+
 def is_load(n: ast.Name) -> bool:
     return isinstance(n.ctx, ast.Load)
 

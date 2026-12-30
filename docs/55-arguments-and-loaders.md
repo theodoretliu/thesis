@@ -50,6 +50,6 @@ The stubs for these are in `frontend/stubs/builtins.pyi`, so Lean confirms what'
 ## Limitations
 
 - Mistakes that need other arguments than the defaults aren't found, except under a flag.
-- Only a `TensorDataset`, or an array, is known as a dataset. What torchvision's give isn't, nor a class that the file defines, so a loop over their batches is still skipped.
+- Only a `TensorDataset`, or an array, is known as a dataset. What torchvision's give isn't, so a loop over their batches is still skipped. (Nor was a class that the file defines, until [docs/56](56-dataset-classes.md).)
 - A function without annotations, like `def train(model, loader, optimizer)`, isn't checked, and neither are calls to it.
 - `batch_sampler`, `collate_fn` and `batch_size=None` aren't supported, and nor is a loop over a dataset without a loader.

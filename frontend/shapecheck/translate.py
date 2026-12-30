@@ -57,7 +57,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Union
 
-from . import arguments, comprehensions, conditions, ir, patterns, toplevel, training
+from . import arguments, comprehensions, conditions, datasets, ir, patterns, toplevel, training
 from .batches import Batches, Data, unpacked
 from .configs import OR_STR, Building, PostInit, Unmodeled, dataclass_fields, moved, number_or_str
 from .dtypes import BOOLS, INTS, NUMBER, Dtypes, Every, Kind, clash, of_annotation
@@ -896,6 +896,9 @@ class Translator(Dtypes, Batches):
         # the attributes that the file assigns, of any object
         self.assigned_attributes: set[str] = set()
         self.unroll_errors: list[tuple[str, FrontendError]] = []  # by method
+        self.datasets: dict[str, datasets.Dataset] = {}  # the file's classes of them
+        self.own_names: set[str] = set()  # those that the function translated assigns
+        self.defined: set[str] | None = None  # the names that anything in the file defines
 
     def translate(self, tree: ast.Module) -> Json:
         # imports and configs first: a module's instance dims may come from a
@@ -916,6 +919,7 @@ class Translator(Dtypes, Batches):
             for n in ast.walk(tree)
             if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del))
         }
+        self.defined = toplevel.everything(tree)
         self.rebound(tree)
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and self.is_dataclass(node):
@@ -932,6 +936,7 @@ class Translator(Dtypes, Batches):
             self.errors.append(Error(n.lineno, toplevel.NAME, n.missing))
         if line is not None:
             self.notes.append(Error(line, None, "checked with the default of each argument"))
+        tree, self.datasets = datasets.program(tree, self.qualname)
         script = toplevel.function(tree)
         if script is not None:
             tree = copy.copy(tree)
@@ -969,7 +974,7 @@ class Translator(Dtypes, Batches):
                     x.function == name and "makes isn't known" in x.message for x in self.errors
                 ):
                     continue  # it returns a module that isn't known, which is said already
-                self.errors.append(Error(e.line or f.node.lineno, name, e.message))
+                self.problem(f, name, e)
             for v in f.variants:
                 self.owners[v.name] = name
         # constructors first: a method may assume what they assert
@@ -1349,6 +1354,15 @@ class Translator(Dtypes, Batches):
         # the same error in each variant and case is reported once
         if (line, e.message) not in reported:
             reported.add((line, e.message))
+            self.problem(f, name, e)
+
+    def problem(self, f: Function, name: str, e: FrontendError) -> None:
+        """An error in f, or if it's a dataset's method and what's wrong is only
+        that something isn't supported, a note: most read files."""
+        line = e.line or f.node.lineno
+        if f.cls is not None and f.cls.name in self.datasets and not isinstance(e, Mistake):
+            self.notes.append(Error(line, None, f"`{name}` isn't checked: {e.message}"))
+        else:
             self.errors.append(Error(line, name, e.message))
 
     def variants(self, name: str, f: Function) -> list[Variant]:
@@ -1864,6 +1878,10 @@ class Translator(Dtypes, Batches):
                 )
 
     def is_module_def(self, node: ast.ClassDef) -> bool:
+        """Whether a class's instances are modules, or datasets, which are
+        checked in the same way."""
+        if node.name in self.datasets:
+            return True
         return [self.qualname(b) for b in node.bases] == ["torch.nn.Module"] and not node.keywords
 
     def unsupported_decorator(self, fn: ast.FunctionDef, name: str, d: ast.expr) -> None:
@@ -2766,6 +2784,7 @@ class Translator(Dtypes, Batches):
         self.data = {}
         self.gone_over = training.only_gone_over(f.node)
         self.growing = appended_names(f.node.body)
+        self.own_names = {x for s in f.node.body for x in toplevel.stored(s)}
         self.after_loop = set()
         self.one_branch = set()
         self.branches = self.splits = 0
@@ -3066,7 +3085,12 @@ class Translator(Dtypes, Batches):
                 self.nones.add(name)
                 continue
             if isinstance(s, ast.Expr) and self.is_print(s.value):
-                terms = self.printed(s.value)
+                outer, self.before = self.before, []
+                try:
+                    terms = self.printed(s.value)
+                    out += self.before
+                finally:
+                    self.before = outer
                 if terms:
                     # checked for their preconditions, and otherwise unused
                     out.append(ir.At(s.lineno, self.text(s), ir.Let("(print)", ir.Tuple(terms))))
@@ -4007,6 +4031,7 @@ class Translator(Dtypes, Batches):
         In __init__, a fact about the instance dims holds for every instance,
         so it's also an ensures of the constructor, part of the class
         invariant."""
+        first: list[Json] = []  # what the tests evaluate, as a dataset's length
         lets: list[tuple[str, Json]] = []
         cs: list[Json] = []
         others: list[Json] = []
@@ -4017,18 +4042,24 @@ class Translator(Dtypes, Batches):
         )
         for test in conjuncts:
             mark = len(lets)
+            outer, self.before = self.before, []
             try:
                 cs += self.comparison(test, lambda e: self.assert_arith(e, lets))
+                first += self.before
             except (Unstated, FrontendError, BindError):
                 del lets[mark:]
+                self.before = []
                 try:
                     c = self.condition(test)
                 except (FrontendError, BindError):
                     continue
+                first += self.before
                 if not isinstance(c, bool):
                     others.append(c)
+            finally:
+                self.before = outer
         text = self.text(s)
-        out = [ir.At(s.lineno, text, ir.Let(x, t)) for x, t in lets]
+        out = first + [ir.At(s.lineno, text, ir.Let(x, t)) for x, t in lets]
         out += [ir.At(s.lineno, text, ir.Assume(c)) for c in cs]
         out += [ir.At(s.lineno, text, ir.Assert(c)) for c in others]
         if self.in_init and not self.branches:
@@ -4261,7 +4292,7 @@ class Translator(Dtypes, Batches):
                 del self.locals[target.id]
                 self.config_locals[target.id] = cfg
                 return None
-            data = self.dataset(s.value)
+            data = None if self.is_made_dataset(s.value) else self.dataset(s.value)
             if data is not None:
                 self.assign(target.id)
                 del self.locals[target.id]
@@ -4769,6 +4800,8 @@ class Translator(Dtypes, Batches):
                 raise FrontendError(f"`{e.id}` is used as a value; only calls are supported", e)
             if self.skipped is not None and e.id in self.unknown:
                 raise FrontendError(f"`{e.id}` isn't known, from line {self.unknown[e.id]}", e)
+            if self.undefined(e.id):
+                raise Mistake(f"`{e.id}` isn't defined", e)
             raise FrontendError(
                 f"`{e.id}` isn't a local variable (module-level values aren't supported)", e
             )
@@ -4818,6 +4851,9 @@ class Translator(Dtypes, Batches):
                 return self.shape_items(e.elts)  # (*x.shape[:-1], n) is a shape
             return ir.Tuple([self.term(x) for x in e.elts])
         if isinstance(e, ast.Subscript):
+            item = self.dataset_item(e)
+            if item is not None:
+                return item
             return self.subscript(e)
         if isinstance(e, (ast.ListComp, ast.GeneratorExp)):
             return self.comprehension(e)

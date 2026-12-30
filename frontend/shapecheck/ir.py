@@ -58,6 +58,14 @@ def Index(a: str, i: Idx) -> Json:
     return ["Index", a, i]
 
 
+def names(x: Json) -> set[str]:
+    """The names in dims, or in types."""
+    if not isinstance(x, list):
+        return set()
+    own = {n for n in x[1:] if isinstance(n, str)} if x and isinstance(x[0], str) else set()
+    return own.union(*map(names, x))
+
+
 # ---- types and constraints ----
 
 

@@ -162,8 +162,12 @@ class Tensor:
     @overload
     def amax(self: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[True]) -> Shaped[Tensor, "*setat(A,dim,1)"]:
         assert A[dim] >= 1
+    @overload
     def argmax(self: Shaped[Tensor, "*A"], dim: int) -> Shaped[Tensor, "*drop(A,dim)"]:
         assert A[dim] >= 1
+    @overload
+    def argmax(self: Shaped[Tensor, "*A"]) -> Shaped[Tensor, ""]:
+        assert prod(A) >= 1
     @overload
     def any(self: Shaped[Tensor, "*A"]) -> Shaped[Tensor, ""]: ...
     @overload
@@ -348,8 +352,12 @@ class Tensor:
     def index_select(self: Shaped[Tensor, "*A"], dim: int, index: Int[Tensor, "n"]) -> Shaped[Tensor, "*setat(A,dim,n)"]: ...
     def squeeze(self: Shaped[Tensor, "*A"], dim: int) -> Shaped[Tensor, "*drop(A,dim)"]:
         assert A[dim] == 1
+    @overload
     def argmin(self: Shaped[Tensor, "*A"], dim: int) -> Shaped[Tensor, "*drop(A,dim)"]:
         assert A[dim] >= 1
+    @overload
+    def argmin(self: Shaped[Tensor, "*A"]) -> Shaped[Tensor, ""]:
+        assert prod(A) >= 1
     def sort(self: Shaped[Tensor, "*A"], dim: int = -1, descending: bool = False) -> tuple[Shaped[Tensor, "*A"], Shaped[Tensor, "*A"]]:
         assert -max(rank(A), 1) <= dim and dim < max(rank(A), 1)
     def argsort(self: Shaped[Tensor, "*A"], dim: int = -1, descending: bool = False) -> Shaped[Tensor, "*A"]:
@@ -469,8 +477,12 @@ def mean(input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, ""]: ...
 def mean(input: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[False] = False) -> Shaped[Tensor, "*drop(A,dim)"]: ...
 @overload
 def mean(input: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[True]) -> Shaped[Tensor, "*setat(A,dim,1)"]: ...
+@overload
 def argmax(input: Shaped[Tensor, "*A"], dim: int) -> Shaped[Tensor, "*drop(A,dim)"]:
     assert A[dim] >= 1
+@overload
+def argmax(input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, ""]:
+    assert prod(A) >= 1
 
 # ---- reshaping ----
 

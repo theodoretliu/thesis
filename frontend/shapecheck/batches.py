@@ -19,8 +19,8 @@ import ast
 import copy
 from dataclasses import dataclass, replace
 
-from . import ir, training
-from .dtypes import NUMBER
+from . import datasets, ir, training
+from .dtypes import INTS, NUMBER, of_annotation
 from .ir import Json
 from .signatures import FrontendError, Mistake
 
@@ -91,8 +91,11 @@ class Batches:
         """The dataset or loader that e is, if it's one. A call that makes one
         is checked."""
         e = self.progress(e)
-        if isinstance(e, ast.Name):
-            return self.data.get(e.id)
+        if isinstance(e, ast.Name) and e.id in self.data:
+            return self.data[e.id]
+        items = self.class_dataset(e)
+        if items is not None:
+            return items
         if isinstance(e, ast.Attribute) and e.attr == "dataset":
             on = self.dataset(e.value)
             return None if on is None or on.size is None else Data(on.arrays, alone=on.alone)
@@ -116,6 +119,124 @@ class Batches:
                 e,
             )
         return self.loader(data, given, e)
+
+    def dataset_class(self, e: ast.expr) -> str | None:
+        """The file's dataset class that e makes an instance of."""
+        f = e.func if isinstance(e, ast.Call) else None
+        if isinstance(f, ast.Name) and f.id in self.datasets and not self.is_local(f.id):
+            return f.id
+        return None
+
+    def undefined(self, name: str) -> bool:
+        """Whether nothing has defined a name that a dataset's method reads, so
+        that it's a mistake, and not only something that isn't supported."""
+        if self.cls is None or self.cls.name not in self.datasets or self.defined is None:
+            return False
+        return name in self.own_names or name not in self.defined
+
+    def is_made_dataset(self, e: ast.expr) -> bool:
+        """Whether e makes one whose sizes are known, so that it's kept as an
+        instance, like a module."""
+        name = self.dataset_class(e)
+        return name is not None and self.has_init(name)
+
+    def has_init(self, name: str) -> bool:
+        """Whether the class's __init__ is one that calls can be checked against."""
+        fn = datasets.method(self.datasets[name].node, "__init__")
+        f = self.functions.get(f"{name}.__init__")
+        return fn is None or (f is not None and f.overload is not None)
+
+    def class_dataset(self, e: ast.expr) -> Data | None:
+        """The items of an instance of one of the file's dataset classes. A
+        loader's batches stack them, so they're all of one shape."""
+        if self.in_init:
+            return None
+        name = self.dataset_class(e)
+        if name is not None and not self.has_init(name):
+            inst = None
+        else:
+            inst = self.module_value(e, "the data") if name or isinstance(e, ast.Name) else None
+            if inst is None or inst.cls.name not in self.datasets:
+                return None
+            name = inst.cls.name
+        what, f = self.datasets[name], self.functions.get(f"{name}.__getitem__")
+        if f is None or f.overload is None or len(f.node.args.args) != 2:
+            raise FrontendError(f"what an item of `{name}` is isn't known", e)
+        sig = f.overload.sig
+        index = sig["params"][-1][0]
+        alone = sig["ret"][0] != "Tuple"
+        parts = [sig["ret"]] if alone else sig["ret"][1]
+        sizes = ir.names(parts)
+        ints = [] if inst is None else [n for n, _ in sig["params"][:-1]]
+        if sizes - set(ints) or index in sizes:
+            raise FrontendError(
+                f"the sizes of an item of `{name}` aren't known: `{ast.unparse(f.node.returns)}`", e
+            )
+        length = None
+        if inst is not None and what.length is not None:
+            length = self.instance_length(inst, what, e)
+        if length is not None:
+            # each item is one that __getitem__ can give
+            var = "i"
+            call = self.method_call(inst, "__getitem__", [("i", ir.Var(var))], {}, e)
+            shown = e.id if isinstance(e, ast.Name) else name
+            get = ir.At(
+                e.lineno, f"{shown}[i] for each i in range(len({shown}))", ir.Let("(an item)", call)
+            )
+            loop = ir.For(var, ir.Lit(0), length, [], [get])
+            self.before.append(ir.At(e.lineno, self.text(e), loop))
+        kinds = self.item_kinds(f.node.returns, alone, len(parts))
+        names = []
+        for i, part in enumerate(parts):
+            if part[0] in ("Int", "IntExpr", "Literal"):
+                part, kinds[i] = ir.Array([]), INTS
+            if part[0] == "Scalar" or part[0] != "Array":
+                raise FrontendError(
+                    f"only arrays and ints are supported in an item: `{name}`'s are "
+                    f"`{ast.unparse(f.node.returns)}`",
+                    e,
+                )
+            item = f"item {i} of `{name}`"
+            self.env[item] = [ir.signature([[n, ir.IntType()] for n in ints], part, [], [], [])]
+            t = ir.Call(item, [] if inst is None else list(inst.ints))
+            if length is None:
+                t = self.helper("data_unknown", f"`{name}`", [t], e)
+            else:
+                t = self.helper("data_items", f"`{name}`", [t, length], e)
+            names.append(self.named(f"array {i} of the data", t, e, kinds[i]))
+        return Data(tuple(names), alone=alone)
+
+    def dataset_item(self, e: ast.Subscript) -> Json | None:
+        """data[i], for an instance of one of the file's dataset classes."""
+        inst = self.instance(e.value) if isinstance(e.value, ast.Name) else None
+        if inst is None or inst.cls.name not in self.datasets:
+            return None
+        i = e.slice
+        if isinstance(i, (ast.Slice, ast.Tuple)) or isinstance(i, ast.UnaryOp):
+            raise FrontendError("a dataset is only supported with an index from 0", e)
+        return self.method_call(inst, "__getitem__", [i], {}, e)
+
+    def item_kinds(self, ann: ast.expr, alone: bool, count: int) -> list:
+        kind = of_annotation(ann)
+        if alone:
+            return [kind]
+        return list(kind) if isinstance(kind, tuple) and len(kind) == count else [None] * count
+
+    def instance_length(self, inst, what: datasets.Dataset, e: ast.expr) -> Json | None:
+        """len(e), from what its class's __len__ returns, if that's supported."""
+        if self.before is None:
+            raise FrontendError(f"a dataset can't be made here: `{ast.unparse(e)}`", e)
+        name = "(the dataset)"
+        self.module_locals[name] = inst
+        try:
+            t = self.term(datasets.replaced(what.length, what.self_name, ast.Name(name)))
+            return ir.Var(self.named("the number of items", t, e, NUMBER))
+        except Mistake:
+            raise
+        except FrontendError:
+            return None
+        finally:
+            del self.module_locals[name]
 
     def data_arguments(self, q: str, e: ast.Call) -> dict[str, ast.expr]:
         given, problem = training.arguments(CONSTRUCTORS[q], e)

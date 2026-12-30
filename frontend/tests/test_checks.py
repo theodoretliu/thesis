@@ -5644,3 +5644,94 @@ class TopLevel(Checks):
             with self.subTest(line):
                 r = self.report(code(f"for x, y in {line}:\n    net(x.T)"))
                 self.assertFalse([e for e in r.errors if "Net.forward" in e], r.errors)
+
+    BLOCKS = """
+            from torch.utils.data import DataLoader, Dataset
+
+            class Blocks(Dataset):
+                def __init__(self, data: Int[Tensor, "n"], size: int):
+                    self.data = data
+                    self.size = size
+
+                def __len__(self):
+                    return len(self.data) - self.size
+
+                def __getitem__(self, i: int) -> Tuple[Int[Tensor, "size"], Int[Tensor, "size"]]:
+                    x = self.data[i : i + self.size]
+                    return x, self.data[i + 1 : i + 1 + self.size]
+
+            class Rows(Dataset):
+                def __init__(self, x: Float[Tensor, "n d"], y: Int[Tensor, "n"]):
+                    self.x = x.float()
+                    self.y = y
+
+                def __len__(self) -> int:
+                    return len(self.y)
+
+                def __getitem__(self, i: int) -> Tuple[Float[Tensor, "d"], int]:
+                    return self.x[i], i
+
+            class Files(Dataset):
+                def __init__(self, path, train=True):
+                    self.files = open(path).readlines()
+
+                def __len__(self) -> int:
+                    return len(self.files)
+
+                def __getitem__(self, i: int) -> Float[Tensor, "8"]:
+                    return torch.load(self.files[i])
+
+            net = Net(8, 3)
+            blocks = Blocks(torch.arange(100), 8)
+            rows = Rows(torch.randn(100, 8), torch.arange(100))
+    """
+
+    def test_datasets(self):
+        def code(lines, old="", new=""):
+            head = self.BLOCKS.rstrip()
+            self.assertIn(old, head)
+            return head.replace(old, new) + "".join(f"\n            {x}" for x in lines.split("\n"))
+
+        for lines in [
+            "assert len(blocks) == 92\nassert len(rows) == 100",
+            "for x, y in DataLoader(blocks, 7):\n    assert x.shape == (x.size(0), 8)",
+            "for x, y in DataLoader(rows, 10):\n    F.cross_entropy(net(x).view(10, 3), y)",
+            "x, y = rows[3]\nnet(x.unsqueeze(0))",
+            "for x in DataLoader(Files('names'), 7):\n    net(x)",
+            "files = Files('names', train=False)\nfor x in DataLoader(files, 7):\n    net(x)",
+            "print(len(DataLoader(rows, 7)))",
+        ]:
+            with self.subTest(lines):
+                r = self.report(code(lines))
+                self.assertEqual(r.errors, [])
+                self.assertFalse([n for n in r.notes if "the top level" in n and "line" in n], r)
+        loop = "for x, y in DataLoader({}, 7):\n    pass"
+        for lines, old, new, message in [
+            ("assert len(blocks) == 93", "", "", "this assert always fails"),
+            ("for x, y in DataLoader(rows, 7):\n    net(x).view(7, 3)", "", "", "view"),
+            ("for x, y in DataLoader(rows, 7):\n    net(x.T)", "", "", "Net.forward"),
+            ("for x in DataLoader(Files('a'), 7):\n    net(x.T)", "", "", "Net.forward"),
+            ("x, y = rows[3]\nnet(x.view(2, 5))", "", "", "view"),
+            ("r = Rows(torch.randn(9, 8), torch.arange(8))", "", "", "expected x_n = 9, got 8"),
+            # the last window has no next token
+            (loop.format("blocks"), "- self.size", "- self.size + 1", "blocks[i] for each i in"),
+            (loop.format("blocks"), "- self.size", "", "blocks[i] for each i in"),
+        ]:
+            with self.subTest(lines, new=new):
+                self.fails(code(lines, old, new), message)
+        for old, new, message in [
+            ("return self.x[i], i", "return self.x, i", "in Rows.__getitem__"),
+            ("return self.x[i], i", "return self.x[i], j", "`j` isn't defined"),
+            ("return self.x[i], i", "return self.x[i + 1], i", "may be out of range"),
+            ("x = self.data[i : i", "x = self.data[x : i", "`x` isn't defined"),
+        ]:
+            with self.subTest(new):
+                r = self.report(code("", old, new))
+                self.assertEqual(len(r.errors), 1, r.errors)
+                self.assertIn(message, r.errors[0])
+
+    def test_whole_argmax(self):
+        self.accepts("""
+            def f(x: Float[Tensor, "2 3"]) -> Tuple[Int[Tensor, ""], Int[Tensor, "2"]]:
+                return x.argmax(), torch.argmax(x, 1)
+        """)

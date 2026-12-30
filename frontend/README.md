@@ -185,7 +185,8 @@ Anything else gets an explicit error, and the rest of the file is still checked.
 Code at the top level of a file is checked too. What isn't supported there is skipped, and a note says so.
 See [docs/54](../docs/54-top-level-code.md). A `main()` is checked with it, for the defaults of the script's
 arguments, and the batches of a `DataLoader` over a `TensorDataset` are known: see
-[docs/55](../docs/55-arguments-and-loaders.md).
+[docs/55](../docs/55-arguments-and-loaders.md). So are those of a `Dataset` class whose `__getitem__` declares
+shapes: see [docs/56](../docs/56-dataset-classes.md).
 
 ## Optional parameters
 
