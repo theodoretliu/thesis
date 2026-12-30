@@ -5789,6 +5789,20 @@ class TopLevel(Checks):
             lines = ["z = None", batches, f"    if {test}:", "        net(z)", "    z = x"]
             self.runs(code(*lines), ["`z` is None before the loop"])
 
+    def test_branches_that_differ(self):
+        """An `if` may give a name two shapes, if what reads it takes both."""
+        code = """
+            x = torch.randn(4)
+            for i in range(3):
+                y = torch.ones(3)
+                if x.sum() > i:
+                    y = torch.ones(3, 1)
+            {}
+        """
+        self.runs(code.format("print(x)"))
+        self.runs(code.format("y.view(3)"))
+        self.fails(code.format("(y + torch.ones(3)).view(3)"), "different shapes")
+
     def test_followed_calls(self):
         """Functions without annotations are checked where they're called."""
         f = """
@@ -5846,7 +5860,7 @@ class TopLevel(Checks):
                 self.assertNotIn("@@", str(r.errors + r.notes))
         # these aren't followed, and what they give isn't known
         for define, call, message in [
-            ("def f(x):\n    if x:\n        return 1\n    return x", "f(net)", "may return before"),
+            ("def f(x):\n    for i in range(3):\n        return i", "f(net)", "from inside a loop"),
             ("def f(x):\n    yield x", "f(net)", "it's a generator"),
             ("def f(x):\n    return f(x)", "f(net)", "it calls itself"),
             ("def f(*x):\n    return x", "f(net)", "`*` or `**` arguments"),
@@ -5855,6 +5869,50 @@ class TopLevel(Checks):
         ]:
             with self.subTest(define):
                 self.runs(code(define, call), [message] if "f(" in call else None)
+        # one that returns early, and tests of what a call gives
+        pick = (
+            "def pick(x, how='mean', y=None):\n"
+            "    if how == 'mean' and y is None:\n"
+            "        return x.mean(dim=0)\n"
+            "    elif how in ('sum', 'max'):\n"
+            "        return x.sum(dim=1)\n"
+            "    if y is not None:\n"
+            "        with torch.no_grad():\n"
+            "            return x @ y\n"
+            "    raise ValueError(how)"
+        )
+        two = "def two(x, y=None):\n    if y is None:\n        return x, None\n    return x, x @ y"
+        clip = "def clip(x):\n    if x.max() > 1:\n        return x / x.max()\n    return {}"
+        late = "def late(x, go=False):\n    if not go:\n        return\n    x.view(99)"
+        for define, right, wrong, where in [
+            (pick, "pick(x).view(8)", "pick(x).view(4)", "the top level"),
+            (pick, "pick(x, 'sum').view(4)", "pick(x, how='max').view(8)", "the top level"),
+            (pick, "pick(x, y=x.T).view(4, 4)", "pick(x, y=x)", "pick"),
+            (pick, "pick(x, y=x.T, how='')", "pick(x, 'min')", "pick"),
+            (two, "a, b = two(x)\nnet(a)", "a, b = two(x)\na.view(5)", "the top level"),
+            (two, "net(two(x)[0])", "two(x)[0].view(5)", "the top level"),
+            (two, "a, b = two(x, x.T)\nb.view(4, 4)", "a, b = two(x, x)", "two"),
+            (clip.format("x"), "net(clip(x))", "clip(x).view(5)", "the top level"),
+            (clip.format("x"), "net(clip(x))", "clip(x.sum(dim=0)).view(4)", "the top level"),
+            (late, "late(x)", "late(x, True)", "late"),
+        ]:
+            with self.subTest(define, right=right):
+                self.runs(code(define, "x = torch.randn(4, 8)\n" + right + "\nprint(3)"))
+                r = self.report(code(define, "x = torch.randn(4, 8)\n" + wrong))
+                self.assertEqual(len(r.errors), 1, r.errors)
+                self.assertIn(f"in {where}", r.errors[0])
+        # a name that the file defines after the call
+        r = self.report("""
+            def f(x):
+                if x.sum() > 0:
+                    return z
+                return x
+
+            f(torch.ones(3))
+            z = torch.ones(4)
+        """)
+        self.assertEqual(len(r.errors), 1, r.errors)
+        self.assertIn("in f: `z` isn't defined before this", r.errors[0])
         # main's own names aren't the file's
         r = self.report("""
             def show(x):

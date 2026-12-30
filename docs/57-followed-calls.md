@@ -37,7 +37,7 @@ The rule for which functions are followed: no annotation has a shape, and a para
 
 ## Limitations
 
-- A function isn't followed if it returns before its end, is a generator, takes `*` or `**` arguments, defines functions, imports, or calls itself.
+- A function isn't followed if it returns before its end (it is since [docs/59](59-early-returns.md)), is a generator, takes `*` or `**` arguments, defines functions, imports, or calls itself.
 - Only calls from the top level, or from `main`, are followed, and not those in annotated functions or in `while` and `try`.
 - What's found is about these calls. The function may still be wrong for other arguments.
 - The value that a loop leaves in a name isn't known after it. (It is since [docs/58](58-after-loops.md).)

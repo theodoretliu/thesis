@@ -90,6 +90,7 @@ methods check.
 | scripts | Classes of datasets, and the batches of their items | done | [56-dataset-classes.md](56-dataset-classes.md) |
 | scripts | Functions without annotations, checked where the top level calls them | done | [57-followed-calls.md](57-followed-calls.md) |
 | scripts | Names that are read after the loop that assigns them | done | [58-after-loops.md](58-after-loops.md) |
+| scripts | Functions without annotations that return early | done | [59-early-returns.md](59-early-returns.md) |
 
 ## Scorecard after steps 0–9
 

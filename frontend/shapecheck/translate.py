@@ -960,11 +960,17 @@ class Translator(Dtypes, Batches):
         constants = toplevel.constants(tree, counts)
         visible = toplevel.visible(tree)
         tree, local = arguments.main_inlined(toplevel.inlined(tree, constants))
-        for n in toplevel.undefined(tree):
-            message = f"`{n.id}` isn't defined before this"
-            self.errors.append(Error(n.lineno, toplevel.NAME, message))
+        undefined = {(n.lineno, n.id): toplevel.NAME for n in toplevel.undefined(tree)}
         tree, self.followed = calls.followed(tree, self.is_transparent, local, visible, counts)
-        self.errors += [Error(*x) for x in self.followed.undefined]
+        self.errors += [Error(*x) for x in self.followed.mistakes]
+        if self.followed.functions:
+            # a function may read a name that the file only defines after the call
+            for n in toplevel.undefined(tree):
+                undefined.setdefault((n.lineno, calls.unmarked(n.id)), toplevel.NAME)
+        for (line, name), where in undefined.items():
+            message = f"`{name}` isn't defined before this"
+            if not any(e.line == line and message in e.message for e in self.errors):
+                self.errors.append(Error(line, where, message))
         for name, line in self.followed.unread():
             self.notes.append(
                 Error(
@@ -3279,7 +3285,10 @@ class Translator(Dtypes, Batches):
             del self.locals[n]  # of a module that only one branch makes
         names = []
         for n in sorted(assigned):
-            if kind(a, n) != kind(b, n):
+            if kind(a, n) != kind(b, n) or (
+                # they may differ, if nothing reads it
+                self.skipped is not None and not self.read_later(n)
+            ):
                 self.forget(n)
                 self.one_branch.add(n)
             elif n in a.locals:
