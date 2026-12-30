@@ -204,7 +204,8 @@ installed PyTorch and NumPy. See [docs/62-kinds.md](../docs/62-kinds.md).
 
 It also keeps which dtypes each array may have (`elements.py`), and an operation that PyTorch refuses for all of them
 is an error, like `mean` of an array of bools, or float64 given to an `nn.Linear`. What each function takes and gives
-is in `stubs/names.json` too: `names.py` calls them to find out. See [docs/63-dtypes.md](../docs/63-dtypes.md).
+is in `stubs/names.json` too: `names.py` calls them to find out. See [docs/63-dtypes.md](../docs/63-dtypes.md). They're followed
+through attributes, datasets and calls: see [docs/66-followed-dtypes.md](../docs/66-followed-dtypes.md).
 
 ## Optional parameters
 

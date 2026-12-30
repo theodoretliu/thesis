@@ -1577,7 +1577,7 @@ class Decoding(Checks):
             (
                 """
                 def bad_data2(x: Float[Tensor, "2"]) -> Float[Tensor, "2"]:
-                    return torch.tensor([[1, 2], [3]])
+                    return torch.tensor([[1.0, 2.0], [3.0]])
                 """,
                 "have different lengths",
             ),

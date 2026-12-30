@@ -47,7 +47,9 @@ def checker_path(explicit: str | None = None) -> Path:
 def run_checker(program: ir.Json, checker: Path) -> list[dict]:
     proc = subprocess.run([str(checker)], input=json.dumps(program), capture_output=True, text=True)
     if proc.returncode not in (0, 1):
-        raise FrontendError(f"the checker failed: {proc.stderr.strip()}")
+        code = proc.returncode
+        how = f"was stopped by signal {-code}" if code < 0 else f"failed with exit code {code}"
+        raise FrontendError(f"the checker {how}: {proc.stderr.strip()}")
     return json.loads(proc.stdout)["results"]
 
 

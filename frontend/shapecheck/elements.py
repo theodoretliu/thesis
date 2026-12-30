@@ -344,14 +344,11 @@ class Dtypes:
             return self.dtype(named_args["dtype"], env)
         for a in args:
             k = self.quietly(a, env)
-            if k is None:
+            if k is None or k.tag == "string" and k.of is None:
                 if len(args) > 1 and last(e.func) == "view":
                     continue  # only sizes
-                # a device, by most names it's given
-                if type(a).__name__ == "Name" and "device" in a.id:
-                    continue
-                if type(a).__name__ == "Attribute" and "device" in a.attr:
-                    continue
+                if "device" in (last(a) or ""):
+                    continue  # a device, by most names it's given
                 return None
             if k.tag == "array":
                 return k.of
@@ -359,7 +356,7 @@ class Dtypes:
                 continue
             if k.tag == "class" or k.tag == "object" and k.name == "torch.dtype":
                 return self.dtype(a, env)
-            if k.tag == "string" and (k.of is None or "Tensor" in k.of):
+            if k.tag == "string" and "Tensor" in k.of:
                 return None
         return first
 

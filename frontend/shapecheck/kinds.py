@@ -54,6 +54,15 @@ COUNTS = {"item", "dim", "ndimension", "numel", "nelement"}
 # what gives something else than an array in some calls
 # math's functions that give a tuple, or what a method of their argument gives
 OVERLOADED = {"frexp", "modf", "prod", "sumprod", "floor", "ceil", "trunc"}
+# parts of the names of functions that set an attribute by its name
+SETTERS = ("attr", "register", "add_module", "patch")
+# methods of networks that give the network itself
+RETURNS_SELF = {"to", "cuda", "cpu", "train", "eval", "float", "double", "half", "bfloat16", "type"}
+RETURNS_SELF |= {"requires_grad_", "to_empty", "apply"}
+COLLATED = {NUMBER, STRING, SHAPE, TUPLE, LIST, NONE}  # what's something else in a batch
+LOOSE = {"batch", "item", "parts", "result"}  # names of tuples whose size isn't said here
+LISTS_OF_NETWORKS = ("torch.nn.ModuleList", "torch.nn.Sequential")
+PLACES = elements.WITH_PLACES | elements.PLACES  # give .values and .indices
 TAKES_LISTS = {"tensor", "as_tensor", "asarray"}
 VARIES = {"where", "nonzero", "unique", "unique_consecutive", "size", "tolist"}
 ARRAY_VALUES = {
@@ -170,6 +179,7 @@ class Flow(elements.Dtypes):
         self.called: list[int] = []  # the lines of the calls that are being followed
         self.failed: list[bool] = []  # and whether each has stopped at an error
         self.loops = 0  # those that this is in
+        self.firsts = 0  # and those that are at their first time around
         self.following: list[ast.AST] = []
         self.results: dict[Any, Kind | None] = {}
         self.top: Env = {}
@@ -179,7 +189,15 @@ class Flow(elements.Dtypes):
         self.shared = {x for n in nodes if isinstance(n, ast.Global) for x in n.names}
         stored = [n.attr for n in nodes if isinstance(n, ast.Attribute) and not is_load(n)]
         self.stored = Counter(stored)
+        self.sets = self.stores_of_self(nodes)
         self.methods = {n.name for n in nodes if isinstance(n, FUNCTIONS)}
+        # lists of networks that something is added to later
+        self.grown = {
+            last(n.value)
+            for n in nodes
+            if isinstance(n, ast.Attribute) and n.attr in ("append", "extend", "insert")
+        }
+        self.returning: list[Kind | None] = []  # what each function's annotation says it gives
         # an attribute may be set, or asked for, by its name
         self.named = {
             a.value
@@ -187,6 +205,13 @@ class Flow(elements.Dtypes):
             if isinstance(n, ast.Call)
             for a in n.args
             if isinstance(a, ast.Constant) and isinstance(a.value, str)
+        }
+        self.set_by_name = {
+            a.value
+            for n in nodes
+            if isinstance(n, ast.Call) and any(x in (last(n.func) or "").lower() for x in SETTERS)
+            for a in n.args
+            if isinstance(a, ast.Constant)
         }
         self.sets_any = any(
             isinstance(n, ast.Call)
@@ -202,7 +227,22 @@ class Flow(elements.Dtypes):
         self.asks_version = any(
             isinstance(n, ast.Attribute) and n.attr == "__version__" for n in nodes
         )
-        self.attributes: dict[tuple[str, str], Kind | None] = {}
+        self.attributes: dict[Any, Kind | None] = {}
+        # for each x.double(), whether x is an array, by whether a call is followed
+        self.conversions: dict[ast.Call, dict[bool, set[bool]]] = {}
+
+    def stores_of_self(self, nodes: list[ast.AST]) -> dict[str, dict[str, int]]:
+        """How often each class sets each attribute of its self. One that's set in
+        any other way, like net.x = y, isn't there."""
+        sets: dict[str, dict[str, int]] = {}
+        for c in self.classes.values():
+            for f in c.body:
+                own = f.args.args[0].arg if isinstance(f, FUNCTIONS) and f.args.args else None
+                for n in ast.walk(f):
+                    if isinstance(n, ast.Attribute) and not is_load(n) and last(n.value) == own:
+                        if isinstance(n.value, ast.Name):
+                            sets.setdefault(n.attr, Counter())[c.name] += 1
+        return {x: by for x, by in sets.items() if sum(by.values()) == self.stored[x]}
 
     def run(self) -> list[Misuse]:
         self.quiet = 1
@@ -222,10 +262,22 @@ class Flow(elements.Dtypes):
             self.quiet = quiet  # any of them may convert a network's weights
             for f, c in functions:
                 self.alone(f, c)
-        self.results.clear()
+            self.converts = self.converts or self.may_convert()
+            self.results.clear()
+            self.attributes.clear()
         self.top = {}
         self.block(self.tree.body, self.top)
         return [self.found[line] for line in sorted(self.found)]
+
+    def conversion(self, e: ast.Call, of: Kind | None) -> None:
+        """Notes what x is in x.double(), for each call that's followed."""
+        array = of is not None and of.tag == ARRAY
+        self.conversions.setdefault(e, {}).setdefault(bool(self.called), set()).add(array)
+
+    def may_convert(self) -> bool:
+        """Whether some x.double() may be of a network. In a function that's called,
+        what it's given says."""
+        return any(False in by.get(True, by.get(False)) for by in self.conversions.values())
 
     # ---- what's reported ----
 
@@ -247,8 +299,45 @@ class Flow(elements.Dtypes):
         if cls is not None and first is not None and "staticmethod" not in decorators(f):
             env[first] = None if "classmethod" in decorators(f) else Kind(SELF, cls.name, cls)
         outer, self.function = self.function, f"{cls.name}.{f.name}" if cls else f.name
+        self.returning.append(self.annotated_result(f))
         self.block(f.body, env)
+        self.returning.pop()
         self.function = outer
+
+    def annotated_result(self, f: ast.FunctionDef) -> Kind | None:
+        """What a function gives, by its annotation: an array, or a tuple."""
+        a = f.returns
+        if isinstance(a, ast.Constant) and isinstance(a.value, str):
+            try:
+                a = ast.parse(a.value, mode="eval").body
+            except SyntaxError:
+                return None
+        if isinstance(a, ast.Subscript) and last(a.value) in ("Tuple", "tuple"):
+            items = a.slice.elts if isinstance(a.slice, ast.Tuple) else [a.slice]
+            if any(isinstance(x, ast.Constant) and x.value is Ellipsis for x in items):
+                return None
+            return Kind(TUPLE, "result", of=tuple(self.annotated(x) for x in items))
+        return self.annotated(a)
+
+    def returned(self, s: ast.Return, value: Kind | None) -> None:
+        """Whether what's returned has the dtype that the function says."""
+        want = self.returning[-1] if self.returning else None
+        if want is None or value is None or want.tag != value.tag:
+            return
+        exprs, pairs = [s.value], [(value, want)]
+        if want.tag == TUPLE:
+            if len(want.of) != len(value.of):
+                return
+            pairs = [*zip(value.of, want.of)]
+            exprs = s.value.elts if isinstance(s.value, ast.Tuple) else [s.value] * len(pairs)
+        for e, (got, hint) in zip(exprs, pairs):
+            if got is None or hint is None or got.tag != ARRAY or hint.tag != ARRAY:
+                continue
+            if got.of is None or hint.of is None:
+                continue
+            if not {elements.rank(d) for d in got.of} & {elements.rank(d) for d in hint.of}:
+                right, given = elements.said(hint.of), elements.said(got.of)
+                self.wrong(s, f"this returns an array of {right}, and {show(e)} is one of {given}")
 
     def annotated(self, a: ast.expr | None) -> Kind | None:
         """What a parameter or result is, by its annotation."""
@@ -269,20 +358,27 @@ class Flow(elements.Dtypes):
     def follow(self, f: ast.FunctionDef, own: Kind | None, call: ast.Call, env: Env) -> Kind | None:
         """What a call of one of the file's functions gives, after going
         through it with the kinds of the arguments."""
-        returns = self.annotated(f.returns)
+        returns = self.annotated_result(f)
         if (
             isinstance(f, ast.AsyncFunctionDef)
             or not decorators(f) <= PLAIN
             or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(f))
         ):
             return None
+        given = self.arguments(f, own, call, env)
+        return returns if given is None else self.through_body(f, own, given, call.lineno)
+
+    def arguments(
+        self, f: ast.FunctionDef, own: Kind | None, call: ast.Call, env: Env
+    ) -> Env | None:
+        """The kinds of a function's names when a call of it starts."""
         given: Env = dict.fromkeys(bindings(f.body))
         params = parameters(f)
         given.update((a.arg, None) for a in params)
         names = [a.arg for a in [*f.args.posonlyargs, *f.args.args]]
         if own is not None and "staticmethod" not in decorators(f):
             if not names:
-                return returns
+                return None
             given[names.pop(0)] = own
         starred = any(isinstance(a, ast.Starred) for a in call.args)
         starred = starred or any(k.arg is None for k in call.keywords)
@@ -290,7 +386,7 @@ class Flow(elements.Dtypes):
             why = miscounted(f, names, call)
             if why is not None:
                 self.wrong(call, f"{show(call)}: {why}")
-                return returns
+                return None
         if not starred:
             hints = {a.arg: a.annotation for a in params}
             values = [*zip(names, call.args), *((k.arg, k.value) for k in call.keywords)]
@@ -312,6 +408,13 @@ class Flow(elements.Dtypes):
             for x, default in defaults(f):
                 if x not in [y for y, _ in values] and isinstance(default, ast.Constant):
                     given[x] = self.quietly(default, {})
+        return given
+
+    def through_body(
+        self, f: ast.FunctionDef, own: Kind | None, given: Env, line: int
+    ) -> Kind | None:
+        """What a function gives for arguments of some kinds."""
+        returns = self.annotated_result(f)
         key = (f, own, tuple(sorted((x, k) for x, k in given.items() if k is not None and x)),
                bool(self.quiet))  # fmt: skip
         try:
@@ -327,13 +430,15 @@ class Flow(elements.Dtypes):
             (f"{own.name.rpartition('.')[2]}.{f.name}" if own is not None else f.name),
         )
         self.following.append(f)
-        self.called.append(call.lineno)
+        self.called.append(line)
+        self.returning.append(returns)
         self.failed.append(False)
         gives: list[Kind | None] = []
         try:
             ends = self.block(f.body, given, gives)
         finally:
             self.called.pop()
+            self.returning.pop()
             self.failed.pop()
             self.following.pop()
             self.function = outer
@@ -367,7 +472,7 @@ class Flow(elements.Dtypes):
                 continue
             if self.statement(s, env, gives):
                 return True
-            if self.called and isinstance(s, ast.If) and leaves(s):
+            if self.once() and isinstance(s, ast.If) and leaves(s):
                 # what's after it may not run for this call
                 self.quiet += 1
                 try:
@@ -391,6 +496,7 @@ class Flow(elements.Dtypes):
             self.assign(s.target, value, None, env)
         elif isinstance(s, ast.Return):
             value = Kind(NONE) if s.value is None else self.kind(s.value, env)
+            self.returned(s, value)
             if gives is not None:
                 gives.append(value)
             return True
@@ -464,18 +570,22 @@ class Flow(elements.Dtypes):
             bool(k.of) if k is not None and k.tag in (NUMBER, STRING) and k.of is not None else None
         )
 
+    def once(self) -> bool:
+        """Whether this is one run of some code, in which an `if` may not hold."""
+        return bool(self.called or self.firsts)
+
     def branches(self, s: ast.If, env: Env, gives: list | None) -> bool:
         self.kind(s.test, env)
         self.asked(s.test, env)
         if ast.unparse(s.test) in ("TYPE_CHECKING", "typing.TYPE_CHECKING"):
             return self.block(s.body, env, gives)
         one, other = dict(env), dict(env)
-        self.quiet += bool(self.called)
+        self.quiet += self.once()
         try:
             ends = self.block(s.body, one, gives)
             ends_other = self.block(s.orelse, other, gives)
         finally:
-            self.quiet -= bool(self.called)
+            self.quiet -= self.once()
         for x in {*one, *other}:
             a, b = one.get(x), other.get(x)
             env[x] = b if ends else a if ends_other else join(a, b)
@@ -498,12 +608,19 @@ class Flow(elements.Dtypes):
 
         # a `break` or `continue` leaves with other values than the body's end
         jumps = any(isinstance(n, (ast.Break, ast.Continue)) for n in ast.walk(s))
-        if jumps or self.loops > 3:
-            env.update(dict.fromkeys(bindings([s])))
         # a while loop's body may not run for the call that's followed
         self.quiet += bool(self.called) and more
         self.loops += 1
         try:
+            if self.loops <= 2:
+                # the first time, of which most is known
+                self.firsts += 1
+                try:
+                    once(dict(env), [])
+                finally:
+                    self.firsts -= 1
+            if jumps or self.loops > 4:
+                env.update(dict.fromkeys(bindings([s])))
             self.settle(bindings([s]), env, once)
             after = once(dict(env), gives)
         finally:
@@ -530,14 +647,34 @@ class Flow(elements.Dtypes):
     def item(self, e: ast.expr, over: Kind | None) -> Kind | None:
         """What a loop over e, which is an `over`, gives each time."""
         if over is None:
-            return None
+            weights = isinstance(e, ast.Call) and last(e.func) == "parameters"
+            return Kind(ARRAY) if weights and "parameters" not in self.methods else None
         if over.tag in (MODULE, FUNCTION, CLASS, NUMBER, NONE) or not self.can(over, "loop"):
             if over.tag != CLASS or hasattr(builtins, over.name):  # a metaclass may
                 self.wrong(e, f"{show(e)} is {over.said()}, so it can't be looped over")
             return None
+        if over.name == "torch.nn.ModuleList" and over.of:
+            return over.of[0]
+        if over.tag == OBJECT:
+            return self.items_of(over, e.lineno)
+        if over.tag == TUPLE and over.of:
+            return reduce(join, over.of)
         return {ARRAY: Kind(ARRAY, of=over.of), SHAPE: Kind(NUMBER), STRING: Kind(STRING)}.get(
             over.tag
         )
+
+    def items_of(self, data: Kind | None, line: int) -> Kind | None:
+        """What each item of a dataset is, or each batch of a DataLoader's."""
+        if data is None or data.tag != OBJECT:
+            return None
+        if data.node is None:
+            return data.of if isinstance(data.of, Kind) else None
+        f = self.method_of(data.node, "__getitem__")
+        if f is None or len(f.args.args) != 2 or decorators(f):
+            return None
+        given: Env = dict.fromkeys(bindings(f.body))
+        given.update(zip((a.arg for a in f.args.args), (data, Kind(NUMBER))))
+        return self.through_body(f, data, given, line)
 
     def each(self, target: ast.expr, e: ast.expr, item: Kind | None, env: Env) -> None:
         """Assigns a loop's target."""
@@ -551,12 +688,6 @@ class Flow(elements.Dtypes):
                 over = self.quiet_item(e.args[0], env)
                 self.each(target.elts[1], e.args[0], over, env)
                 self.assign(target.elts[0], Kind(NUMBER), None, env)
-        elif isinstance(target, ast.Tuple):
-            over = self.quietly(e, env)
-            if over is not None and over.tag == OBJECT and over.of is not None:
-                if len(over.of) == len(target.elts):
-                    for t, k in zip(target.elts, over.of):
-                        self.assign(t, k, None, env)
 
     def quiet_item(self, e: ast.expr, env: Env) -> Kind | None:
         self.quiet += 1
@@ -580,6 +711,8 @@ class Flow(elements.Dtypes):
                 rest = any(isinstance(x, ast.Starred) for x in t.elts)
                 if len(value.of) == len(t.elts) and not rest:
                     parts = list(value.of)
+                elif value.name in LOOSE:
+                    pass  # said by the translator, or only an annotation says so
                 elif len(value.of) < len(t.elts) - rest or not rest:
                     self.wrong(t, f"{len(t.elts)} names for a tuple of {len(value.of)}")
             elif value is not None and value.tag in (SHAPE, ARRAY):
@@ -717,18 +850,18 @@ class Flow(elements.Dtypes):
             for x in e.values:
                 self.kind(x, inner)
                 self.asked(x, inner)
-                if self.called:
+                if self.once():
                     break  # the others may not run
             return None
         if isinstance(e, ast.IfExp):
             self.kind(e.test, env)
             inner = dict(env)
             self.asked(e.test, inner)
-            self.quiet += bool(self.called)
+            self.quiet += self.once()
             try:
                 a, b = self.kind(e.body, inner), self.kind(e.orelse, inner)
             finally:
-                self.quiet -= bool(self.called)
+                self.quiet -= self.once()
             return join(a, b)
         if isinstance(e, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
             self.comprehension(e, env)
@@ -758,7 +891,7 @@ class Flow(elements.Dtypes):
             for test in g.ifs:
                 self.kind(test, inner)
                 self.asked(test, inner)
-        some = bool(self.called) and any(g.ifs for g in e.generators)
+        some = self.once() and any(g.ifs for g in e.generators)
         self.quiet += some
         try:
             parts = [e.key, e.value] if isinstance(e, ast.DictComp) else [e.elt]
@@ -784,7 +917,7 @@ class Flow(elements.Dtypes):
             return None
         if of.tag == MODULE:
             return self.of_library(of.name, x, e)
-        if of.tag in (NETWORK, SELF) and of.node is not None and x in self.stored:
+        if of.tag in (NETWORK, SELF, OBJECT) and of.node is not None and x in self.stored:
             return self.of_self(of, x)
         if x in self.stored or x in self.named or self.sets_any:
             return None
@@ -800,7 +933,7 @@ class Flow(elements.Dtypes):
             if tag == ARRAY:
                 return of if x not in ("real", "imag") else Kind(ARRAY)
             return None if tag is None else Kind(tag)
-        if of.tag == TUPLE and of.name and x in ("values", "indices"):
+        if of.tag == TUPLE and of.name in PLACES and x in ("values", "indices"):
             return of.of[x == "indices"]
         has = self.has(of)
         if has is not None and x not in has:
@@ -862,26 +995,80 @@ class Flow(elements.Dtypes):
             out.append(base.node)
         return None
 
+    def classes_of(self, cls: ast.ClassDef) -> list[ast.ClassDef] | None:
+        """A class and those of the file that it's from, if it's from nothing else
+        but a network or a dataset of PyTorch's."""
+        out = [cls]
+        while len(out) < 10:
+            c = out[-1]
+            if c.keywords or c.decorator_list or len(c.bases) > 1:
+                return None
+            if not c.bases:
+                return out
+            base = self.quietly(c.bases[0], {})
+            if base is None or base.tag != CLASS:
+                return None
+            if base.node is None:
+                plain = base.name in ("object", "torch.utils.data.Dataset")
+                return out if plain or base.name in self.names.networks else None
+            out.append(base.node)
+        return None
+
+    def method_of(self, cls: ast.ClassDef, name: str) -> ast.FunctionDef | None:
+        """The method that an object of a class has by a name, if it's certain."""
+        for c in self.classes_of(cls) or ():
+            for f in c.body:
+                if getattr(f, "name", None) == name:
+                    return f if isinstance(f, ast.FunctionDef) else None
+        return None
+
     def of_self(self, of: Kind, x: str) -> Kind | None:
-        """What self.x is, if one statement of the file sets an x."""
-        if self.stored[x] != 1 or x in self.named or self.sets_any:
+        """What self.x is, if one statement sets the x of such an object."""
+        if x in self.set_by_name or self.sets_any or x not in self.sets:
             return None
-        key = (of.name, x)
-        if key not in self.attributes:
-            self.attributes[key] = None
-            for f in of.node.body:
-                for s in ast.walk(f) if isinstance(f, ast.FunctionDef) else ():
-                    if isinstance(s, ast.Assign) and any(
-                        isinstance(t, ast.Attribute) and t.attr == x and last(t.value) == "self"
-                        for t in s.targets
-                    ):
-                        unknown = dict.fromkeys(a.arg for a in parameters(f))
-                        found = self.quietly(
-                            s.value, {**dict.fromkeys(bindings(f.body)), **unknown}
-                        )
-                        if found is not None and found.tag in (NETWORK, NUMBER):
-                            self.attributes[key] = found
+        classes = self.classes_of(of.node) or [of.node]
+        related = {c.name for c in classes}
+        if of.tag == SELF:  # it may be of a class that's from this one
+            for c in self.classes.values():
+                if any(b is of.node for b in self.classes_of(c) or [c]):
+                    related.add(c.name)
+        if sum(n for c, n in self.sets[x].items() if c in related) != 1:
+            return None
+        key = (of.name, x, of.of)
+        try:
+            if key not in self.attributes:
+                self.attributes[key] = None
+                self.attributes[key] = self.stored_in(of, classes, x)
+        except TypeError:
+            return None
         return self.attributes[key]
+
+    def stored_in(self, of: Kind, classes: list[ast.ClassDef], x: str) -> Kind | None:
+        for f in (f for c in classes for f in c.body if isinstance(f, ast.FunctionDef)):
+            for s in ast.walk(f):
+                if not isinstance(s, ast.Assign) or not any(
+                    isinstance(t, ast.Attribute) and t.attr == x and last(t.value) == "self"
+                    for t in s.targets
+                ):
+                    continue
+                env: Env = dict.fromkeys(a.arg for a in parameters(f))
+                # an array that's given to the constructor, which always keeps it
+                always = f.name == "__init__" and s in f.body
+                if always:
+                    given = dict(of.of) if of.tag != SELF and isinstance(of.of, tuple) else {}
+                    env = {a.arg: self.annotated(a.annotation) for a in parameters(f)}
+                    env = {y: given.get(y) or k for y, k in env.items()}
+                found = self.quietly(s.value, {**env, **dict.fromkeys(bindings(f.body))})
+                if found is None or found.tag not in (NETWORK, NUMBER, ARRAY):
+                    return None
+                if found.tag == NUMBER:
+                    return Kind(NUMBER)
+                if found.tag == ARRAY and (not always or self.converts and of.tag != OBJECT):
+                    return None
+                if found.name in LISTS_OF_NETWORKS and x in self.grown:
+                    return Kind(NETWORK, found.name)
+                return found
+        return None
 
     def can(self, k: Kind, use: str) -> bool:
         """Whether a kind of thing can be called, indexed or looped over, or
@@ -926,6 +1113,10 @@ class Flow(elements.Dtypes):
                     if k is not None and k.tag == ARRAY and k.of and k.of <= elements.FLOATS:
                         self.refuse(e, part, k.of, "an index has ints or bools")
             return of
+        if of.name == "torch.nn.ModuleList" and of.of:
+            return of.of[0] if index is not None and index.tag == NUMBER else None
+        if of.tag == OBJECT and index is not None and index.tag == NUMBER:
+            return None if of.name.endswith("DataLoader") else self.items_of(of, e.lineno)
         if of.tag == SHAPE and not isinstance(e.slice, ast.Slice):
             return Kind(NUMBER) if index is not None and index.tag == NUMBER else None
         if of.tag in (STRING, LIST, TUPLE) and isinstance(e.slice, ast.Tuple):
@@ -981,8 +1172,8 @@ class Flow(elements.Dtypes):
                 or k is not None and k.tag == OBJECT and k.name == "torch.dtype"
                 for a, k in zip(values, given)
             ) or any(k.arg == "dtype" for k in e.keywords)  # fmt: skip
-            if dtyped and (of is None or of.tag != ARRAY):
-                self.converts = True  # it may be a network
+            if dtyped and (f is None or f.node is None):
+                self.conversion(e, of)
         if f is None and last(e.func) in ("long", "int", "bool", "byte", "short"):
             # which networks don't have, so it's an array whatever else is known
             if isinstance(e.func, ast.Attribute) and not given and not e.keywords:
@@ -1016,15 +1207,18 @@ class Flow(elements.Dtypes):
         if not isinstance(e.func, ast.Attribute):
             return None
         own = self.quietly(e.func.value, env)
-        if own is None or own.tag not in (NETWORK, SELF) or own.node is None:
+        name = e.func.attr
+        if own is not None and own.tag == NETWORK and name in RETURNS_SELF:
+            if name not in self.methods and name not in self.stored:
+                return own
+        if own is None or own.tag not in (NETWORK, SELF, OBJECT) or own.node is None:
             return None
         return self.method(own, e.func.attr, e, env)
 
     def method(self, own: Kind, name: str, e: ast.Call, env: Env) -> Kind | None:
         if name in self.stored:
             return None
-        chain = self.chain(own.node)
-        for c in chain[0] if chain is not None else [own.node]:
+        for c in self.classes_of(own.node) or [own.node]:
             for f in c.body:
                 if isinstance(f, ast.FunctionDef) and f.name == name:
                     if decorators(f) & {"property", "classmethod"}:
@@ -1035,6 +1229,11 @@ class Flow(elements.Dtypes):
     def run_network(self, f: Kind, e: ast.Call, env: Env) -> Kind | None:
         if f.node is not None:
             return self.method(f, "forward", e, env)
+        if f.name == "torch.nn.Sequential" and f.of and any(p and p.node for p in f.of):
+            x = self.kind(e.args[0], env) if len(e.args) == 1 and not e.keywords else None
+            for part in f.of:
+                x = self.applied(part, x, e)
+            return x
         if "MaxPool" in f.name:
             return None  # return_indices gives two
         out = self.library_call(f"{f.name}.forward", e, env)
@@ -1057,6 +1256,23 @@ class Flow(elements.Dtypes):
             gives = x.of
         return Kind(ARRAY, of=gives) if out is not None and out.tag == ARRAY else out
 
+    def applied(self, net: Kind | None, x: Kind | None, e: ast.Call) -> Kind | None:
+        """What one of a Sequential's networks gives for an array."""
+        if net is None or net.tag != NETWORK or x is None or x.tag != ARRAY:
+            return None
+        if net.node is None:
+            why, gives = self.through(net, x.of)
+            if why is not None:
+                self.refuse(e, e.func, x.of, why)
+            return Kind(ARRAY, of=gives)
+        f = self.method_of(net.node, "forward")
+        if f is None or decorators(f) - PLAIN or len(f.args.args) < 2:
+            return None
+        given: Env = dict.fromkeys([*bindings(f.body), *(a.arg for a in parameters(f))])
+        given.update((y, self.quietly(d, {})) for y, d in defaults(f))
+        given[f.args.args[0].arg], given[f.args.args[1].arg] = net, x
+        return self.through_body(f, net, given, e.lineno)
+
     def made(
         self, f: Kind, e: ast.Call, given: list[Kind | None], starred: bool, env: Env
     ) -> Kind | None:
@@ -1064,7 +1280,9 @@ class Flow(elements.Dtypes):
         if f.node is not None:
             chain = self.chain(f.node)
             if chain is None:
-                return None
+                if self.classes_of(f.node) is None:
+                    return None
+                return Kind(OBJECT, f.name, f.node, self.given_to(f, e, env))
             for m in (m for c in chain[0] for m in c.body):
                 if getattr(m, "name", None) == "__init__" and isinstance(m, ast.FunctionDef):
                     unknown = starred or any(k.arg is None for k in e.keywords)
@@ -1073,23 +1291,43 @@ class Flow(elements.Dtypes):
                     if why is not None:
                         self.wrong(e, f"{show(e)}: {why}")
                     break
-            return Kind(NETWORK, f.name, f.node)
+            return Kind(NETWORK, f.name, f.node, self.given_to(f, e, env))
         if f.name in self.names.networks:
             self.library_call(f"{f.name}.__init__", e, env)
             if any(k.arg in ("dtype", None) for k in e.keywords):
                 self.converts = True
             parts = f.name == "torch.nn.Sequential" and not starred and not e.keywords
-            return Kind(NETWORK, f.name, of=tuple(given) if parts else None)
+            of = tuple(given) if parts else None
+            if f.name == "torch.nn.ModuleList" and len(e.args) == 1:
+                of = self.all_alike(e.args[0], env)
+            return Kind(NETWORK, f.name, of=of)
         if f.name in self.names.objects:
             of = None
             if f.name.endswith(".DataLoader"):
                 plain = all(k.arg not in ("collate_fn", "batch_size", None) or (
                     k.arg == "batch_size") for k in e.keywords)  # fmt: skip
                 data = given[0] if given and not starred else None
-                if plain and data is not None and data.name.endswith(".TensorDataset"):
-                    of = data.of
-            if f.name.endswith(".TensorDataset") and not starred:
-                of = tuple(given)
+                if plain and data is not None:
+                    # a batch of numbers is an array, and one of tuples a list
+                    batch = self.items_of(data, e.lineno)
+                    if batch is not None and batch.tag == ARRAY:
+                        of = batch
+                    elif batch is not None and batch.tag == TUPLE:
+                        same = (None if k and k.tag in COLLATED else k for k in batch.of)
+                        of = Kind(TUPLE, "batch", of=tuple(same))
+            if f.name.endswith(".TensorDataset"):
+                items: list[Kind | None] | None = []
+                for a, k in zip(e.args, given):
+                    if not isinstance(a, ast.Starred):
+                        items.append(k)
+                    elif k is not None and k.tag == TUPLE:
+                        items += k.of
+                    else:
+                        items = None
+                        break
+                of = None if items is None else Kind(TUPLE, "item", of=tuple(items))
+            if f.name.endswith(".Subset") and given and not starred:
+                of = self.items_of(given[0], e.lineno)
             return Kind(OBJECT, f.name, of=of)
         if f.name in ("int", "float", "bool"):
             return Kind(NUMBER)
@@ -1108,6 +1346,35 @@ class Flow(elements.Dtypes):
                     break
         return None
 
+    def given_to(self, f: Kind, e: ast.Call, env: Env) -> tuple | None:
+        """The arrays that an object is made with, by the constructor's names."""
+        m = self.method_of(f.node, "__init__")
+        if m is None or m.decorator_list:
+            return None
+        self.quiet += 1  # what's wrong with the number of them is found elsewhere
+        try:
+            given = self.arguments(m, Kind(SELF, f.name, f.node), e, env)
+        finally:
+            self.quiet -= 1
+        if given is None:
+            return None
+        if not self.quiet:
+            self.arguments(m, Kind(SELF, f.name, f.node), e, env)
+        own = m.args.args[0].arg if m.args.args else None
+        found = {x: k for x, k in given.items() if k is not None and k.tag == ARRAY and x != own}
+        return tuple(sorted(found.items(), key=lambda item: item[0])) or None
+
+    def all_alike(self, e: ast.expr, env: Env) -> tuple | None:
+        """The one kind of the networks in a list, as a tuple of it."""
+        if isinstance(e, ast.ListComp):
+            kinds = [self.comprehension(e, env)]
+        elif isinstance(e, ast.List) and e.elts:
+            kinds = [self.quietly(x, env) for x in e.elts]
+        else:
+            return None
+        k = reduce(join, kinds)
+        return (k,) if k is not None and k.tag == NETWORK else None
+
     def library_call(self, q: str, e: ast.Call, env: Env) -> Kind | None:
         """A call of a function of PyTorch, or a method of an array, by the
         stubs."""
@@ -1119,6 +1386,13 @@ class Flow(elements.Dtypes):
             return Kind(NUMBER) if e.args or e.keywords else Kind(SHAPE)
         if q in ("time.time", "time.perf_counter", "time.monotonic"):
             return Kind(NUMBER)
+        if q == "torch.utils.data.random_split" and len(e.args) > 1:
+            parts = e.args[1].elts if isinstance(e.args[1], (ast.List, ast.Tuple)) else []
+            of = self.items_of(self.quietly(e.args[0], env), e.lineno)
+            if parts and not any(isinstance(x, ast.Starred) for x in parts):
+                part = Kind(OBJECT, "torch.utils.data.Subset", of=of)
+                return Kind(TUPLE, "parts", of=(part,) * len(parts))
+            return None
         own = self.quietly(e.func.value, env) if method else None
         callee = None if name in TAKES_LISTS else self.stubs.functions.get(q)
         if name in TAKES_LISTS and q.startswith("torch."):
@@ -1222,6 +1496,8 @@ def narrower(k: Kind | None, hint: Kind | None) -> Kind | None:
     if k.tag == hint.tag == ARRAY:
         both = k.of & hint.of if None not in (k.of, hint.of) else k.of or hint.of
         return Kind(ARRAY, of=both or hint.of)
+    if k.tag == hint.tag == TUPLE and len(k.of) == len(hint.of):
+        return Kind(TUPLE, k.name, of=tuple(map(narrower, k.of, hint.of)))
     return k
 
 
@@ -1241,7 +1517,7 @@ def is_never_array(k: Kind | None) -> bool:
     if k.tag == CLASS:
         return k.node is None
     if k.tag == OBJECT:
-        return k.name not in ("torch.device", "torch.dtype")
+        return k.node is None and k.name not in ("torch.device", "torch.dtype")
     return k.tag in (MODULE, FUNCTION, NETWORK, STRING, SHAPE, TUPLE, LIST, NONE)
 
 
