@@ -2720,6 +2720,9 @@ type stmt =
   | Assume of constr
     (* assert c: the rest of the body may assume c. its names are int locals *)
   | Assert of cond (* the same, for a test that isn't a constr *)
+  | Must of cond * string
+    (* the same, but it's this error if the condition can't hold, wherever
+       that is. an Assert that can't hold may say that a branch isn't reached *)
   | Cond of cond * stmt list * stmt list * string list
     (* if c: ... else: ... for a test only known at run time. afterwards the
        names, which both branches have, are whichever the branch that ran
@@ -2796,7 +2799,7 @@ let rec string_of_stmt = function
   | Return t -> "return " ^ string_of_term t
   | Unpack (xs, t) -> String.concat ", " xs ^ " = " ^ string_of_term t
   | Assume c -> "assert " ^ show_constr c
-  | Assert c -> "assert " ^ string_of_cond c
+  | Assert c | Must (c, _) -> "assert " ^ string_of_cond c
   | Cond (c, _, _, _) -> "if " ^ string_of_cond c ^ ": ..."
   | Raise -> "raise"
   | Never _ -> "..."
@@ -4688,6 +4691,12 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
         | Assert c ->
             let e = here (fun () -> condition locals c) in
             can_hold label e;
+            Z3utils.add [ e ];
+            walk ~loop locals kinds mapping rest
+        | Must (c, message) ->
+            let e = here (fun () -> condition locals c) in
+            if Z3utils.check [ e ] = Z3.Solver.UNSATISFIABLE && satisfiable ()
+            then here (fun () -> raise (TypeError message));
             Z3utils.add [ e ];
             walk ~loop locals kinds mapping rest
         | Loop (carried, body) ->

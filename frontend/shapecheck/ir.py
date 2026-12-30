@@ -271,6 +271,11 @@ def Assert(cond: Json) -> Json:
     return ["Assert", cond]
 
 
+def Must(cond: Json, message: str) -> Json:
+    """Assert, but an error where the condition can't hold."""
+    return ["Must", cond, message]
+
+
 def Cond(cond: Json, body: list[Json], orelse: list[Json], names: list[str]) -> Json:
     """if cond: ... else: ..., for a test only known at run time. Afterwards
     the names are whichever the branch that ran leaves."""

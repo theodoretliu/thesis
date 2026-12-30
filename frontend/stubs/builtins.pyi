@@ -104,6 +104,12 @@ def data_batches(x: Shaped[Tensor, "n *A"], size: int) -> Dim["(n + size - 1) //
     assert size >= 1
 def data_full_batches(x: Shaped[Tensor, "n *A"], size: int) -> Dim["n // size"]:
     assert size >= 1
+def loop_last(start: int, stop: int) -> Dim["stop - 1"]:
+    assert start < stop
+# the length is how many iterations run before the last one, if there's a `break`
+def loop_end(start: int, stop: int) -> Shaped[Tensor, "before"]:
+    assert start < stop
+    assert start + before < stop
 def data_lengths(x: Shaped[Tensor, "n *A"], sum_of_lengths: int) -> None:
     assert sum_of_lengths == n
 @overload

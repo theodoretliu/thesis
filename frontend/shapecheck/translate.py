@@ -51,6 +51,7 @@ from __future__ import annotations
 import ast
 import copy
 import re
+import warnings
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
@@ -780,6 +781,24 @@ class Lost(FrontendError):
         self.name = name
 
 
+class Replaced(Lost):
+    """A number that a loop replaces with an array, like the loss in
+    `loss = 0` before one: it's known if the loop runs."""
+
+
+@dataclass
+class Looped:
+    """A loop's IR. If last is given, that's without the last iteration: setup
+    comes before it, and last() gives what binds that one's variables."""
+
+    node: Json
+    bounds: Sequence[Json] | None = None
+    setup: list[Json] = field(default_factory=list)
+    last: Callable[[], list[Json]] | None = None
+
+
+MAX_COPIED = 200  # statements that without_jumps may copy
+
 # what bind says if a call can't work, for a function in the file
 MISTAKEN = re.compile("too many|unexpected keyword|is given twice|missing argument|can't be None")
 
@@ -857,6 +876,7 @@ class Translator(Dtypes, Batches):
         self.unknown: dict[str, int] = {}
         self.without: dict[int, str | None] = {}  # see translate
         self.top_level = False  # whether any of it is checked
+        self.not_none: set[str] = set()  # None before a loop that assigns them
         self.after_loop: set[str] = set()  # names bound only inside a loop's body
         # the breaks and continues of the innermost loop: the names to fill in,
         # and what's known there
@@ -2808,7 +2828,7 @@ class Translator(Dtypes, Batches):
         self.gone_over = training.only_gone_over(f.node)
         self.growing = appended_names(f.node.body)
         self.own_names = {x for s in f.node.body for x in toplevel.stored(s)}
-        self.after_loop = set()
+        self.after_loop, self.not_none = set(), set()
         self.one_branch = set()
         self.branches = self.splits = 0
         self.taken = {n for p in present if p.module is not None for n in p.ints}
@@ -3060,17 +3080,16 @@ class Translator(Dtypes, Batches):
                     out.append(ir.At(x.lineno, self.text(x), ir.Let("(option)", self.term(x))))
                 continue
             if isinstance(s, ast.For):
-                kept = self.kept_after(s, stmts[i + 1 :])
-                if kept:
-                    out += self.first_iteration(s, kept)
-                    s = rest_of_range(s)
-                outer, self.before = self.before, []
+                kept, before = self.kept_after(s), self.state()
+                replaced = [] if self.skipped is None else self.replaced(s)
                 try:
-                    node = self.loop(s)
-                    out += self.before
-                finally:
-                    self.before = outer
-                out.append(ir.At(s.lineno, self.text(s), node))
+                    stated = self.whole_loop(s, kept, replaced)
+                except Replaced as err:
+                    self.restore(before)
+                    stated = self.whole_loop(s, kept, [err.name])
+                out += stated[0]
+                if stated[1]:
+                    return True
                 continue
             if isinstance(s, ast.With) and all(self.is_context(x) for x in s.items):
                 inner, returned = self.block(s.body)
@@ -3346,13 +3365,16 @@ class Translator(Dtypes, Batches):
             out += [self.term(v) for v in values if self.value_kind(v) != training.STRING]
         return out
 
-    def loop(self, s: ast.For) -> Json:
+    def loop(self, s: ast.For, kept: list[str], replaced: list[str]) -> Looped:
         """for layer in self.layers:, over an nn.ModuleList, or for i in
         range(n):, or for i, layer in enumerate(self.layers):. The body is
         translated once, with layer as the list's instance, and each local it
         reassigns must keep its shape: that's the loop's invariant, so one
         check covers any number of iterations. In a loop over a range, it may
-        also grow by the same amount in each."""
+        also grow by the same amount in each.
+
+        If names are kept or replaced, it's a loop over all iterations but the
+        last, and comes with what binds the variables of that one."""
         bounds = self.range_bounds(s.iter)
         over, targets = s.iter, [s.target]
         if isinstance(over, ast.Call) and self.is_builtin(over.func, "enumerate"):
@@ -3395,11 +3417,16 @@ class Translator(Dtypes, Batches):
         # one that each iteration assigns before it reads it, and that nothing
         # reads later, may have any shape
         for name in assigned_names(s.body) & self.locals.keys() - self.lists:
-            if not read_first(s.body, name) and not self.read_later(name):
-                self.forget(name)
+            if not read_first(s.body, name):
+                if name in replaced or not self.read_later(name):
+                    self.forget(name)
+        peeled = bool(kept or replaced)
         locals_before = dict(self.locals)
         modules_before = dict(self.module_locals)
         configs_before = dict(self.config_locals)
+        # a None that the body replaces isn't one from the second iteration
+        self.not_none |= self.nones & assigned_names(s.body)
+        self.nones -= assigned_names(s.body)
         nones_before = set(self.nones)
         values_before = dict(self.value_locals)
         dtypes_before = dict(self.dtypes)
@@ -3429,43 +3456,71 @@ class Translator(Dtypes, Batches):
             p = self.permutation(last_values[name])
             if p is not None:
                 self.permuted[name] = p
-        var = self.assign(target)
-        if items is None and (arrays is None or drawn is not None):
-            self.dtypes[target] = NUMBER
-        first: list[Json] = []
-        if loaded is not None:
-            var = f"{var} (index)"
-            if counted:
-                first = [ir.Let(self.assign(targets[0].id), ir.Var(var))]
-                self.dtypes[targets[0].id] = NUMBER
-            first += self.batch(loaded, batch, over)
-        if items is not None:
-            del self.locals[target]
+        if items is not None and (items.indexed or counted or assigned & self.lists or peeled):
+            bounds = items.bounds()
+        if arrays is not None:
+            length = self.stub_call(self.stubs.functions["builtins.len"], [("x", arrays)], {}, s)
+            bounds = (ir.Lit(0), length)
+
+        def enter() -> tuple[str, list[Json]]:
+            """The name of an iteration's index, and what binds the loop's
+            variables in it."""
+            var = self.assign(target)
+            if items is None and (arrays is None or drawn is not None):
+                self.dtypes[target] = NUMBER
+            if items is None and arrays is None and loaded is None:
+                return var, []
             index = f"{var} (index)"
-            if items.indexed or counted or assigned & self.lists:
-                bounds = items.bounds()
+            first: list[Json] = []
+            if items is not None:
+                del self.locals[target]
+                self.module_locals[target] = items.inst.mapped(lambda t: renamed(t, INDEX, index))
+            elif arrays is not None:
+                item = ir.Slice(arrays, [ir.IndexItem(ir.Var(index))])
+                first = [ir.Let(var, item if drawn is None else drawn)]
             if counted:
                 # enumerate counts from 0, whichever range numbers the modules
-                i = self.assign(targets[0].id)
                 count = ir.Var(index)
                 if bounds[0] != ir.Lit(0):
                     args = [("i", count), ("start", bounds[0])]
                     count = self.stub_call(self.stubs.functions["operator.sub"], args, {}, s)
-                first = [ir.Let(i, count)]
-            var = index
-            self.module_locals[target] = items.inst.mapped(lambda t: renamed(t, INDEX, index))
-        if arrays is not None:
-            index = f"{var} (index)"
-            length = self.stub_call(self.stubs.functions["builtins.len"], [("x", arrays)], {}, s)
-            bounds = (ir.Lit(0), length)
-            first = [ir.Let(var, ir.Slice(arrays, [ir.IndexItem(ir.Var(index))]))]
-            if drawn is not None:
-                first = [ir.Let(var, drawn)]
-            if counted:
-                first.append(ir.Let(self.assign(targets[0].id), ir.Var(index)))
-            var = index
+                first.append(ir.Let(self.assign(targets[0].id), count))
+                self.dtypes[targets[0].id] = NUMBER
+            if loaded is not None:
+                first += self.batch(loaded, batch, over)
+            return index, first
+
+        last, setup, whole = None, [], bounds
+        if peeled:
+            # which one is last isn't known if there's a `break`
+            any_one = any(map(breaks_loop, s.body))
+            shown = f"the loop must run, for `{(kept or replaced)[0]}` to be known after it"
+            outer, self.before = self.before, []
+            if kept and self.skipped is not None:
+                # sizes may not be known here, so only a loop that can't run is an error
+                message = f"the loop never runs, so `{kept[0]}` isn't defined after it"
+                runs = ir.Must(ir.Compare("Lt", *bounds), message)
+                self.before.append(ir.At(s.lineno, self.text(s), runs))
+            end = self.helper("loop_end" if any_one else "loop_last", shown, list(bounds), s)
+            if any_one:
+                ran = ir.Var(self.named("the others", end, s))
+                ran = self.stub_call(self.stubs.functions["builtins.len"], [("x", ran)], {}, s)
+                add, end = self.stubs.functions["operator.add"], ran
+                if bounds[0] != ir.Lit(0):
+                    end = self.stub_call(add, [("start", bounds[0]), ("ran", ran)], {}, s)
+            end = ir.Var(self.named("the last iteration", end, s, NUMBER))
+            setup, self.before = self.before, outer
+            bounds = (bounds[0], end)
+            locals_before[end[1]] = end[1]
+
+            def last() -> list[Json]:
+                index, first = enter()
+                return [ir.At(s.lineno, self.text(s), x) for x in [ir.Let(index, end), *first]]
+
+        var, first = enter()
         outer, self.jumps = self.jumps, []
-        self.following = [[s], *self.following]  # the next iteration
+        # the next iteration, and what follows the loop unless another one does
+        self.following = [[s], *([] if peeled else self.following)]
         body, returned = self.block(s.body)
         jumps, self.jumps = self.jumps, outer
         body = first + body
@@ -3483,6 +3538,10 @@ class Translator(Dtypes, Batches):
         for name in carried:
             if name not in self.locals:
                 raise Lost(name, s)
+            if dtypes_before.get(name) == NUMBER != self.dtypes.get(name) and always_assigned(
+                without_jumps(s.body) or [], name
+            ):
+                raise Replaced(name, s)
         pairs = [[locals_before[name], self.locals[name]] for name in carried]
         # afterwards, a local the body reassigns has its shape from before the
         # loop. one the body binds, and the loop variable, may be unbound or
@@ -3504,8 +3563,8 @@ class Translator(Dtypes, Batches):
             self.lists.discard(name)
             self.after_loop.add(name)
         if bounds is not None:
-            return ir.For(var, *bounds, pairs, body)
-        return ir.Loop(pairs, body)
+            return Looped(ir.For(var, *bounds, pairs, body), whole, setup, last)
+        return Looped(ir.Loop(pairs, body))
 
     def exits(self, s: ast.stmt) -> bool:
         """sys.exit(...) or exit(), which end the path like a `raise`."""
@@ -3516,53 +3575,80 @@ class Translator(Dtypes, Batches):
             self.is_builtin(f, name) for name in ("exit", "quit")
         )
 
-    def read_later(self, name: str) -> bool:
-        """Whether what a local is now may be read after this statement."""
+    def read_later(self, name: str, loops_run: bool = False) -> bool:
+        """Whether what a local is now may be read after this statement. With
+        loops_run, not if a loop would first have to run zero times."""
         for block in self.following:
-            if read_first(block, name):
-                return True
-            for s in block:
-                if isinstance(s, ast.Assign) and name in assigned_names([s]):
-                    return False
-                if toplevel.leaves_loop(s):
-                    break
+            jump = next((i for i, s in enumerate(block) if toplevel.leaves_loop(s)), len(block))
+            use = first_use(block[: jump + 1], name, loops_run)
+            if use is not None:
+                return use
+            if read_first(block[jump + 1 :], name):
+                return True  # but if it's assigned there, the jump may skip that
         return False
 
-    def kept_after(self, s: ast.For, after: list[ast.stmt]) -> list[str]:
-        """The locals that only the body of a loop over a range assigns, and
-        that what follows the loop reads, like the loss of the last iteration:
-        Python raises an error if there's none."""
-        if (
-            self.range_bounds(s.iter) is None
-            or not isinstance(s.target, ast.Name)
-            or any(isinstance(n, (ast.Break, ast.Continue)) for x in s.body for n in ast.walk(x))
-        ):
-            return []
-        assigned = assigned_names(s.body)
-        if assigned & {n.id for n in ast.walk(s.iter) if isinstance(n, ast.Name)}:
-            return []  # the range is another one after the first iteration
-        new = assigned - self.locals.keys() - self.module_locals.keys() - {s.target.id}
-        new -= self.config_locals.keys() | self.value_locals.keys() | self.nones
-        return sorted(n for n in new if read_first(after, n))
+    def lost_none(self, e: ast.Name) -> None:
+        """An error if e was None before a loop that assigns it."""
+        if e.id in self.not_none:
+            raise FrontendError(
+                f"`{e.id}` is None before the loop, and the loop gives it a value, so it "
+                "isn't known which it is here",
+                e,
+            )
 
-    def first_iteration(self, s: ast.For, kept: list[str]) -> list[Json]:
-        """The first iteration of a loop over a range, which must have one."""
-        what = f"the loop must run, for `{kept[0]}` to be known after it"
-        ints = [["start", ir.IntType()], ["stop", ir.IntType()]]
-        runs = [["Lt", ir.Id("start"), ir.Id("stop")]]
-        self.env[what] = [ir.signature(ints, ["Tuple", []], runs, [], [])]
-        bounds = self.range_bounds(s.iter)
-        out = [ir.At(s.lineno, self.text(s), ir.Let("(runs)", ir.Call(what, list(bounds))))]
-        known = {*self.locals, *self.module_locals, *self.config_locals}
-        self.dtypes[s.target.id] = NUMBER
-        out.append(ir.At(s.lineno, self.text(s), ir.Let(self.assign(s.target.id), bounds[0])))
-        self.dtypes[s.target.id] = NUMBER
-        body, _ = self.block(s.body)
-        # the others that it assigns are the next iteration's to assign
-        for name in assigned_names(s.body) - known - set(kept):
-            self.forget(name)
-        self.terms = {}
-        return out + body
+    def kept_after(self, s: ast.For) -> list[str]:
+        """The locals that only the loop assigns, and that what follows it reads,
+        like the loss of the last iteration, or the loop's variable: Python raises
+        an error if there's none."""
+        new = assigned_names(s.body) | assigned_names([ast.Expr(s.target)])
+        new -= self.locals.keys() | self.module_locals.keys()
+        new -= self.config_locals.keys() | self.value_locals.keys()
+        return sorted(n for n in new if self.read_later(n, loops_run=True))
+
+    def replaced(self, s: ast.For) -> list[str]:
+        """The locals that each iteration gives a value which has nothing to do with
+        the one before, and that what follows the loop reads."""
+        body = without_jumps(s.body) or []
+        known = assigned_names(s.body) & self.locals.keys() - self.lists
+        return sorted(n for n in known if always_assigned(body, n) and self.read_later(n))
+
+    def whole_loop(
+        self, s: ast.For, kept: list[str], replaced: list[str]
+    ) -> tuple[list[Json], bool]:
+        """A loop's IR, and whether nothing runs after it. The last iteration is
+        checked by itself, after the others, if what it leaves is read. The loop
+        must run if that's in kept, and else what's replaced stays as it was."""
+        body = without_jumps(s.body) if kept or replaced else None
+        kept, replaced = (kept, replaced) if body is not None else ([], [])
+        outer, self.before = self.before, []
+        jumps, following, not_run = self.jumps, self.following, self.state()
+        try:
+            loop = self.loop(s, kept, replaced)
+            node = ir.At(s.lineno, self.text(s), loop.node)
+            if loop.last is None:
+                return [*self.before, node], False
+            self.terms, self.following = {}, following
+            out = [*loop.setup, node, *loop.last()]
+            self.branches += not kept
+            try:
+                inner, returned = self.block(body)
+            finally:
+                self.branches -= not kept
+            out += inner
+            if kept:
+                return [*self.before, *out], returned
+            names: list[str] = []
+            if returned:
+                self.restore(not_run)
+                names = sorted(set(self.locals.values()))
+            else:
+                assigned = assigned_names([s])
+                orelse: list[Json] = []
+                names = self.join(assigned, (out, self.state()), (orelse, not_run))
+            node = ir.Cond(ir.Compare("Lt", *loop.bounds), out, [] if returned else orelse, names)
+            return [*self.before, ir.At(s.lineno, self.text(s), node)], False
+        finally:
+            self.before, self.jumps, self.following = outer, jumps, following
 
     def range_bounds(self, e: ast.expr) -> tuple[Json, Json] | None:
         """The terms for a and b in range(a, b), or 0 and n in range(n)."""
@@ -3778,6 +3864,7 @@ class Translator(Dtypes, Batches):
                 return self.is_none_setting(left) == isinstance(test.ops[0], ast.Is)
             if is_none(right) and isinstance(left, ast.Name):
                 if not self.is_local(left.id):
+                    self.lost_none(left)
                     raise FrontendError(f"`{left.id}` isn't a local variable", left)
                 none = left.id in self.nones
                 return none if isinstance(test.ops[0], ast.Is) else not none
@@ -4821,6 +4908,7 @@ class Translator(Dtypes, Batches):
                     "known after the loop",
                     e,
                 )
+            self.lost_none(e)
             if e.id in self.functions or e.id in self.aliases or e.id in self.classes:
                 raise FrontendError(f"`{e.id}` is used as a value; only calls are supported", e)
             if self.skipped is not None and e.id in self.unknown:
@@ -6318,17 +6406,40 @@ def whole(e: ast.Constant) -> Json:
     return ir.Lit(int(e.value))
 
 
-def rest_of_range(s: ast.For) -> ast.For:
-    """A loop over a range without its first iteration."""
-    call = copy.copy(s.iter)
-    start, stop = call.args[:2] if len(call.args) > 1 else (ast.Constant(0), call.args[0])
-    second = ast.BinOp(start, ast.Add(), ast.Constant(1))
-    if isinstance(start, ast.Constant):
-        second = ast.Constant(start.value + 1)
-    call.args = [ast.fix_missing_locations(ast.copy_location(second, call)), stop]
-    s = copy.copy(s)
-    s.iter = call
-    return s
+def breaks_loop(s: ast.AST) -> bool:
+    """Whether s may break out of a loop around it."""
+    if isinstance(s, (ast.For, ast.While)):
+        return any(map(breaks_loop, s.orelse))
+    return isinstance(s, ast.Break) or any(map(breaks_loop, ast.iter_child_nodes(s)))
+
+
+def without_jumps(stmts: list[ast.stmt]) -> list[ast.stmt] | None:
+    """What an iteration of a loop runs, if it's the last: `if c: break`, and then
+    more, is `if not c: more`. None if that takes too many copies."""
+    copied = 0
+
+    def visit(stmts: list[ast.stmt]) -> list[ast.stmt]:
+        nonlocal copied
+        out: list[ast.stmt] = []
+        for i, s in enumerate(stmts):
+            if isinstance(s, (ast.Break, ast.Continue)):
+                return out or [ast.copy_location(ast.Pass(), s)]
+            if not toplevel.leaves_loop(s):
+                out.append(s)
+                continue
+            copied += len(stmts)
+            if not isinstance(s, ast.If) or copied > MAX_COPIED:
+                raise FrontendError("a jump that can't be left out", s)
+            rest = stmts[i + 1 :]
+            s = copy.copy(s)
+            s.body, s.orelse = visit([*s.body, *rest]), visit([*s.orelse, *rest])
+            return [*out, s]
+        return out
+
+    try:
+        return visit(stmts)
+    except FrontendError:
+        return None
 
 
 def assigned_names(stmts: Sequence[ast.stmt]) -> set[str]:
@@ -6343,11 +6454,30 @@ def assigned_names(stmts: Sequence[ast.stmt]) -> set[str]:
 
 def read_first(stmts: Sequence[ast.stmt], name: str) -> bool:
     """Whether running statements may read a local before they assign it."""
+    return first_use(stmts, name) is True
+
+
+def always_assigned(stmts: Sequence[ast.stmt], name: str) -> bool:
+    """Whether statements assign a local each time they run, before they read it,
+    if each loop in them runs."""
+    return first_use(stmts, name, loops_run=True) is False
+
+
+def first_use(stmts: Sequence[ast.stmt], name: str, loops_run: bool = False) -> bool | None:
+    """Whether statements may read a local before they assign it. None if they
+    may do neither."""
 
     def first(node: ast.AST) -> bool | None:
         """Whether it's read first, or assigned, or neither for sure."""
         if isinstance(node, ast.Name):
             return isinstance(node.ctx, ast.Load) if node.id == name else None
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            # its own variables aren't the local
+            if name in assigned_names([ast.Expr(g.target) for g in node.generators]):
+                return first(node.generators[0].iter)
+        if isinstance(node, ast.Lambda):
+            if name in {a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg)}:
+                return in_order([*node.args.defaults, *filter(None, node.args.kw_defaults)])
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if isinstance(node, ast.AugAssign) and first(node.target) is not None:
@@ -6360,14 +6490,17 @@ def read_first(stmts: Sequence[ast.stmt], name: str) -> bool:
             return False if ways == [False, False] else None
         if isinstance(node, (ast.For, ast.While)):
             head = [node.iter, node.target] if isinstance(node, ast.For) else [node.test]
-            # the body may not run
-            return True if in_order([*head, *node.body, *node.orelse]) else None
+            used = in_order([*head, *node.body, *node.orelse])
+            if used is False and loops_run and isinstance(node, ast.For):
+                body = without_jumps(node.body)
+                return None if body is None else in_order([node.target, *body])
+            return used or None  # the body may not run
         return in_order(ast.iter_child_nodes(node))
 
     def in_order(nodes) -> bool | None:
         return next((f for f in map(first, nodes) if f is not None), None)
 
-    return bool(in_order(stmts))
+    return in_order(stmts)
 
 
 def described(inst: Instance) -> str:
@@ -6601,6 +6734,9 @@ def translate(
     t.without = without or {}
     try:
         tree = ast.parse(source, filename)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            compile(source, filename, "exec")  # finds a `break` outside a loop, and the like
     except SyntaxError as e:
         t.errors.append(Error(e.lineno or 1, None, f"syntax error: {e.msg}"))
         return {"env": [], "functions": []}, t

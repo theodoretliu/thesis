@@ -276,8 +276,9 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
 - `self.layers = nn.ModuleList([Layer(d) for _ in range(n)])` is a list of modules built alike, by one call that
   may use the loop's variable. So is `nn.ModuleList()` and then `self.layers.append(Layer(d))` in a loop. `for
   layer in self.layers:` checks its body once, with `layer` as one of them. Each local the body reassigns
-  must keep its shape, which makes the loop's invariant. A name only the body binds is known after a loop
-  over a `range`, which must then run at least once, and not after another loop.
+  must keep its shape, which makes the loop's invariant. A name only the body binds, and the loop's variable, are
+  known after a loop as its last iteration leaves them, and the loop must then run at least once: see
+  [docs/58](../docs/58-after-loops.md).
 - `self.net = nn.Sequential(nn.Linear(d, k), nn.ReLU(), *[Block(k) for _ in range(n)])`: a call gives each module
   what the one before it returns. Those of `*[...]` are built alike and must keep the shape they're given. See
   [docs/35-sequential.md](../docs/35-sequential.md).
@@ -557,7 +558,7 @@ item   [start, stop, step] ["Index", term] ["List", [term]] ["NewAxis"] ["Rest"]
                                                                  start, stop, step are terms or null
 stmt   ["Let", x, term] ["LetAnnot", x, typ, term] ["Unpack", [x], term] ["Return", term]
        ["Assume", constr] ["Assert", cond] ["Loop", [[x_before, x_after]], [stmt]] ["At", line, text, stmt]
-       ["Cond", cond, [stmt], [stmt], [name]] ["Raise"] ["Break", [x_here]] ["Continue", [x_here]]
+       ["Cond", cond, [stmt], [stmt], [name]] ["Raise"] ["Must", cond, message] ["Break", [x_here]] ["Continue", [x_here]]
        ["For", x, start, stop, [[x_before, x_after]], [stmt]]
 
 program {"env": [{"name": f, "overloads": [sig]}],
@@ -570,7 +571,7 @@ assumed by the body and by callers. Each instance says that some of the paramete
 the CLI adds the constructor `init`'s requires and ensures, renamed to those parameters, to the invariant.
 A method has one instance, for `self`, and each module parameter adds one. `Assume` is an assert: the
 rest of the body assumes the constraint, whose names are the body's int locals. `Assert` is one whose test
-isn't a constraint on ints. `Loop` is a body that
+isn't a constraint on ints, and `Must` is one that's an error where it can't hold. `Loop` is a body that
 runs any number of times: each pair names a local before and after the body, which must keep its shape.
 Afterwards the locals are as before the loop. `For` is a loop over `range(start, stop)`, whose pairs may also
 grow by the same amount in each iteration. `If` is a conditional whose test is only known at run time:

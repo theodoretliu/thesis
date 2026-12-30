@@ -46,5 +46,5 @@ Lean now confirms lists of slices too. `lists.windows` was on the list of unconf
 - A parameter that's in two groups of an optimizer isn't found.
 - `randint(n - 3, ...)` needs `assert n > 3`. Only a bound between two variables is inferred.
 - If the use after a loop is itself in an `if`, the loop must run all the same.
-- A local assigned in a loop with a `break`, or in a loop inside another, still isn't known after the outer one.
+- A local assigned in a loop with a `break`, or in a loop inside another, still isn't known after the outer one. (It is since [docs/58](58-after-loops.md).)
 - `DataLoader`, `DistributedDataParallel`, `torch.compile` and `argparse` aren't supported. (Code at the top level of a file is checked since [docs/54](54-top-level-code.md).)

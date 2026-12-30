@@ -1709,6 +1709,23 @@ let () =
   bad "not by one that changes" [ x; n ] (t_plus (Id "n"))
     (grow (var "i"))
     "must keep its shape in the loop, or grow by the same amount";
+  (* what a loop leaves is only known if it runs *)
+  let must a b = Must (Cmp (CmpLt, a, b), "it never runs") in
+  let over body = [ For ("i", Lit 0, Lit 3, [], body); Return (var "x") ] in
+  let same = arr [ Id "t"; Id "d" ] in
+  ok "it may hold" [ x; n ] same [ must (Lit 0) (var "n"); Return (var "x") ];
+  bad "it can't" [ x ] same
+    [ must (Lit 0) (Lit 0); Return (var "x") ]
+    "it never runs";
+  ok "it may in each iteration" [ x ] same (over [ must (var "i") (Lit 3) ]);
+  bad "it can't in the first" [ x ] same
+    (over [ must (Lit 0) (var "i") ])
+    "it never runs";
+  bad "it can't in any" [ x ] same
+    (over [ must (var "i") (Lit 0) ])
+    "it never runs";
+  ok "it isn't reached" [ x ] same
+    [ For ("i", Lit 0, Lit 0, [], [ must (Lit 0) (Lit 0) ]); Return (var "x") ];
   ok "SetAt binds a new dim in a parameter"
     [ x; ("y", arr [ Id "t"; Id "e" ]) ]
     (arr [ Id "t"; Add (Id "d", Id "e") ])

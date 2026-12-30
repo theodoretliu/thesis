@@ -305,6 +305,8 @@ partial def stmt (j : Json) : R Stmt := do
   | ("Unpack", [l, t]) => return .unpack (← listOf str l) (← term t)
   | ("Assume", [c]) => return .assume (← constr c)
   | ("Assert", [c]) => return .assert (← cond c)
+  -- an error if it can't hold, and else the same
+  | ("Must", [c, _]) => return .assert (← cond c)
   | ("Cond", [c, a, b, _]) => return .cond (← cond c) (← listOf stmt a) (← listOf stmt b)
   | ("Raise", []) => return .raise
   | ("Never", [_]) => return .never

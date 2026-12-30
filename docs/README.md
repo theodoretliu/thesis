@@ -89,6 +89,7 @@ methods check.
 | scripts | `main()`, the arguments of a script, and batches from a `DataLoader` | done | [55-arguments-and-loaders.md](55-arguments-and-loaders.md) |
 | scripts | Classes of datasets, and the batches of their items | done | [56-dataset-classes.md](56-dataset-classes.md) |
 | scripts | Functions without annotations, checked where the top level calls them | done | [57-followed-calls.md](57-followed-calls.md) |
+| scripts | Names that are read after the loop that assigns them | done | [58-after-loops.md](58-after-loops.md) |
 
 ## Scorecard after steps 0–9
 

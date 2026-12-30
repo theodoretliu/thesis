@@ -45,6 +45,7 @@ SHOWN = {
     "data_lengths": " (the lengths)",
     "data_like": " (the other arrays)",
     "data_some": " (a part)",
+    "loop_end": " (it has a `break`)",
 }
 
 

@@ -1702,8 +1702,6 @@ class Loops(unittest.TestCase):
         loop = "for layer in self.layers:"
         for lines, msg in [
             ([loop, "    return x"], "`return` inside a loop"),
-            ([loop, "    y = x", "return y"], "`y` is assigned in a loop's body"),
-            ([loop, "    pass", "return layer(x)"], "`layer` is assigned in a loop's body"),
             ([loop, "    pass", "else:", "    pass", "return x"], "`for ... else`"),
             (
                 ["for i in zip(x, x):", "    pass", "return x"],

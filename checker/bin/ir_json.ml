@@ -168,6 +168,7 @@ let rec stmt (j : Yojson.Safe.t) : stmt =
   | `List [ `String "Unpack"; xs; t ] -> Unpack (list string xs, term t)
   | `List [ `String "Assume"; c ] -> Assume (constr c)
   | `List [ `String "Assert"; c ] -> Assert (cond c)
+  | `List [ `String "Must"; c; m ] -> Must (cond c, string m)
   | `List [ `String "Cond"; c; a; b; names ] ->
       Cond (cond c, list stmt a, list stmt b, list string names)
   | `List [ `String "Raise" ] -> Raise

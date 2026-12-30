@@ -123,10 +123,6 @@ class RangeLoops(Checks):
                 "for i in x:\n        x = x + i\n    return x",
                 "`for` is only supported over a range",
             ),
-            (
-                "for i in range(n):\n        y = x\n        if i > 3:\n            break\n    return y",
-                "assigned in a loop's body",
-            ),
         ]:
             with self.subTest(body):
                 self.rejects(f + body, msg)
@@ -4914,12 +4910,15 @@ class ModulesMadeHere(Checks):
             ("4, 4", "4, 5"),
         )
         self.check(
+            ("for i in range(2):", "    net = Net(4, 3)", "return net(x)"),
+            ("Net(4, 3)", "Net(4, 2)"),
+        )
+        self.check(
             ("net = Net(4, 4)", "for i in range(k):", "    x = net(x)", "return make(3)(x)"),
             ("4, 4", "4, 5"),
         )
         for lines in [
             ("net = Net(4, 3)", "for i in range(k):", "    net = Net(4, 5)", "return net(x)"),
-            ("for i in range(k):", "    net = Net(4, 3)", "return net(x)"),
         ]:
             with self.subTest(lines):
                 self.rejects(self.body(*lines), "in f")
@@ -5735,6 +5734,60 @@ class TopLevel(Checks):
             def f(x: Float[Tensor, "2 3"]) -> Tuple[Int[Tensor, ""], Int[Tensor, "2"]]:
                 return x.argmax(), torch.argmax(x, 1)
         """)
+
+    def test_after_a_loop(self):
+        """What the last iteration leaves is known after a loop that runs."""
+        f = """
+            from torch.utils.data import DataLoader, TensorDataset
+
+            net = Net(8, 3)
+            data = TensorDataset(torch.randn(100, 8), torch.randint(0, 3, (100,)))
+            loader = DataLoader(data, batch_size=30)
+
+            def shape(x: Float[Tensor, "a b"], b: int) -> int:
+                return 0
+
+            {code}
+        """
+
+        def code(*lines):
+            return f.format(code=("\n" + " " * 12).join(lines))
+
+        batches = "for x, y in loader:"
+        for lines, right, wrong in [
+            ([batches, "    z = net(x)"], "shape(z, 3)", "shape(z, 4)"),
+            ([batches, "    z = net(x)"], "net(x)", "net(z)"),
+            (["for i, (x, y) in enumerate(loader):", "    pass"], "print(x[: i + 1])", "print(x[5, i, 0])"),
+            (["for i in range(4):", "    z = torch.ones(2, i)"], "shape(z, 3)", "shape(z, 4)"),
+            (["for i in range(1, 4):", "    pass"], "shape(torch.ones(2, i), 3)", "net(i)"),
+            (["for i in range(3):", f"    {batches}", "        z = net(x)"], "shape(z, 3)", "net(z)"),
+            (["z = 0", batches, "    z = net(x)"], "shape(z, 3)", "net(z)"),
+            (["z = torch.ones(5)", batches, "    z = net(x)"], "shape(z, 3)", "net(z)"),
+            (["z = None", batches, "    z = net(x)"], "shape(z, 3)", "net(z)"),
+            (["z = torch.ones(5)", "for i in range(0):", "    z = 2"], "z.view(5)", "z.view(2)"),
+            ([batches, "    z = net(x)", "    if len(x) < 9:", "        break"], "shape(z, 3)", "net(z)"),
+            ([batches, "    if len(x) < 9:", "        z = x", "        break", "    z = 2 * x"], "net(z)", "shape(z, 3)"),
+            (["for i in range(9):", "    z = torch.ones(2, i)", "    if len(data) > i:", "        break"], "z.view(i, 2)", "shape(z, 8)"),
+            (["a = [torch.ones(2, 3) for _ in range(4)]", "for z in a:", "    pass"], "shape(z, 3)", "net(z)"),
+            # x in the second loop is another one
+            (["for i in range(0):", "    x = 1", batches, "    pass"], "net(x)", "shape(x, 3)"),
+            (["for x in range(0):", "    pass"], "print(torch.stack([torch.ones(2) * x for x in range(3)]))", "net(torch.ones(2))"),
+        ]:  # fmt: skip
+            with self.subTest(lines):
+                self.runs(code(*lines, right))
+                self.fails(code(*lines, wrong))
+        self.fails(
+            code("for i in range(0):", "    z = 1", "print(z)"), "the loop never runs, so `z`"
+        )
+        inner = ["for i in range(3):", "    for j in range(i, i):", "        z = 1", "    print(j)"]
+        self.fails(code(*inner), "the loop never runs, so `j`")
+        # it's assumed to run if that isn't known
+        part = "n = int(0.9 * len(data))"
+        self.runs(code(part, "for i in range(n):", "    z = torch.ones(2, 3)", "shape(z, 3)"))
+        # it was thought to be None in each iteration
+        for test in ("z is not None", "z is None"):
+            lines = ["z = None", batches, f"    if {test}:", "        net(z)", "    z = x"]
+            self.runs(code(*lines), ["`z` is None before the loop"])
 
     def test_followed_calls(self):
         """Functions without annotations are checked where they're called."""
