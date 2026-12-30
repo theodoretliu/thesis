@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import calls, ir, toplevel, values
+from . import calls, gather, ir, toplevel, values
 from .signatures import FrontendError
 from .translate import Stubs, load_stubs, translate
 
@@ -227,6 +227,8 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
         for fn in followed:
             if fn.lineno <= line <= (fn.end_lineno or fn.lineno):
                 message = message.replace(f"in {toplevel.NAME}", f"in {fn.name}", 1)
+        if line in t.gathered_lines:
+            message = gather.said(message)
         return line, values.said(calls.unmarked(message))
 
     errors, notes = [place(*e) for e in errors], [place(*n) for n in notes]

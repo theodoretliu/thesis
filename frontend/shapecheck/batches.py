@@ -37,7 +37,9 @@ CONSTRUCTORS = {
     DATA + "random_split": ["dataset!", "lengths!", "generator"],
 }
 # progress bars, which give what they're given
-BARS = {"tqdm.tqdm", "tqdm.auto.tqdm", "tqdm.notebook.tqdm", "tqdm.std.tqdm"}
+TQDM = ("tqdm", "tqdm.auto", "tqdm.notebook", "tqdm.std")
+BARS = {f"{m}.tqdm" for m in TQDM}
+RANGES = {f"{m}.trange" for m in TQDM}  # tqdm(range(...))
 
 SHOWN = {
     "data_batch": " (whose last batch may be smaller)",
@@ -47,6 +49,11 @@ SHOWN = {
     "data_like": " (the other arrays)",
     "data_some": " (a part)",
     "loop_end": " (it has a `break`)",
+    "range_count": " with a step",
+    "range_rows": " (a batch)",
+    "gathered": " (of each batch)",
+    "gathered_all": " of the batches",
+    "gathered_some": " of batches",
 }
 
 
@@ -87,6 +94,9 @@ class Batches:
         """What tqdm(xs, ...) goes over."""
         while isinstance(e, ast.Call) and self.qualname(e.func) in BARS and e.args:
             e = e.args[0]
+        if isinstance(e, ast.Call) and self.qualname(e.func) in RANGES:
+            over = ast.copy_location(ast.Name("range", ast.Load()), e)
+            return ast.copy_location(ast.Call(over, e.args, []), e)
         return e
 
     def dataset(self, e: ast.expr) -> Data | None:

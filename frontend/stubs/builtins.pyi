@@ -104,6 +104,33 @@ def data_batches(x: Shaped[Tensor, "n *A"], size: int) -> Dim["(n + size - 1) //
     assert size >= 1
 def data_full_batches(x: Shaped[Tensor, "n *A"], size: int) -> Dim["n // size"]:
     assert size >= 1
+# how many ints a range gives. start and stop change places if it goes down
+def range_count(start: int, stop: int, step: int) -> Dim["(stop - start + step - 1) // step"]:
+    assert step >= 1
+def range_rows(start: int, stop: int, step: int) -> Dim["min(stop-start,step)"]: ...
+# lists of what's made of each batch (see gather.py)
+@overload
+def gathered(x: Shaped[Tensor, "k *R"], rows: int) -> Shaped[Tensor, "1 *R"]:
+    assert k == rows
+@overload
+def gathered(x: Shaped[Tensor, "1 *R"], rows: int) -> Shaped[Tensor, "2 *R"]: ...
+@overload
+def gathered(x: Shaped[Tensor, "k *R"], rows: int) -> Shaped[Tensor, "3 *R"]: ...
+@overload
+def gathered_all(tensors: Shaped[Tensor, "m 1 *R"], rows: int) -> Shaped[Tensor, "rows *R"]:
+    assert m >= 1 and rows >= 0
+@overload
+def gathered_all(tensors: Shaped[Tensor, "m 2 *R"], rows: int) -> Shaped[Tensor, "m *R"]:
+    assert m >= 1
+@overload
+def gathered_all(tensors: Shaped[Tensor, "m k *R"], rows: int) -> Shaped[Tensor, "total *R"]:
+    assert m >= 1
+@overload
+def gathered_some(tensors: Shaped[Tensor, "m 2 *R"]) -> Shaped[Tensor, "m *R"]:
+    assert m >= 1
+@overload
+def gathered_some(tensors: Shaped[Tensor, "m k *R"]) -> Shaped[Tensor, "total *R"]:
+    assert m >= 1
 def loop_last(start: int, stop: int) -> Dim["stop - 1"]:
     assert start < stop
 # the length is how many iterations run before the last one, if there's a `break`

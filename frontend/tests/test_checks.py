@@ -118,7 +118,6 @@ class RangeLoops(Checks):
     def test_unsupported(self):
         f = 'def f(x: Float[Tensor, "n"], n: int) -> Float[Tensor, "n"]:\n    '
         for body, msg in [
-            ("for i in range(0, n, 2):\n        x = x + 1\n    return x", "only `range(n)`"),
             (
                 "for i in x:\n        x = x + i\n    return x",
                 "`for` is only supported over a range",
@@ -5802,6 +5801,114 @@ class TopLevel(Checks):
         self.runs(code.format("print(x)"))
         self.runs(code.format("y.view(3)"))
         self.fails(code.format("(y + torch.ones(3)).view(3)"), "different shapes")
+
+    def test_batches_by_hand(self):
+        """Loops over range(0, n, batch_size), and x[i : i + batch_size] in them."""
+        code = """
+            from tqdm import tqdm, trange
+
+            net = Net(8, 3)
+            x, y = torch.randn(12, 8), torch.randint(0, 3, (12,))
+            size = 4
+            for i in range({}):
+                xb, yb = x[i : i + size], y[i : i + size]
+                {}
+        """
+        loss = "F.cross_entropy(net(xb), yb)"
+        for over in ["0, 12, size", "0, len(x), 5", "8, -1, -4", "0, x.shape[0], size"]:
+            self.runs(code.format(over, loss))
+        self.runs(code.format("0, 12, size", "xb.view(4, 8)"))
+        self.fails(code.format("0, 12, 5", "xb.view(5, 8)"), "not provable")
+        self.fails(code.format("0, 14, size", "xb.view(4, 8)"), "not provable")
+        self.fails(code.format("0, 12, size", "net(xb.T)"), "expected d = 8, got 4")
+        self.fails(
+            code.format("0, 12, size", "F.cross_entropy(net(xb), y[i : i + 3])"), "expected n = 4"
+        )
+        self.fails(code.format("0, 12, 0", loss), "a range can't have a step of 0")
+        for over in [
+            "for i in tqdm(range(0, 12, 4)):", "for i in trange(0, 12, 4):",
+            "for i in tqdm(range(9), desc='x'):", "for k, i in enumerate(range(0, 12, 4)):",
+            "for k, i in tqdm(enumerate(range(12))):", "for i in range(11, -1, -1):",
+        ]:  # fmt: skip
+            with self.subTest(over):
+                body = f"""
+                    from tqdm import tqdm, trange
+
+                    x = torch.randn(12, 8)
+                    {over}
+                        y = x[i].view({{}})
+                """
+                self.runs(body.format(8))
+                self.fails(body.format(9), "prod(A) = 8 = prod(B) = 9")
+
+    def test_joined_batches(self):
+        """What's made of each batch, joined, though the last batch may be smaller."""
+        code = """
+            from torch.utils.data import DataLoader, TensorDataset
+
+            net = Net(8, 3)
+            x = torch.randn(10, 8)
+            outs = []
+            {}
+        """
+        by_hand = "for i in range(0, 10, 4):\n                outs.append(net(x[i : i + 4]))"
+        loader = "DataLoader(TensorDataset(x), batch_size=4)"
+        loaded = f"for (xb,) in {loader}:\n                outs.append(net(xb))"
+        for loop in [by_hand, loaded]:
+            for after, right, wrong in [
+                ("torch.cat(outs).view({})", "10, 3", "12, 3"),
+                ("torch.cat(outs, dim=0).view({})", "10, 3", "3, 4, 3"),
+                ("outs = torch.cat(outs); outs.argmax(1).view({})", "10", "12"),
+                ("torch.cat(outs)[{}].view(3)", "9", "10"),
+            ]:
+                lines = "\n            ".join([loop, *after.split("; ")])
+                with self.subTest(lines):
+                    self.runs(code.format(lines.format(right)))
+                    self.fails(code.format(lines.format(wrong)))
+            # one that has a row for each batch
+            each = loop.replace("))", ").mean(0, keepdim=True))")
+            self.runs(code.format(each + "\n            torch.cat(outs).view(3, 3)"))
+            self.fails(code.format(each + "\n            torch.cat(outs).view(10, 3)"))
+        # with a `break` or an `if`, how many rows isn't known
+        some = by_hand + "\n                if i > 5: break\n            y = torch.cat(outs)"
+        self.runs(code.format(some + "\n            y.view(-1, 3); y.argmax(1)"))
+        self.fails(code.format(some + "\n            y.view(10, 3)"), "not provable")
+        # rows that a mask chooses, and a name that's used again
+        masked = by_hand.replace("net(x[i : i + 4])", "x[i : i + 4][x[i : i + 4, 0] > 0]")
+        again = "\n            torch.cat(outs).view(-1, 8)\n            outs = []\n            "
+        self.runs(code.format(masked + again + by_hand + "\n            torch.cat(outs)[9]"))
+        nothing = by_hand.replace("outs.append(net(x[i : i + 4]))", "net(x[i : i + 4])")
+        self.fails(
+            code.format(nothing + "\n            torch.cat(outs)"),
+            "`torch.cat` needs an array, and nothing is added to `outs`",
+        )
+        both = "ys, zs = [], [x]; ys, zs = torch.cat(ys), torch.cat(zs)"
+        self.fails(code.format("\n            ".join(both.split("; "))), "nothing is added to `ys`")
+        self.runs(code.format("ys, zs = [], []\n            " + loaded.replace("outs", "ys")))
+        # what else is done with a list needs arrays of one shape
+        self.fails(code.format(by_hand + "\n            torch.stack(outs)"), "same shape")
+
+    def test_batches_in_functions(self):
+        """They're checked for any batch size."""
+        code = """
+            class Model(nn.Module):
+                def __init__(self, d: int, c: int):
+                    super().__init__()
+                    self.lin = nn.Linear(d, c)
+
+                def predict(self, x: Float[Tensor, "n d"], size: int) -> Float[Tensor, "{}"]:
+                    outs = []
+                    for i in range(0, len(x), size):
+                        outs.append(self.lin(x[i : i + {}]))
+                    return torch.cat(outs)
+
+            model = Model(8, 3)
+            model.predict(torch.randn(10, 8), {}).view(10, 3)
+        """
+        self.runs(code.format("n c", "size", 4))
+        self.fails(code.format("n c", "size", 0))
+        for wrong in [code.format("c n", "size", 4), code.format("n c", "size + 1", 4)]:
+            self.assertIn("in Model.predict", self.report(wrong).errors[0])
 
     def test_values(self):
         """The largest value in an array of ints, where it's an index or a label."""

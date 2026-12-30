@@ -64,6 +64,7 @@ from . import (
     comprehensions,
     conditions,
     datasets,
+    gather,
     ir,
     patterns,
     toplevel,
@@ -72,6 +73,7 @@ from . import (
 from .batches import Batches, Data, unpacked
 from .configs import OR_STR, Building, PostInit, Unmodeled, dataclass_fields, moved, number_or_str
 from .dtypes import BOOLS, INTS, NUMBER, Dtypes, Every, Kind, clash, of_annotation
+from .gather import Gathered
 from .ir import Json
 from .shapes import Scope, ShapeError
 from .signatures import (
@@ -234,6 +236,16 @@ class ModuleItems:
     inst: Instance
     indexed: bool  # whether inst's terms use INDEX
     bounds: Callable[[], list[Json]]  # the first index, and the one past the last
+
+
+@dataclass
+class Stepped:
+    """The ints of range(a, b, step), from which x[i : i + step] are batches."""
+
+    count: Json  # how many there are
+    item: Callable[[Json], Json]  # the one with a given index
+    rows: Callable[[Json], Json] | None = None  # how many are in the batch from i
+    whole: Json | None = None  # and in all batches
 
 
 @dataclass
@@ -614,6 +626,8 @@ LIST_FUNCTIONS = {
     "torch.concat": "builtins.list_cat",
 }
 
+CATS = {"torch.cat", "torch.concat"}
+
 # functions that take a dim, or a tuple of them to do the same for each
 OVER_DIMS = {"mean", "sum", "amax", "amin", "std", "var", "logsumexp", "flip"}
 
@@ -872,6 +886,9 @@ class Translator(Dtypes, Batches, Values):
         # names of arrays that something writes into
         self.largest_of: dict[str, Bounds] = {}
         self.written: set[str] = set()
+        self.gathered: dict[str, Gathered] = {}  # lists of what's made of batches
+        self.gathered_lines: set[int] = set()  # where something's appended to one
+        self.empty: set[str] = set()  # the lists that nothing's added to
         self.in_lists: dict[str, Bounds] = {}  # and the largest in the arrays of lists
         self.filled_once: set[str] = set()
         # the locals that are datasets and loaders (see batches.py)
@@ -1248,7 +1265,9 @@ class Translator(Dtypes, Batches, Values):
 
         def rewritten(node: ast.stmt) -> ast.stmt:
             if isinstance(node, ast.FunctionDef) and node.name != "__init__":
-                return comprehensions.hoisted(node, joins)
+                node = comprehensions.hoisted(node, joins)
+                gather.mark(node, lambda f: self.qualname(f) in CATS)
+                return node
             if isinstance(node, ast.ClassDef):
                 node = copy.copy(node)
                 node.body = [rewritten(m) for m in node.body]
@@ -2842,6 +2861,8 @@ class Translator(Dtypes, Batches, Values):
         self.drawn = {}
         self.data = {}
         self.gone_over = training.only_gone_over(f.node)
+        self.gathered = {}
+        self.empty = gather.always_empty(f.node, lambda e: self.qualname(e) in LIST_FUNCTIONS)
         self.parameter_values(f.node, all_args(f.node))
         self.growing = appended_names(f.node.body)
         self.own_names = {x for s in f.node.body for x in toplevel.stored(s)}
@@ -3399,16 +3420,17 @@ class Translator(Dtypes, Batches, Values):
 
         If names are kept or replaced, it's a loop over all iterations but the
         last, and comes with what binds the variables of that one."""
-        bounds = self.range_bounds(s.iter)
-        over, targets = s.iter, [s.target]
+        over, targets = self.progress(s.iter), [s.target]
         if isinstance(over, ast.Call) and self.is_builtin(over.func, "enumerate"):
             if not (isinstance(s.target, ast.Tuple) and len(s.target.elts) == 2):
                 raise FrontendError("`enumerate` gives pairs, e.g. `for i, x in enumerate(xs)`", s)
             if len(over.args) != 1 or over.keywords:
                 raise FrontendError("`enumerate` with a start isn't supported", over)
             over, targets = over.args[0], s.target.elts
-        over = self.progress(over)
-        counted, loaded = len(targets) == 2, self.dataset(over)
+        over, counted = self.progress(over), len(targets) == 2
+        stepped = self.stepped(over, counted)
+        bounds = self.range_bounds(over) if stepped is None else (ir.Lit(0), stepped.count)
+        loaded = None if bounds else self.dataset(over)
         if loaded is not None:
             if loaded.size is None:
                 raise FrontendError("a loop over a dataset is only supported with a DataLoader", s)
@@ -3494,7 +3516,7 @@ class Translator(Dtypes, Batches, Values):
             var = self.assign(target)
             if items is None and (arrays is None or drawn is not None):
                 self.dtypes[target] = NUMBER
-            if items is None and arrays is None and loaded is None:
+            if items is None and arrays is None and loaded is None and stepped is None:
                 return var, []
             index = f"{var} (index)"
             first: list[Json] = []
@@ -3504,6 +3526,8 @@ class Translator(Dtypes, Batches, Values):
             elif arrays is not None:
                 item = ir.Slice(arrays, [ir.IndexItem(ir.Var(index))])
                 first = [ir.Let(var, item if drawn is None else drawn)]
+            elif stepped is not None:
+                first = [ir.Let(var, stepped.item(ir.Var(index)))]
             if counted:
                 # enumerate counts from 0, whichever range numbers the modules
                 count = ir.Var(index)
@@ -3514,8 +3538,24 @@ class Translator(Dtypes, Batches, Values):
                 self.dtypes[targets[0].id] = NUMBER
             if loaded is not None:
                 first += self.batch(loaded, batch, over)
+            for name, always in gathers.items():
+                # a list of what's made of each batch, see gather.py
+                if loaded is not None:
+                    length = self.stubs.functions["builtins.len"]
+                    rows, whole = (
+                        self.stub_call(length, [("x", ir.Var(x))], {}, s)
+                        for x in ("(the batch)", loaded.arrays[0])
+                    )
+                else:
+                    rows, whole = stepped.rows(ir.Var(var)), stepped.whole
+                size = f"(the rows of {name})"
+                first.append(ir.Let(size, rows))
+                self.gathered[name] = Gathered(ir.Var(size), whole if always else None)
             return index, first
 
+        gathers = {}
+        if (loaded is not None and not loaded.full) or (stepped is not None and stepped.rows):
+            gathers = getattr(s, "gathers", {})
         last, setup, whole = None, [], bounds
         if peeled:
             # which one is last isn't known if there's a `break`
@@ -3676,6 +3716,55 @@ class Translator(Dtypes, Batches, Values):
             return [*self.before, ir.At(s.lineno, self.text(s), node)], False
         finally:
             self.before, self.jumps, self.following = outer, jumps, following
+
+    def stepped(self, e: ast.expr, counted: bool) -> Stepped | None:
+        """What range(a, b, step) gives, or range(n) if its ints are counted."""
+        if not (isinstance(e, ast.Call) and self.is_builtin(e.func, "range")):
+            return None
+        if e.keywords or not (len(e.args) == 3 or counted and e.args):
+            return None
+        args = e.args if len(e.args) > 1 else [ast.copy_location(ast.Constant(0), e), *e.args]
+        step = args[2] if len(args) == 3 else ast.copy_location(ast.Constant(1), e)
+        down = isinstance(step, ast.UnaryOp) and isinstance(step.op, ast.USub)
+        if is_zero(step):
+            raise Mistake(f"a range can't have a step of 0: `{self.text(e)}`", e)
+        # the range is made once, whatever the loop does to what it's made from
+        terms = []
+        for x, what in zip([*args[:2], step.operand if down else step], ("start", "stop", "step")):
+            x = self.term(x)
+            terms.append(x if x[0] == "Lit" else ir.Var(self.named(f"the {what}", x, e, NUMBER)))
+        start, stop, by = terms
+        span = [stop, start] if down else [start, stop]
+        count = self.helper("range_count", "range", [*span, by], e)
+        i, low, index = ir.Id("i"), ir.Id("start"), ir.Id("index")
+        moved = ir.binop("Mul", ir.Id("step"), index)
+        if down:
+            facts = [
+                ["Le", i, low],
+                ["Lt", ir.Id("stop"), i],
+                ["Eq", low, ir.binop("Add", i, moved)],
+            ]
+        else:
+            facts = [
+                ["Le", low, i],
+                ["Lt", i, ir.Id("stop")],
+                ["Eq", i, ir.binop("Add", low, moved)],
+            ]
+        name = "one of the ints of a range" + (" that goes down" if down else "")
+        params = [[n, ir.IntType()] for n in ("start", "stop", "step", "index")]
+        self.env[name] = [ir.signature(params, ["IntExpr", i], [], ["i"], facts)]
+
+        def item(k: Json) -> Json:
+            return ir.Call(name, [start, stop, by, k])
+
+        def rows(i: Json) -> Json:
+            return self.helper("range_rows", "range", [i, stop, by], e)
+
+        if down or len(args) < 3:
+            return Stepped(count, item)
+        minus = self.stubs.functions["operator.sub"]
+        whole = self.stub_call(minus, [("a", stop), ("b", start)], {}, e)
+        return Stepped(count, item, rows, whole)
 
     def range_bounds(self, e: ast.expr) -> tuple[Json, Json] | None:
         """The terms for a and b in range(a, b), or 0 and n in range(n)."""
@@ -4535,7 +4624,12 @@ class Translator(Dtypes, Batches, Values):
                 )
             t = ir.Var(self.locals[xs.id])
             for x in items:
-                t = ir.Append(t, self.term(x))
+                item = self.term(x)
+                if xs.id in self.gathered:
+                    self.gathered_lines.add(s.lineno)
+                    size = self.gathered[xs.id].size
+                    item = self.helper("gathered", self.text(s.value.func), [item, size], s)
+                t = ir.Append(t, item)
             self.appended(xs, items)
             return ir.Let(self.locals[xs.id], t)
         if isinstance(s, ast.AugAssign):
@@ -4546,6 +4640,9 @@ class Translator(Dtypes, Batches, Values):
             # called for what it does. nothing a call can do changes the shape
             # of an array that the caller has: see in_place
             return ir.Let(f"({self.text(s)})", self.term(s.value))
+        operators = (ast.Subscript, ast.BinOp, ast.UnaryOp, ast.Attribute)
+        if isinstance(s, ast.Expr) and isinstance(s.value, operators):
+            return ir.Let(f"({self.text(s)})", self.term(s.value))  # it may still fail
         if isinstance(s, ast.Return) and self.making is not None:
             value = s.value
             made = self.made(value) if isinstance(value, ast.Call) else None
@@ -4699,6 +4796,7 @@ class Translator(Dtypes, Batches, Values):
         self.nones.discard(name)
         self.dtypes.pop(name, None)
         self.lists.discard(name)
+        self.gathered.pop(name, None)
         self.permuted.pop(name, None)
         self.drawn.pop(name, None)
         self.data.pop(name, None)
@@ -5214,9 +5312,20 @@ class Translator(Dtypes, Batches, Values):
         grid = self.grid(e)
         if grid is not None:
             args = [ast.copy_location(ast.List(list(grid), ast.Load()), e)]
+        if (
+            q in LIST_FUNCTIONS
+            and args
+            and isinstance(args[0], ast.Name)
+            and (args[0].id in self.empty or getattr(args[0], "empty", False))
+        ):
+            raise Mistake(f"`{q}` needs an array, and nothing is added to `{args[0].id}`", e)
         xs = self.list_local(args[0]) if args else None
         if xs is not None and self.is_builtin(f, "len"):
             args[0] = ("x", xs)
+        if xs is not None and q in CATS and args[0].id in self.gathered:
+            total = self.gathered[args[0].id].total
+            name = "gathered_some" if total is None else "gathered_all"
+            return self.helper(name, q, [xs, *([] if total is None else [total])], e)
         if xs is not None and q in LIST_FUNCTIONS:
             callee = self.stubs.functions[LIST_FUNCTIONS[q]]
             named = Callee(f"{q} of a list", callee.overloads)

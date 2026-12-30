@@ -30,7 +30,7 @@ def hoisted(f: ast.FunctionDef, joins: Callable[[ast.expr], bool]) -> ast.Functi
 
 def _block(stmts: list[ast.stmt], joins: Callable[[ast.expr], bool]) -> list[ast.stmt]:
     out: list[ast.stmt] = []
-    for s in stmts:
+    for s in [x for y in stmts for x in separated(y)]:
         if isinstance(s, (ast.FunctionDef, ast.ClassDef)):
             out.append(s)
             continue
@@ -47,6 +47,23 @@ def _block(stmts: list[ast.stmt], joins: Callable[[ast.expr], bool]) -> list[ast
             s = _statement(s, joins, out)
         out.append(s)
     return out
+
+
+def separated(s: ast.stmt) -> list[ast.stmt]:
+    """`xs, ys = [], []` as an assignment for each, if none of them reads what another
+    assigns."""
+    if not (isinstance(s, ast.Assign) and len(s.targets) == 1):
+        return [s]
+    to, value = s.targets[0], s.value
+    if not (isinstance(to, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List))):
+        return [s]
+    names = {x.id for x in to.elts if isinstance(x, ast.Name)}
+    if not len(names) == len(to.elts) == len(value.elts):
+        return [s]
+    if any(isinstance(n, ast.Starred) or getattr(n, "id", None) in names for n in ast.walk(value)):
+        return [s]
+    pairs = zip(to.elts, value.elts)
+    return [ast.copy_location(ast.Assign([t], v), s) for t, v in pairs]
 
 
 def _statement(s: ast.stmt, joins: Callable[[ast.expr], bool], out: list[ast.stmt]) -> ast.stmt:

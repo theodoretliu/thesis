@@ -92,6 +92,7 @@ methods check.
 | scripts | Names that are read after the loop that assigns them | done | [58-after-loops.md](58-after-loops.md) |
 | scripts | Functions without annotations that return early | done | [59-early-returns.md](59-early-returns.md) |
 | scripts | Token ids, positions and labels that are too large | done | [60-values.md](60-values.md) |
+| scripts | Batches taken with `range(0, n, batch_size)`, and lists of what's made of them | done | [61-batches-by-hand.md](61-batches-by-hand.md) |
 
 ## Scorecard after steps 0–9
 

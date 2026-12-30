@@ -159,7 +159,8 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
 - `a if test else b`, where the test isn't known until the code runs. Each branch is checked given what the
   test says about ints, and the result is whichever ran: `x if x.size(1) <= k else x[:, -k:]` has
   `t if t <= k else k` columns. Any other test (a float's sign, a one-element tensor) says nothing.
-- `for i in range(n):` and `range(a, b)`. A local the body reassigns must keep its shape or grow by the
+- `for i in range(n):`, `range(a, b)` and `range(a, b, step)`, also in `enumerate` or `tqdm` (see
+  [docs/61-batches-by-hand.md](../docs/61-batches-by-hand.md)). A local the body reassigns must keep its shape or grow by the
   same amount in each iteration, so `idx = torch.cat((idx, next), dim=1)` leaves `t + max(0, n)` columns.
   The first iteration may be unlike the others, and an int that changes in another way is some int
   afterwards. After a loop with a `break`, a dim that isn't the same at every way out is known at most to be
