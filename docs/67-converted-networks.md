@@ -38,4 +38,4 @@ The core, the IR and the proofs are the same.
 - `self.model.half()` in a method, and a conversion in a function within a function, turn off the errors about weights for the file.
 - A network made in a loop has no identity, so converting one does that too.
 - `self.half()` and `self.layer = nn.Linear(4, 4).half()` in `__init__` aren't supported.
-- The shapes in a `try` still aren't checked: only this pass goes into one.
+- The shapes in a `try` aren't checked here: only this pass goes into one. [68-tries.md](68-tries.md) does that.

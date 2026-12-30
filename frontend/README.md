@@ -208,6 +208,7 @@ is in `stubs/names.json` too: `names.py` calls them to find out. See [docs/63-dt
 through attributes, datasets and calls: see [docs/66-followed-dtypes.md](../docs/66-followed-dtypes.md).
 `weights.py` keeps the dtype of each network's weights, which `model.half()` changes: see
 [docs/67-converted-networks.md](../docs/67-converted-networks.md).
+`tries.py` rewrites each `try` into an `if`, or into its statements: see [docs/68-tries.md](../docs/68-tries.md).
 
 ## Optional parameters
 

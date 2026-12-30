@@ -100,6 +100,7 @@ from .signatures import (
     typ_of,
 )
 from .specialise import Generic, Raises, Specialiser
+from .tries import without_tries
 from .values import Bounds, Values, by_name, finished, items_of
 
 # ---- stubs ----
@@ -3826,6 +3827,8 @@ class Translator(Dtypes, Batches, Values, Masks):
         if hasattr(test, "flag"):
             # args.eval: both branches are checked
             return ir.Truth(ir.Opaque(test.flag, test.flag, ir.Scalar()))
+        if hasattr(test, "stopped"):
+            return ir.Truth(ir.Scalar())  # whether a try was: see tries.py
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             c = self.condition(test.operand)
             return (not c) if isinstance(c, bool) else ir.Not(c)
@@ -4729,7 +4732,8 @@ class Translator(Dtypes, Batches, Values, Masks):
             ast.Expr: "an expression statement", ast.Break: "`break`",
             ast.Continue: "`continue`",
         }.get(type(s), "this statement")  # fmt: skip
-        raise FrontendError(f"{kind} isn't supported yet: `{self.text(s)}`", s)
+        why = f": {s.why} isn't supported yet" if hasattr(s, "why") else " isn't supported yet"
+        raise FrontendError(f"{kind}{why}: `{self.text(s)}`", s)
 
     def augmented(self, s: ast.AugAssign) -> Json | None:
         """x += v. An int is reassigned, but an array is written in place, so
@@ -7022,4 +7026,5 @@ def translate(
     misuses, t.probabilities = kinds.find(tree, stubs)  # translating changes the tree
     t.misuses = {m.line: m for m in misuses}
     without_aliases(tree)
+    without_tries(tree)
     return t.translate(tree), t

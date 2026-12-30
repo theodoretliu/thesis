@@ -32,6 +32,7 @@ from typing import Any
 
 from . import elements
 from .signatures import last_name as last
+from .tries import UNRELATED, caught, reraises
 from .weights import CONVERTS, MAY_CONVERT, SAME, Weights, identities, part_of, union
 
 MODULE, FUNCTION, CLASS, NETWORK = "module", "function", "class", "network"
@@ -61,13 +62,6 @@ SETTERS = ("attr", "register", "add_module", "patch")
 RETURNS_SELF = {"to", "cuda", "cpu", "train", "eval", "float", "double", "half", "bfloat16", "type"}
 RETURNS_SELF |= {"requires_grad_", "to_empty", "apply"}
 COLLATED = {NUMBER, STRING, SHAPE, TUPLE, LIST, NONE}  # what's something else in a batch
-# exceptions that none of the mistakes that are found here raises
-UNRELATED = {"KeyboardInterrupt", "SystemExit", "GeneratorExit", "StopIteration", "EOFError"}
-UNRELATED |= {"ImportError", "ModuleNotFoundError", "PackageNotFoundError", "OSError", "IOError"}
-UNRELATED |= {"FileNotFoundError", "FileExistsError", "PermissionError", "TimeoutError"}
-UNRELATED |= {"ConnectionError", "JSONDecodeError", "UnicodeDecodeError", "KeyError"}
-UNRELATED |= {"ZeroDivisionError", "OverflowError", "MemoryError", "OutOfMemoryError"}
-UNRELATED |= {"CalledProcessError", "Empty", "Full"}
 IS_MAIN = "__name__ == '__main__'"
 LOOSE = {"batch", "item", "parts", "result"}  # names of tuples whose size isn't said here
 LISTS_OF_NETWORKS = ("torch.nn.ModuleList", "torch.nn.Sequential")
@@ -1709,18 +1703,6 @@ def defaults(f: ast.FunctionDef) -> list[tuple[str, ast.expr]]:
 
 def decorators(f: ast.FunctionDef) -> set[str]:
     return {last(d.func if isinstance(d, ast.Call) else d) or "?" for d in f.decorator_list}
-
-
-def reraises(h: ast.ExceptHandler) -> bool:
-    return isinstance(h.body[-1], ast.Raise)
-
-
-def caught(h: ast.ExceptHandler) -> set[str]:
-    """The names of the exceptions that a handler is for."""
-    if h.type is None:
-        return {"BaseException"}
-    types = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
-    return {last(t) or "?" for t in types}
 
 
 def leaves(s: ast.If) -> bool:

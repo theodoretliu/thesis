@@ -99,6 +99,7 @@ methods check.
 | scripts | 337 calls that model code makes, and other names for the same function | done | [65-more-calls.md](65-more-calls.md) |
 | scripts | Dtypes through attributes, datasets, lists of networks and results | done | [66-followed-dtypes.md](66-followed-dtypes.md) |
 | scripts | The dtype of a converted network, and mistakes in a `try` | done | [67-converted-networks.md](67-converted-networks.md) |
+| scripts | Shapes in a `try` | done | [68-tries.md](68-tries.md) |
 
 ## Scorecard after steps 0–9
 
