@@ -200,6 +200,14 @@ let prove : Z3.Expr.expr -> bool =
           (not (within quick_ms (fun () -> refuted_by_numbers f)))
           && check [ Z3.Boolean.mk_not ctx f ] = Z3.Solver.UNSATISFIABLE)
 
+(* whether f is plain to see. it isn't remembered: prove may know better *)
+let at_once (f : Z3.Expr.expr) : bool =
+  let e = written_out f in
+  Z3.Boolean.is_true e
+  || (not (Z3.Boolean.is_false e))
+     && within 20 (fun () -> check [ Z3.Boolean.mk_not ctx f ])
+        = Z3.Solver.UNSATISFIABLE
+
 let mk_int_var i =
   let var_name = mk_string () in
   let int_num = mk_int_numeral i in

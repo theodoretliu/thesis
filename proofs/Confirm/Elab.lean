@@ -109,7 +109,7 @@ def assertion (env : String → E Nat) (c : Constr) : E (List Cmd) := do
   | .eq a b => go a b .eq
   | .le a b => go a b .le
   | .lt a b => go a b .lt
-  | .broadcastsTo .. => return []
+  | .broadcastsTo .. | .when .. => return []
 
 /-! ## Terms -/
 
@@ -350,7 +350,7 @@ def rename (ints : List (String × String)) (c : Constr) : Option Constr :=
   | .eq a b => do return .eq (← go a) (← go b)
   | .le a b => do return .le (← go a) (← go b)
   | .lt a b => do return .lt (← go a) (← go b)
-  | .broadcastsTo .. => none
+  | .broadcastsTo .. | .when .. => none
 
 /-- A return type whose ints have these values, where they're given. -/
 partial def Typ.withValues (t : Typ) (values : List (Option Entry)) : Typ :=

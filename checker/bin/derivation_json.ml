@@ -27,10 +27,11 @@ let rec entry = function
       node "Index" [ string a; i ]
   | e -> node "Other" [ string (string_of_entry e) ]
 
-let constr = function
+let rec constr = function
   | Eq (a, b) -> node "Eq" [ entry a; entry b ]
   | Le (a, b) -> node "Le" [ entry a; entry b ]
   | Lt (a, b) -> node "Lt" [ entry a; entry b ]
+  | When (c, c') -> node "When" [ constr c; constr c' ]
   | BroadcastsTo (a, b) -> node "BroadcastsTo" [ string a; string b ]
 
 let amount : Derivation.amount -> _ = function

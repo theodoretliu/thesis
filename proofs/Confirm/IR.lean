@@ -50,6 +50,8 @@ inductive Constr
   | le (a b : Entry)
   | lt (a b : Entry)
   | broadcastsTo (a b : String)
+  /-- the second holds if the first does -/
+  | when (c p : Constr)
 deriving BEq, Repr, Inhabited
 
 def Entry.show : Entry → String
@@ -68,6 +70,7 @@ def Constr.show : Constr → String
   | .le a b => s!"{a.show} <= {b.show}"
   | .lt a b => s!"{a.show} < {b.show}"
   | .broadcastsTo a b => s!"{a} broadcasts to {b}"
+  | .when c p => s!"{p.show} if {c.show}"
 
 /-- A constructor whose instances a method's ints come from: its name, and which of
 its parameters is which of the method's. -/
@@ -218,12 +221,13 @@ partial def typ (j : Json) : R Typ := do
   | ("Optional", [t]) => return .optional (← typ t)
   | _ => bad "a type" j
 
-def constr (j : Json) : R Constr := do
+partial def constr (j : Json) : R Constr := do
   match ← node j with
   | ("Eq", [a, b]) => return .eq (← entry a) (← entry b)
   | ("Le", [a, b]) => return .le (← entry a) (← entry b)
   | ("Lt", [a, b]) => return .lt (← entry a) (← entry b)
   | ("BroadcastsTo", [a, b]) => return .broadcastsTo (← str a) (← str b)
+  | ("When", [c, p]) => return .when (← constr c) (← constr p)
   | _ => bad "a constraint" j
 
 def pair {α β} (f : Json → R α) (g : Json → R β) (j : Json) : R (α × β) := do

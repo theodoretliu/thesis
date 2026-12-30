@@ -367,6 +367,7 @@ def factOf (c : Constr) : M Unit := do
   | .lt a b => do require (.lt (← dimOf a) (← dimOf b))
   | .broadcastsTo a b => do
     broadcastsTo ((← get).holes.map .var) (← spread a).reverse (← spread b).reverse
+  | .when .. => fail "a requirement with a condition"
 
 /-- Something says what each -1 is: an equation about the shape's product, if there's
 one, or what broadcasts to it. -/
@@ -386,11 +387,16 @@ def holesFound (l : List Constr) : M Unit := do
 /-- A fact that holds afterwards. A quotient is only known if its divisor is positive. -/
 def assumeOf (c : Constr) : M Unit := do
   let b ← get
-  let φ ← match c with
-    | .eq a b => do pure (Fact.eq (← dimOf a) (← dimOf b))
-    | .le a b => do pure (Fact.le (← dimOf a) (← dimOf b))
-    | .lt a b => do pure (Fact.lt (← dimOf a) (← dimOf b))
-    | .broadcastsTo .. => return
+  let rec fact : Constr → M (Option Fact)
+    | .eq a b => do return some (.eq (← dimOf a) (← dimOf b))
+    | .le a b => do return some (.le (← dimOf a) (← dimOf b))
+    | .lt a b => do return some (.lt (← dimOf a) (← dimOf b))
+    | .broadcastsTo .. => return none
+    | .when c p => do
+      let some c ← fact c | return none
+      let some p ← fact p | return none
+      return some (.imp c p)
+  let some φ ← fact c | return
   let pos := (← get).reqs.filter (!b.reqs.contains ·)
   modify fun b' => { b' with reqs := b.reqs }
   ensure (pos.foldl (fun φ ψ => .imp ψ φ) φ)

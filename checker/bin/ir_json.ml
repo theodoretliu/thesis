@@ -66,11 +66,12 @@ let rec typ (j : Yojson.Safe.t) : typ =
   | `List [ `String "Optional"; t ] -> TypeOptional (typ t)
   | j -> bad "a type" j
 
-let constr (j : Yojson.Safe.t) : constr =
+let rec constr (j : Yojson.Safe.t) : constr =
   match j with
   | `List [ `String "Eq"; a; b ] -> Eq (entry a, entry b)
   | `List [ `String "Le"; a; b ] -> Le (entry a, entry b)
   | `List [ `String "Lt"; a; b ] -> Lt (entry a, entry b)
+  | `List [ `String "When"; c; c' ] -> When (constr c, constr c')
   | `List [ `String "BroadcastsTo"; a; b ] -> BroadcastsTo (string a, string b)
   | j -> bad "a constraint" j
 

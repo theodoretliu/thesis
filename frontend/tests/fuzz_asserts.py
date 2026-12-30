@@ -4,8 +4,9 @@
 
 Each program is a chain of functions that assert facts about their ints, and call
 each other in branches, in loops and after a return, and some calls of the last one
-with numbers. Python runs those, and an error in one that runs is a false alarm. No
-torch is needed, since only ints matter here.
+with numbers. Then there are modules whose settings decide which of them forward calls,
+and functions that make them. Python runs the calls, and forward of what's made, and an
+error in one that runs is a false alarm. No torch is needed, since only ints matter here.
 """
 
 import pathlib
@@ -20,6 +21,14 @@ from shapecheck.cli import DEFAULT_STUBS, check_file, checker_path
 from shapecheck.translate import load_stubs
 
 HEAD = 'def {name}(x: Float[Tensor, "b"], n: int, m: int, go: bool) -> Float[Tensor, "b"]:'
+
+
+FAKE = """
+class nn:
+    class Module:
+        def __call__(self, *args):
+            return self.forward(*args)
+"""
 
 
 def value(r: random.Random) -> str:
@@ -58,9 +67,58 @@ def body(r: random.Random, callees: list[str]) -> list[str]:
     return [*out, "return x"]
 
 
+def modules(r: random.Random, callees: list[str], makers: int) -> list[str]:
+    """A module that has a layer, each with settings, and functions that make one."""
+
+    def cased(calls: list[str]) -> list[str]:
+        out = []
+        for _ in range(r.randint(1, 3)):
+            test = r.choice(["self.k > 2", "self.k > 0", "self.k <= 2", "self.k == self.j"])
+            test = r.choice([test, test, "self.j < 1", "self.go"])
+            line = r.choice([*calls, *calls, f"assert {fact(r)}"])
+            what = r.randrange(4)
+            if what == 0:
+                out.append(line)
+            else:
+                out += [f"if {test}:", f"    {line}"]
+                if what == 2:
+                    out += ["else:", f"    {r.choice(calls)}"]
+                elif what == 3:
+                    out += ["    return x"]
+        return [*out, "return x"]
+
+    def given() -> str:
+        return f"{value(r)}, {r.choice([value(r), 'self.k', 'self.j + 1'])}, go"
+
+    lines = []
+    for name in "AB":
+        lines += [f"class {name}(nn.Module):"]
+        lines += ["    def __init__(self, k: int, j: int, go: bool):", "        super().__init__()"]
+        lines += ["        self.k = k", "        self.j = j", "        self.go = go"]
+        calls = [f"x = {r.choice(callees)}(x, {given()})" for _ in range(3)]
+        if name == "B":
+            k = r.choice(["k", "j", "k - 1", str(r.randint(0, 4))])
+            lines += [f"        self.a = A({k}, {r.choice(['j', 'k', '3'])}, go)"]
+            calls = [f"x = self.a(x, {given()})" for _ in range(2)] + calls[:1]
+            lines += ["", '    def forward(self, x: Float[Tensor, "b"]) -> Float[Tensor, "b"]:']
+            ints = [
+                r.choice(["self.k", "self.j", "self.k + self.j", str(r.randint(0, 9))])
+                for _ in "nm"
+            ]
+            lines += [f"        n, m, go = {ints[0]}, {ints[1]}, {r.random() < 0.5}"]
+        else:
+            lines += ["", "    " + HEAD.format(name="forward").replace("(x", "(self, x")]
+        lines += ["        " + s for s in cased(calls)] + [""]
+    for i in range(makers):
+        lines += [f"def make{i}() -> B:"]
+        lines += [f"    return B({r.randint(0, 4)}, {r.randint(0, 4)}, {r.random() < 0.5})", ""]
+    return lines
+
+
 def program(seed: int) -> tuple[str, int]:
     r = random.Random(seed)
-    lines = ["from jaxtyping import Float", "from torch import Tensor", ""]
+    lines = ["import torch.nn as nn", "from jaxtyping import Float"]
+    lines += ["from torch import Tensor", ""]
     names: list[str] = []
     for i in range(r.randint(2, 4)):
         name = f"f{i}"
@@ -71,14 +129,14 @@ def program(seed: int) -> tuple[str, int]:
         n, m, go = r.randint(0, 9), r.randint(0, 9), r.random() < 0.5
         lines += [f'def main{i}(x: Float[Tensor, "b"]) -> Float[Tensor, "b"]:']
         lines += [f"    return {names[-1]}(x, {n}, {m}, {go})", ""]
-    return "\n".join(lines), calls
+    return "\n".join(lines + modules(r, names, calls)), calls
 
 
 def compare(seed: int) -> Counter[str]:
     src, calls = program(seed)
     space: dict = {}
-    run = re.sub(r"^from .*$", "", src, flags=re.M)
-    exec("from __future__ import annotations\n" + run, space)  # noqa: S102
+    run = re.sub(r"^(from|import) .*$", "", src, flags=re.M)
+    exec("from __future__ import annotations\n" + FAKE + run, space)  # noqa: S102
     with tempfile.TemporaryDirectory() as tmp:
         path = pathlib.Path(tmp, "program.py")
         path.write_text(src)
@@ -86,16 +144,17 @@ def compare(seed: int) -> Counter[str]:
             str(e) for e in check_file(path, load_stubs([DEFAULT_STUBS]), checker_path()).errors
         )
     n: Counter[str] = Counter()
-    for i in range(calls):
-        said = f"in main{i}," in errors
+    for name in [f"{kind}{i}" for kind in ("main", "make") for i in range(calls)]:
+        said = re.search(f"in {name}[,:]", errors) is not None
         try:
-            space[f"main{i}"](0)
+            made = space[name]
+            made(0) if name.startswith("main") else made()(0)
             ran = True
         except AssertionError:
             ran = False
-        n[f"{'runs' if ran else 'fails'}, {'an error' if said else 'accepted'}"] += 1
+        n[f"{name[:4]} {'runs' if ran else 'fails'}, {'an error' if said else 'accepted'}"] += 1
         if ran and said:
-            print(f"seed {seed}, main{i}: a false alarm\n{src}\n{errors}\n")
+            print(f"seed {seed}, {name}: a false alarm\n{src}\n{errors}\n")
     return n
 
 
@@ -105,7 +164,7 @@ def main() -> None:
         total = sum(pool.map(compare, range(seed, seed + count), chunksize=4), Counter())
     for k, v in sorted(total.items()):
         print(f"{v:6} {k}")
-    sys.exit(total["runs, an error"] > 0)
+    sys.exit(any("runs, an error" in k for k in total))
 
 
 if __name__ == "__main__":

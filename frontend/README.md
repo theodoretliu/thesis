@@ -416,8 +416,14 @@ An `ok` means that no shape error can happen, for any sizes, as long as:
 - the stubs are right about torch, and callers pass what the annotations say
 - `assert`s hold. One that's known to be false for a call is an error there, if the function
   always runs it and it's about ints and dims in the signature, but one that may be false
-  isn't. That goes for what the functions it calls assert, too. See
+  isn't. That goes for what the functions it calls assert, too, and for what they assert
+  only in a branch, if the call is known to go there. See
   [docs/46-asserts-through-calls.md](../docs/46-asserts-through-calls.md)
+
+A function that only returns one of the file's modules, like `def small() -> Net: return
+Net(224, 16, 7)`, is checked to make one that can run: `forward` is called with those
+settings, on an input of the shape it declares. See
+[docs/49-networks-and-cases.md](../docs/49-networks-and-cases.md).
 
 `view` also needs an array that's contiguous in memory, so it's an error after
 `transpose`, `permute`, `.T` or `expand`, and after what keeps their layout, like
@@ -523,6 +529,7 @@ entry  ["Id", n] ["Int", i] ["Add"|"Sub"|"Mul"|"Div"|"Min"|"Max", e, e] ["Spread
 typ    ["Array", [entry]] ["ShapeType", [entry]] ["Int"] ["IntExpr", entry] ["Literal", i] ["Tuple", [typ]]
        ["Optional", typ]                                         return types only
 constr ["Eq"|"Le"|"Lt", entry, entry] ["BroadcastsTo", A, B]
+       ["When", constr, constr]     the second holds if the first does
 sig    {"params": [[name, typ]], "ret": typ, "requires": [constr], "exists": [name], "ensures": [constr],
         "invariant": [constr], "instances": [{"init": f, "ints": [[init_param, param]]}]}
 term   ["Var", x] ["Lit", i] ["Call", f, [term]] ["Shape", [term]] ["Scalar"] ["Tuple", [term]]

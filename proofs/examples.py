@@ -8,7 +8,8 @@ UNCONFIRMED, which have to give the reason that's there. For examples/fail, the
 derivation is forged to say that everything checks, and none of the functions that the
 checker rejects may be confirmed, but for one whose only error is a call that always
 fails: it stops at an assert, so it never gets a shape wrong, which is all that's
-proved. Exits with 1 otherwise.
+proved. A claim that leaves out a condition, of what only one case of a function
+asserts, may not be confirmed either. Exits with 1 otherwise.
 """
 
 import argparse
@@ -82,8 +83,23 @@ UNCONFIRMED = {
 }
 
 
-def confirm(o, path, forge=False):
-    """The checker's answers for a file, and confirm's, by function."""
+def without_conditions(claim):
+    """Forge a function's claim to say that what only one case asserts always holds.
+    Returns whether there was any. A quotient is only known if its divisor is positive,
+    so `if n > 0` may go without saying."""
+    forged = [
+        p[2] if p[0] == "When" and p[1][:2] != ["Lt", ["Int", 0]] else p
+        for p in claim["passes"]
+    ]
+    changed = forged != claim["passes"]
+    claim["passes"] = forged
+    return changed
+
+
+def confirm(o, path, forge=None):
+    """The checker's answers for a file, and confirm's, by function. forge may be
+    "ok", for a claim that everything checks, or "conditions": then it's about the
+    functions whose claims were changed."""
     dump = [sys.executable, "-m", "shapecheck", "--dump-ir", str(path)]
     p = subprocess.run(
         dump, cwd=ROOT / "frontend", check=False, capture_output=True, text=True
@@ -98,9 +114,13 @@ def confirm(o, path, forge=False):
         text=True,
     ).stdout
     answers = json.loads(out)
-    if forge:
+    if forge == "ok":
         for claim in answers["derivation"]:
             claim.update(ok=True, assumed=[])
+    if forge == "conditions":
+        forged = {c["name"] for c in answers["derivation"] if without_conditions(c)}
+        if not forged:
+            return {}, {}
     with tempfile.TemporaryDirectory() as tmp:
         program = pathlib.Path(tmp, "program.json")
         derivation = pathlib.Path(tmp, "derivation.json")
@@ -115,6 +135,8 @@ def confirm(o, path, forge=False):
     if q.returncode not in (0, 1):
         sys.exit(f"{path}: {q.stderr}")
     said = {v["name"]: v for v in map(json.loads, q.stdout.splitlines())}
+    if forge == "conditions":
+        said = {f: v for f, v in said.items() if f in forged}
     return {r["name"]: r for r in answers["results"]}, said
 
 
@@ -137,7 +159,18 @@ def main():
         if not path.stem.startswith("run_") and (not o.names or path.stem in o.names)
     ]
     with ThreadPoolExecutor(o.jobs) as pool:
-        every = pool.map(lambda f: confirm(o, f[1], forge=f[0] == "fail"), files)
+        passing = [path for kind, path in files if kind == "pass"]
+        forged = pool.map(lambda p: confirm(o, p, "conditions"), passing)
+        every = pool.map(
+            lambda f: confirm(o, f[1], "ok" if f[0] == "fail" else None), files
+        )
+        for path, got in zip(passing, forged):
+            for f, v in got[1].items() if got else ():
+                n["functions with a condition left out of a claim"] += 1
+                n[f"  confirm says of those: {v['verdict']}"] += 1
+                if v["verdict"] == "yes":
+                    wrong += 1
+                    print(f"{path}: {f}: yes, though a condition was left out")
         for (kind, path), got in zip(files, every):
             if got is None:
                 continue

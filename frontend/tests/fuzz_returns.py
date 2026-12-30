@@ -134,6 +134,14 @@ def program(r: random.Random) -> "tuple[str, list[tuple[str, bool]]]":
     return "\n".join(out), [*calls, ("self.a", pair)]
 
 
+def holds(fact: str, n: int, m: int, go: bool) -> bool:
+    """Whether a requirement does. One about anything else is taken not to help."""
+    try:
+        return bool(eval(fact, {"n": n, "m": m, "go": go, "min": min, "max": max}))
+    except (NameError, SyntaxError):
+        return True
+
+
 def compare(seed: int) -> "Counter[str]":
     r = random.Random(seed)
     src, calls = program(r)
@@ -181,9 +189,12 @@ def compare_calls(
         head = f"def {name}(self, {args})" if own else f"{name}({args})"
         text = [f'{head} -> Float[Tensor, "{note}"]:', "    assert n >= 1 and m >= 1"]
         text.append(f"    return torch.zeros({call})")
-        same = all(
-            at(call, *q, k) == at(size, *q) for q in POINTS for k in ((0, 1, 2) if own else (1,))
-        )
+        # where it's right: these values of n, m and go
+        same = [
+            q
+            for q in POINTS
+            if all(at(call, *q, k) == at(size, *q) for k in ((0, 1, 2) if own else (1,)))
+        ]
         mains.append((i, own, "\n".join(pad + t for t in text), same))
     src = "\n".join(
         [src, *(t for _, own, t, _ in mains if own), *(t for _, own, t, _ in mains if not own)]
@@ -192,17 +203,21 @@ def compare_calls(
     with tempfile.TemporaryDirectory() as tmp:
         path = pathlib.Path(tmp, "program.py")
         path.write_text(src)
-        errors = [
-            str(e) for e in check_file(path, load_stubs([DEFAULT_STUBS]), checker_path()).errors
-        ]
+        report = check_file(path, load_stubs([DEFAULT_STUBS]), checker_path())
+    errors = [str(e) for e in report.errors]
     n: Counter[str] = Counter()
     unchecked = any(not re.search(r"in (B\.)?main\d", e) for e in errors)
     if unchecked:
         n["a function that isn't checked"] += 1
-    for i, _, _, same in mains:
+    for i, own, _, same in mains:
         said = any(f"main{i}" in e for e in errors)
-        n[f"{'right' if same else 'wrong'}, {'an error' if said else 'accepted'}"] += 1
-        if not same and not said and not unchecked:
+        # it only has to be right where what's inferred for it holds
+        needs = report.inferred.get(f"B.main{i}" if own else f"main{i}", [])
+        asked = [q for q in POINTS if all(holds(c, *q) for c in needs)]
+        right = all(q in same for q in asked)
+        what = "right, given what's inferred" if right and len(same) < len(POINTS) else "right"
+        n[f"{what if right else 'wrong'}, {'an error' if said else 'accepted'}"] += 1
+        if not right and not said and not unchecked:
             print(f"seed {seed}, main{i}: wrongly accepted\n{src}\n")
             n["WRONGLY ACCEPTED"] += 1
     return n

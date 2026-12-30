@@ -80,6 +80,7 @@ methods check.
 | edits | So is one that breaks what the functions it calls assert | done | [46-asserts-through-calls.md](46-asserts-through-calls.md) |
 | harder tasks | Padding a size to a multiple of an int | done | [47-padding.md](47-padding.md) |
 | SAM | Check Segment Anything's image encoder: pairs as parameters, and what the ints that a function returns are | done, 19 of 19 | [48-sam-goal.md](48-sam-goal.md) |
+| edits | Check `forward` for the networks that a file makes, and pass on what only one case of a function asserts | done | [49-networks-and-cases.md](49-networks-and-cases.md) |
 
 ## Scorecard after steps 0–9
 

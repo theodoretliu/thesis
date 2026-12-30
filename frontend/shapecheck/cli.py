@@ -94,6 +94,17 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     # a function with Optional parameters is several checker functions
     lines = {v: t.functions[name].node.lineno for v, name in t.owners.items()}
     results = run_checker(program, checker) if program["functions"] else []
+    # a network that a function makes can't run if no way to call it works
+    networks: dict[str, list[str | None]] = {}
+    for r in results:
+        if r["name"] in t.made_by:
+            networks.setdefault(t.made_by[r["name"]], []).append(r["error"])
+    results = [r for r in results if r["name"] not in t.made_by]
+    unable = {name for name, es in networks.items() if None not in es}
+    for name in sorted(unable):
+        m = LOCATED.match(networks[name][0])
+        line, message = (int(m.group(2)), m.group(3)) if m else (lines[name], networks[name][0])
+        errors.append((line, f"in {name}: what this makes can't run: {message}"))
     seen = set()
     impossible = []
     for r in results:
@@ -137,7 +148,7 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
         for name, cs in assumed.items()
     ]
     notes.sort(key=lambda n: n[0])
-    failed = {r["name"] for r in results if r["error"] is not None}
+    failed = {r["name"] for r in results if r["error"] is not None} | unable
     ok = {
         f["name"]: f["body"] is not None and f["name"] not in failed for f in program["functions"]
     }

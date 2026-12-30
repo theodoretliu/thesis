@@ -3,11 +3,12 @@ from jaxtyping import Float
 from torch import Tensor
 
 
-# t % n is what's over, and not what's missing
+# t % n is what's over, and not what's missing. it would do if n divided t, which the
+# checker may then ask of callers, so that's ruled out here
 # expect-error: in chunks, `return x.view(b, (t + n - 1) // n, n, d)`
 def chunks(x: Float[Tensor, "b t d"], n: int) -> Float[Tensor, "b (t+n-1)//n n d"]:
     b, t, d = x.shape
-    assert n > 0
+    assert n > 0 and t % n > 0
     x = F.pad(x, (0, 0, 0, t % n))
     return x.view(b, (t + n - 1) // n, n, d)
 

@@ -23,7 +23,7 @@ type result = {
 
 (* a fact about an Opaque int, which is named by its source, like int(p * n).
    no caller can prove it, so it's reported and not required *)
-let is_assumption (c : constr) : bool =
+let rec is_assumption (c : constr) : bool =
   let rec entry = function
     | Id x -> String.contains x '('
     | Add (a, b) | Sub (a, b) | Mul (a, b) | Div (a, b) | Min (a, b) | Max (a, b)
@@ -33,6 +33,7 @@ let is_assumption (c : constr) : bool =
   in
   match c with
   | Eq (a, b) | Le (a, b) | Lt (a, b) -> entry a || entry b
+  | When (c, c') -> is_assumption c || is_assumption c'
   | BroadcastsTo _ -> false
 
 (* a fact inferred for the parameters, e.g. n >= 0 *)
@@ -87,7 +88,14 @@ let rename_constr (ints : (string * string) list) (c : constr) : constr option =
   | Eq (a, b) -> both (fun a b -> Eq (a, b)) entry a b
   | Le (a, b) -> both (fun a b -> Le (a, b)) entry a b
   | Lt (a, b) -> both (fun a b -> Lt (a, b)) entry a b
-  | BroadcastsTo _ -> None
+  | BroadcastsTo _ | When _ -> None
+
+(* what the frontend says of a case at the start of its body: tests of the
+   settings that make it *)
+let rec conditions_of : stmt list -> (constr * bool) list = function
+  | At (_, _, Assert c) :: rest -> fst (tests_of c true) @ conditions_of rest
+  | At (_, _, Assume _) :: rest -> conditions_of rest
+  | _ -> []
 
 let check_all ({ env; items } : Ir_json.program) : result list =
   let error_of f =
@@ -247,25 +255,27 @@ let check_all ({ env; items } : Ir_json.program) : result list =
     in
     fun name -> List.mem name names
   in
-  (* what the calls in every case of a group assert *)
+  (* what the calls in the cases of a group assert *)
   let passes_of found results =
     let add l (name, r) =
-      if not (is_checked name) then l
-      else
-        let g = group_of name in
-        let cs =
-          match r with
-          | Ok (_, cs, _) ->
-              List.filter (fun c -> not (List.mem (g, c) found.lost)) cs
-          | Error _ -> []
-        in
-        match List.assoc_opt g l with
-        | None -> (g, cs) :: l
-        | Some known ->
-            (g, List.filter (fun c -> List.mem c cs) known)
-            :: List.remove_assoc g l
+      match
+        List.find_opt (fun ({ fd; _ } : Ir_json.item) -> fd.name = name) items
+      with
+      | Some { fd; checked = true; _ } ->
+          let g = group_of name in
+          let cs = match r with Ok (_, cs, _) -> cs | Error _ -> [] in
+          let cases = Option.value ~default:[] (List.assoc_opt g l) in
+          (g, cases @ [ (conditions_of fd.body, cs) ]) :: List.remove_assoc g l
+      | _ -> l
     in
-    List.filter (fun (_, cs) -> cs <> []) (List.fold_left add [] results)
+    List.filter_map
+      (fun (g, cases) ->
+        match
+          List.filter (fun c -> not (List.mem (g, c) found.lost)) (common cases)
+        with
+        | [] -> None
+        | cs -> Some (g, cs))
+      (List.fold_left add [] results)
     |> List.sort compare
   in
   (* the ints that every case of a group returns the same values for *)

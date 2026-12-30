@@ -28,7 +28,7 @@ in f, `return layer(x, 11)`: layer: this call always fails: what it calls assert
   calls these `passes`.
 - **Only what's known at every `return` is kept.** That needs no rules about what always runs. After a call in a branch,
   in a loop, or after an early `return`, the fact isn't known at all of the returns, and so it's dropped. A call in both
-  branches counts.
+  branches counts. (Since [docs/49](49-networks-and-cases.md) it's passed on with a condition, except from a loop.)
 - **Asserts come before requirements.** No requirement is inferred until the asserts have settled. A body that relies on what its own calls
   check would otherwise require it of its callers too, who can't always show it.
 - **It ends.** A fact that a round no longer finds is given up for good, and one can't grow past a size, as it could with recursion. If 20 rounds aren't

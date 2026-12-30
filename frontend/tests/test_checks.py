@@ -3623,9 +3623,13 @@ class Padding(Checks):
                 self.accepts(self.padded(pad))
 
     def test_what_is_not_it(self):
-        for pad in ("t % n", "n - t % n", "(t // n + 1) * n - t", "(-t // n) * n + t"):
+        for pad in ("n - t % n", "(t // n + 1) * n - t"):
             with self.subTest(pad):
                 self.rejects(self.padded(pad), "in f")
+        for pad in ("t % n", "(-t // n) * n + t"):
+            with self.subTest(pad):
+                # it is if n divides t, which could be inferred
+                self.rejects(self.padded(pad, given="n > 0 and t % n > 0"), "in f")
         self.accepts(self.padded("-t % n", given="n < 9"), {"f": ["n >= 1"]})
 
     BRANCH = """
@@ -4545,4 +4549,202 @@ class Returned(Checks):
                 return torch.zeros(max(n, 1.0))
             """,
             "expected an int in a shape",
+        )
+
+
+class CasesThatFail(Checks):
+    """What only some ways through a function assert, and the networks a file makes."""
+
+    SEVENS = """
+        def g(x: Float[Tensor, "b"], n: int) -> Float[Tensor, "b"]:
+            assert n % 7 == 0
+            return x
+    """
+
+    def calls(self, body: str, good: list[str], bad: list[str]) -> None:
+        """f(x, n, k, j) with this body, called with each of these arguments."""
+        lines = "".join(f"            {s}\n" for s in body.split("\n"))
+        head = '        def f(x: Float[Tensor, "b"], n: int, k: int, j: int) -> Float[Tensor, "b"]:'
+        for ints, ok in [(x, True) for x in good] + [(x, False) for x in bad]:
+            src = f"""{self.SEVENS}
+{head}
+{lines}
+        def main(x: Float[Tensor, "b"]) -> Float[Tensor, "b"]:
+            return f(x, {ints})
+            """
+            with self.subTest(body=body, ints=ints):
+                if ok:
+                    self.accepts(src)
+                else:
+                    self.rejects(src, "in main", "this call always fails", "asserts n % 7 == 0")
+
+    def test_in_a_branch(self):
+        self.calls(
+            "if k > 3:\n    x = g(x, n)\nreturn x",
+            good=["5, 3, 0", "7, 4, 0", "0, 9, 0"],
+            bad=["5, 4, 0", "8, 9, 0"],
+        )
+
+    def test_in_the_other_branch(self):
+        self.calls(
+            "if k > 3:\n    x = x + 1\nelse:\n    x = g(x, n)\nreturn x",
+            good=["5, 4, 0", "7, 3, 0"],
+            bad=["5, 3, 0"],
+        )
+
+    def test_in_both_branches(self):
+        self.calls(
+            "if k > 3:\n    x = g(x, n)\nelse:\n    x = g(x, n) + 1\nreturn x",
+            good=["7, 4, 0", "7, 3, 0"],
+            bad=["5, 3, 0", "5, 4, 0"],
+        )
+
+    def test_before_an_early_return(self):
+        self.calls(
+            "x = g(x, n)\nif k > 3:\n    return x\nreturn x + 1",
+            good=["7, 4, 0", "7, 3, 0"],
+            bad=["5, 3, 0", "5, 4, 0"],
+        )
+
+    def test_after_an_early_return(self):
+        self.calls(
+            "if k > 3:\n    return x\nreturn g(x, n)",
+            good=["5, 4, 0", "7, 3, 0"],
+            bad=["5, 3, 0"],
+        )
+
+    def test_two_conditions(self):
+        self.calls(
+            "if k > 3 and j == 2:\n    x = g(x, n)\nreturn x",
+            good=["5, 4, 1", "5, 3, 2", "7, 4, 2"],
+            bad=["5, 4, 2"],
+        )
+        self.calls(
+            "if k > 3:\n    if j == 2:\n        x = g(x, n)\nreturn x",
+            good=["5, 4, 1", "5, 3, 2", "7, 4, 2"],
+            bad=["5, 4, 2"],
+        )
+
+    def test_either_condition(self):
+        """Not every such call is found, but one that runs is never an error."""
+        self.calls(
+            "if k > 3 or j == 2:\n    x = g(x, n)\nreturn x",
+            good=["5, 3, 1", "7, 4, 2", "7, 3, 2"],
+            bad=[],
+        )
+
+    def test_a_condition_that_is_changed(self):
+        self.calls(
+            "k = k + 1\nif k > 3:\n    x = g(x, n)\nreturn x",
+            good=["5, 2, 0", "7, 3, 0"],
+            bad=["5, 3, 0"],
+        )
+        self.calls(
+            "if k > 3:\n    k = 0\n    n = n + 1\n    x = g(x, n)\nreturn x",
+            good=["6, 4, 0", "5, 3, 0"],
+            bad=[],
+        )
+
+    def test_a_test_in_a_loop(self):
+        """What an iteration tested before `continue` isn't known after the loop."""
+        self.calls(
+            "for _ in range(j):\n    if k > 3:\n        continue\n    x = x + 1\n"
+            "if n > 100:\n    return x\nif k > 3:\n    x = g(x, n)\nreturn x",
+            good=["101, 9, 3", "101, 9, 0", "5, 3, 2", "7, 9, 3"],
+            bad=["5, 9, 3"],
+        )
+
+    def test_through_two_calls(self):
+        src = f"""{self.SEVENS}
+            def f(x: Float[Tensor, "b"], n: int, k: int) -> Float[Tensor, "b"]:
+                if k > 3:
+                    x = g(x, n)
+                return x
+
+            def h(x: Float[Tensor, "b"], n: int, k: int) -> Float[Tensor, "b"]:
+                if n > 0:
+                    x = f(x, n + 1, k)
+                return x
+
+            def main(x: Float[Tensor, "b"]) -> Float[Tensor, "b"]:
+                return h(x, 5, 4)
+        """
+        src = textwrap.dedent(self.SEVENS) + textwrap.dedent(src[len(self.SEVENS) :])
+        self.rejects(src, "in main", "this call always fails", "(n + 1) % 7 == 0")
+        for ints in ("6, 4", "5, 3", "0, 4", "-5, 4"):
+            self.accepts(src.replace("5, 4", ints))
+
+    NET = """
+        def windows(x: Float[Tensor, "b h c"], n: int) -> Float[Tensor, "b h c"]:
+            b, h, c = x.shape
+            assert h % n == 0
+            return x.view(b, h // n, n, c).reshape(b, h, c)
+
+        class Layer(nn.Module):
+            def __init__(self, dim: int, window: int, shift: bool = False):
+                super().__init__()
+                self.window = window
+                self.shift = shift
+                self.proj = nn.Linear(dim, dim)
+
+            def forward(self, x: Float[Tensor, "b h dim"]) -> Float[Tensor, "b h dim"]:
+                if self.window > 0:
+                    x = windows(x, self.window)
+                return self.proj(x)
+
+        class Net(nn.Module):
+            def __init__(self, size: int, dim: int, window: int):
+                super().__init__()
+                self.a = Layer(dim, window)
+                self.b = Layer(dim, 0)
+
+            def forward(self, x: Float[Tensor, "b size dim"], mask: Optional[Float[Tensor, "b size"]] = None) -> Float[Tensor, "b size dim"]:
+                if mask is not None:
+                    x = x * mask[:, :, None]
+                return self.b(self.a(x))
+
+        def make() -> Net:
+            return Net(14, 8, 7)
+    """
+
+    def runs(self, src: str) -> None:
+        self.assertEqual(report(src).errors, [])
+
+    def test_made_networks(self):
+        self.runs(self.NET)
+        self.runs(self.NET.replace("8, 7)", "8, 0)"))
+        self.rejects(
+            self.NET.replace("8, 7)", "8, 5)"),
+            "in make: what this makes can't run",
+            "this call always fails",
+            "size % window == 0 (size = 14, window = 5)",
+        )
+
+    def test_made_networks_with_a_parameter(self):
+        src = self.NET.replace("make()", "make(size: int, dim: int = 8)")
+        self.runs(src.replace("Net(14, 8, 7)", "Net(size, dim, 7)"))
+        self.runs(src.replace("Net(14, 8, 7)", "Net(size * 7, dim, 7)"))
+        self.rejects(
+            src.replace("Net(14, 8, 7)", "Net(7 * size + 1, dim, 7)"), "in make: what this makes"
+        )
+        src = src.replace("return Net(", "assert size % 7 == 1\n            return Net(")
+        self.rejects(src.replace("Net(14, 8, 7)", "Net(size, dim, 7)"), "in make: what this makes")
+        self.runs(src.replace("Net(14, 8, 7)", "Net(size + 6, dim, 7)"))
+
+    def test_made_networks_that_only_run_one_way(self):
+        """It's an error if no way to call forward works."""
+        src = self.NET.replace("x = x * mask[:, :, None]", "return x")
+        self.runs(src)
+        self.runs(src.replace("8, 7)", "8, 5)"))
+
+    def test_an_assert_in_a_branch(self):
+        self.calls(
+            "if k > 3:\n    assert n % 7 == 0\nreturn x",
+            good=["5, 3, 0", "7, 4, 0"],
+            bad=["5, 4, 0"],
+        )
+        self.calls(
+            "if k > 3:\n    n = n + 1\n    assert n % 7 == 1\nreturn x",
+            good=["5, 3, 0", "7, 4, 0"],
+            bad=[],
         )

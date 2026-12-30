@@ -824,6 +824,8 @@ class Translator(Dtypes):
         self.sizes: dict[str, int | None] = {}  # the parameters that are tuples of ints
         self.returns_none = False
         self.making: ModuleClass | None = None  # what the function translated makes
+        # the calls of the networks that functions make -> the function
+        self.made_by: dict[str, str] = {}
         # a field's value, as terms over its class's instance dims, in the
         # case translated. None while being computed, to catch attributes
         # defined by each other
@@ -933,10 +935,71 @@ class Translator(Dtypes):
                 functions += [
                     {"name": c.name, "sig": c.sig, "body": c.body, "group": v.name} for c in v.cases
                 ]
+        for name, f in self.functions.items():
+            if name not in self.broken:
+                functions += self.networks(name, f)
         return {
             "env": [{"name": k, "overloads": v} for k, v in self.env.items()],
             "functions": functions,
         }
+
+    def networks(self, name: str, f: Function) -> list[Json]:
+        """For a function that makes one of the file's modules, a call of its
+        forward: `def small() -> Net: return Net(64, 7)` may make a network that
+        can't run, where forward on its own only fails for some settings."""
+        body = f.variants[0].cases[0].body if f.makes and len(f.variants) == 1 else None
+        if not body or f.variants[0].flagged:
+            return []
+        *asserts, last_one = body
+        if last_one[0] != "At" or any(
+            s[0] != "At" or s[3][0] not in ("Assume", "Assert") for s in asserts
+        ):
+            return []
+        _, line, text, returned = last_one
+        if returned[0] != "Return" or returned[1][0] != "Call":
+            return []
+        cls, _, method = returned[1][1].rpartition(".")
+        forward = self.functions.get(f"{cls}.forward")
+        if method != "__init__" or forward is None or forward.cls is None:
+            return []
+        if forward.cls.init in self.broken or f"{cls}.forward" in self.broken:
+            return []
+        init = self.functions[f"{cls}.__init__"].variants[0]
+        given = dict(zip((p for p, _ in init.overload.sig["params"]), returned[1][2]))
+        ints = forward.cls.ints
+        own = f.variants[0].overload.sig["params"]
+        try:
+            entries = {n: self.entry(given[n], f.node) for n in ints}
+        except (FrontendError, KeyError):
+            return []  # what one of its ints is can't be said
+        out = []
+        asserts = [with_primes(s, {x for x, _ in own}) for s in asserts]
+        for v in forward.variants:
+            sig = v.overload.sig
+            # its own names, in case the two have one in common
+            params = [[f"{n}'", ty] for n, ty in own]
+            values = {n: with_primes(e, {x for x, _ in own}) for n, e in entries.items()}
+            args = [with_primes(given[n], {x for x, _ in own}) for n in ints]
+            for n, ty in sig["params"][len(ints) :]:
+                params.append([n, substituted(ty, values)])
+                args.append(ir.Var(n))
+            made = f"{name}().forward" + (f"[{','.join(v.labels)}]" if v.labels else "")
+            self.made_by[made] = name
+            call = ir.At(line, text, ir.Return(ir.Call(v.name, args)))
+            out.append(
+                {
+                    "name": made,
+                    "sig": {
+                        "params": params,
+                        "ret": substituted(sig["ret"], values),
+                        "requires": substituted(sig["requires"], values),
+                        "exists": [],
+                        "ensures": [],
+                    },
+                    "body": [*asserts, call],
+                }
+            )
+        return out
 
     def branched(self, tree: ast.Module) -> ast.Module:
         """The program, where a layer that __init__ may make, as in self.up =
@@ -5006,6 +5069,20 @@ def is_empty_list(e: ast.expr | None) -> bool:
     return (
         isinstance(e, ast.Call) and last(e.func) == "ModuleList" and not e.args and not e.keywords
     )
+
+
+def with_primes(t: Json, names: set[str]) -> Json:
+    """A term or an entry with x' for each x in names."""
+    if isinstance(t, list) and len(t) == 2 and t[0] in ("Var", "Id"):
+        return [t[0], f"{t[1]}'"] if t[1] in names else t
+    return [with_primes(x, names) for x in t] if isinstance(t, list) else t
+
+
+def substituted(t: Json, values: dict[str, Json]) -> Json:
+    """A type with an entry for each of some of its names."""
+    if isinstance(t, list) and len(t) == 2 and t[0] == "Id":
+        return values.get(t[1], t)
+    return [substituted(x, values) for x in t] if isinstance(t, list) else t
 
 
 def renamed(t: Json, old: str, new: str) -> Json:

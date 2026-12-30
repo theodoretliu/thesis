@@ -61,7 +61,7 @@ differed from run to run. So it isn't used.
 ## Limitations
 
 - **A wrong program can be slow.** If `window_partition` returns the size before the padding, the error is found, but it takes over a minute and a half.
-- **What `forward` requires isn't checked for the networks that the file makes.** `sam_vit_b()` is known to have 64 by 64 patches and windows of 14, so
-  the two edits that fail only for padded images could be found.
+- What `forward` requires wasn't checked for the networks that the file makes, like `sam_vit_b()`. It is since [docs/49](49-networks-and-cases.md), which finds
+  the two edits that fail only for padded images.
 - A `Tuple` parameter can only be of ints, and an argument for one has to be written out, or named, where it's inside a comprehension.
 - `None if n > 2 else (7, 7)`, for an `n` that isn't known, is an error, since only one of the two makes an array.
