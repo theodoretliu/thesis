@@ -66,25 +66,16 @@ def conv2d(
     assert h >= 1 and w >= 1
     assert kh <= h + 2 * padding and kw <= w + 2 * padding
 
-# class indices as targets, reduced to a scalar. keyword-only, so an unstubbed
-# positional argument like weight is rejected
+# class indices as targets. keyword-only, so an unstubbed positional argument is
+# rejected
 @overload
-def cross_entropy(
-    input: Shaped[Tensor, "c"],
-    target: Shaped[Tensor, ""],
-    *,
-    ignore_index: int = -100,
-    label_smoothing: float = 0.0,
-) -> Shaped[Tensor, ""]:
+def cross_entropy(input: Shaped[Tensor, "c"], target: Shaped[Tensor, ""], weight: Optional[Shaped[Tensor, "c"]] = None, *, ignore_index: int = -100, reduction: Literal["mean", "sum", "none"] = "mean", label_smoothing: float = 0.0) -> Shaped[Tensor, ""]:
     assert c >= 1
 @overload
-def cross_entropy(
-    input: Shaped[Tensor, "n c *D"],
-    target: Shaped[Tensor, "n *D"],
-    *,
-    ignore_index: int = -100,
-    label_smoothing: float = 0.0,
-) -> Shaped[Tensor, ""]:
+def cross_entropy(input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor, "n *D"], weight: Optional[Shaped[Tensor, "c"]] = None, *, ignore_index: int = -100, reduction: Literal["mean", "sum"] = "mean", label_smoothing: float = 0.0) -> Shaped[Tensor, ""]:
+    assert c >= 1
+@overload
+def cross_entropy(input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor, "n *D"], weight: Optional[Shaped[Tensor, "c"]] = None, *, ignore_index: int = -100, reduction: Literal["none"], label_smoothing: float = 0.0) -> Shaped[Tensor, "n *D"]:
     assert c >= 1
 
 # stride defaults to the kernel size. a batch may be empty, but nothing else

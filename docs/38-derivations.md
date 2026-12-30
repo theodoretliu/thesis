@@ -43,7 +43,7 @@ What isn't confirmed, of the examples:
 - A signature of its own with a `*#b` parameter (`attention`, `masked_softmax`): it stands for many signatures, one for each way to broadcast.
 - A comprehension over a shape, `[d if i == 1 else 1 for i, d in enumerate(x.shape)]` (`scale_last`, `reshape_for_broadcast`).
 - Two constructors where a size is an int that isn't modelled, `int(scale * hidden)`, and is only assumed to be a size.
-- `lists.windows`, whose list starts empty: the width of its items isn't found, so the first guess at them is wrong.
+- `lists.windows`, whose list starts empty: the width of its items isn't found, so the first guess at them is wrong. (Confirmed since [docs/53](53-training-steps.md).)
 
 The random programs are 80,000 of `spec/model/fuzz.py`'s. What the checker accepts of them was also run, without a shape error. For at least
 257 of the 398, the step that fails is that some code can't run: a hint can say so too early, before the assert that makes it so.

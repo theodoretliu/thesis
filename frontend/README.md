@@ -269,8 +269,8 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
 - `self.layers = nn.ModuleList([Layer(d) for _ in range(n)])` is a list of modules built alike, by one call that
   may use the loop's variable. So is `nn.ModuleList()` and then `self.layers.append(Layer(d))` in a loop. `for
   layer in self.layers:` checks its body once, with `layer` as one of them. Each local the body reassigns
-  must keep its shape, which makes the loop's invariant. A name only the body binds isn't known after the
-  loop.
+  must keep its shape, which makes the loop's invariant. A name only the body binds is known after a loop
+  over a `range`, which must then run at least once, and not after another loop.
 - `self.net = nn.Sequential(nn.Linear(d, k), nn.ReLU(), *[Block(k) for _ in range(n)])`: a call gives each module
   what the one before it returns. Those of `*[...]` are built alike and must keep the shape they're given. See
   [docs/35-sequential.md](../docs/35-sequential.md).
@@ -332,6 +332,11 @@ class GPTConfig:
   `"auto"`. What it asserts is known wherever the config is. See [docs/33-post-init.md](../docs/33-post-init.md).
 
 See [docs/18-configs.md](../docs/18-configs.md).
+
+## Training
+
+Optimizers, schedulers, losses, `loss.backward()`, and batches from `torch.randint` are checked, as in
+`examples/pass/training.py`. See [docs/53](../docs/53-training-steps.md).
 
 ## Comprehensions
 

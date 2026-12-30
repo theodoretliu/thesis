@@ -6,11 +6,32 @@ from jaxtyping import Shaped
 from shapecheck.stubs import Dim, Shape
 from torch import Tensor
 
+# a float is like a 0-d array. an int parameter accepts one too, so for min and
+# max those come first
+
+@overload
+def min(a: Shaped[Tensor, "*A"], b: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]:
+    assert rank(A) == 0
+@overload
+def min(a: Shaped[Tensor, "*A"], b: int) -> Shaped[Tensor, "*A"]:
+    assert rank(A) == 0
+@overload
+def min(a: int, b: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]:
+    assert rank(A) == 0
 @overload
 def min(a: int, b: int) -> Dim["min(a,b)"]: ...
 @overload
 def min(a: float, b: float) -> float: ...
 
+@overload
+def max(a: Shaped[Tensor, "*A"], b: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]:
+    assert rank(A) == 0
+@overload
+def max(a: Shaped[Tensor, "*A"], b: int) -> Shaped[Tensor, "*A"]:
+    assert rank(A) == 0
+@overload
+def max(a: int, b: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]:
+    assert rank(A) == 0
 @overload
 def max(a: int, b: int) -> Dim["max(a,b)"]: ...
 @overload

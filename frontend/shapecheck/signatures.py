@@ -495,7 +495,8 @@ def build_signature(
             continue
         value = None if ann is None or value_kind is None else value_kind(inner or ann)
         if value is not None:
-            if default is not None and not is_none(default):
+            text = isinstance(default, ast.Constant) and isinstance(default.value, str)
+            if default is not None and not is_none(default) and not (text and value == "str"):
                 raise FrontendError(
                     f"{what} takes a `{value}`, so its default can only be None", arg
                 )

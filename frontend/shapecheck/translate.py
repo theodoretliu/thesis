@@ -55,7 +55,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Union
 
-from . import comprehensions, conditions, ir, patterns
+from . import comprehensions, conditions, ir, patterns, training
 from .configs import OR_STR, Building, PostInit, Unmodeled, dataclass_fields, moved, number_or_str
 from .dtypes import BOOLS, INTS, NUMBER, Dtypes, Every, Kind, clash, of_annotation
 from .ir import Json
@@ -242,6 +242,7 @@ class State:
     after_loop: set[str]
     one_branch: set[str]
     permuted: dict[str, Permuted]
+    drawn: dict[str, tuple[str, str]]
 
 
 @dataclass
@@ -321,7 +322,7 @@ class Stubs:
 def load_stubs(dirs: Sequence[Path]) -> Stubs:
     """Stubs from .pyi files: stubs/torch/nn/functional.pyi is the module
     torch.nn.functional. Repeated definitions of a name are its overloads."""
-    stubs = Stubs()
+    stubs = Stubs(kinds=dict(training.KINDS))
     for d in dirs:
         for path in sorted(Path(d).rglob("*.pyi")):
             parts = list(path.relative_to(d).with_suffix("").parts)
@@ -793,6 +794,10 @@ class Translator(Dtypes):
         self.reserved: set[str] = set()  # IR names locals can't take
         self.taken: set[str] = set()  # the names of the ints of modules made here
         # the configs made here, with the statement and the call that make each
+        # which parts of what each case returns may be None (see narrow), and the
+        # locals that a function that may return None gave
+        self.returned_none: dict[str, set[int | None]] = {}
+        self.optional_locals: set[str] = set()
         self.configs_made: list[tuple[list[Json], ast.Call, Config]] = []
         self.config_fields: set[tuple[str, str]] = set()  # attributes config_value is in
         self.setting_fields: set[tuple[str, str]] = set()  # attributes setting is in
@@ -804,6 +809,8 @@ class Translator(Dtypes):
         self.permuted: dict[str, Permuted] = {}  # locals that may not be contiguous
         self.lists: set[str] = set()  # locals that are lists of arrays, which can grow
         self.growing: set[str] = set()  # the names that the body appends to
+        # locals from torch.randint, with the names of its low and high
+        self.drawn: dict[str, tuple[str, str]] = {}
         self.after_loop: set[str] = set()  # names bound only inside a loop's body
         # the breaks and continues of the innermost loop: the names to fill in,
         # and what's known there
@@ -877,6 +884,7 @@ class Translator(Dtypes):
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and self.is_dataclass(node):
                 self.config_def(node)
+        self.made_too_early(tree)
         tree = self.hoisted(self.branched(tree))
         for node in self.specialise(tree):
             if isinstance(node, ast.FunctionDef):
@@ -925,6 +933,9 @@ class Translator(Dtypes):
                 for c in v.cases:
                     self.owners[c.name] = name
 
+        for f in self.functions.values():
+            for v in f.variants:
+                self.narrow(v)
         functions = []
         for name, f in self.functions.items():
             for v in f.variants:
@@ -951,6 +962,48 @@ class Translator(Dtypes):
             "env": [{"name": k, "overloads": v} for k, v in self.env.items()],
             "functions": functions,
         }
+
+    def narrow(self, v: Variant) -> None:
+        """Say in v's signature what it never returns None for: the loss that
+        forward gives if it's given the targets. Its body is checked for that."""
+        if not v.cases or any(c.body is None for c in v.cases):
+            return
+        maybe = {i for c in v.cases for i in self.returned_none.get(c.name, ())}
+        for sig in [v.overload.sig, *(c.sig for c in v.cases)]:
+            ret = sig["ret"]
+            if ret[0] == "Optional" and None not in maybe:
+                sig["ret"] = ret[1]
+            elif ret[0] == "Tuple" and None not in maybe:
+                items = [
+                    x[1] if x[0] == "Optional" and i not in maybe else x
+                    for i, x in enumerate(ret[1])
+                ]
+                sig["ret"] = ["Tuple", items]
+
+    def gives(self, t: Json) -> Json:
+        """return t, noting which parts of t may be None: their indices, or None
+        for all of it."""
+        ret = self.sig["ret"]
+        noted = self.returned_none.setdefault(self.case_name, set())
+        if ret[0] == "Tuple" and t[0] == "Tuple" and len(t[1]) == len(ret[1]):
+            noted |= {i for i, x in enumerate(t[1]) if self.may_be_none(x)}
+        elif self.may_be_none(t):
+            noted.add(None)
+        return ir.Return(t)
+
+    def may_be_none(self, t: Json) -> bool:
+        if t[0] == "If":
+            return self.may_be_none(t[2]) or self.may_be_none(t[3])
+        if t[0] == "Var":
+            return t[1] in self.optional_locals
+        return t == ir.Tuple([]) or self.gives_optional(t)
+
+    def gives_optional(self, t: Json) -> bool:
+        """Whether t calls one of the file's functions that may return None."""
+        if t[0] != "Call" or t[1] not in self.owners:
+            return False
+        f = self.functions[self.owners[t[1]]]
+        return any("Optional" in repr(v.overload.sig["ret"]) for v in f.variants)
 
     def networks(self, name: str, f: Function) -> list[Json]:
         """For a function that makes one of the file's modules, a call of its
@@ -1009,6 +1062,33 @@ class Translator(Dtypes):
                 }
             )
         return out
+
+    def made_too_early(self, tree: ast.Module) -> None:
+        """An error for each __init__ that assigns a module and never runs
+        nn.Module's own __init__, as torch raises one."""
+        made = {n.name for n in tree.body if isinstance(n, ast.ClassDef) and self.is_module_def(n)}
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef) or node.name not in made:
+                continue
+            for m in node.body:
+                if not isinstance(m, ast.FunctionDef) or m.name != "__init__":
+                    continue
+                if any(isinstance(n, ast.Attribute) and n.attr == "__init__" for n in ast.walk(m)):
+                    continue
+                for s in ast.walk(m):
+                    if not (isinstance(s, ast.Assign) and isinstance(s.value, ast.Call)):
+                        continue
+                    f, x = s.value.func, s.targets[0]
+                    if isinstance(x, ast.Attribute) and (
+                        (isinstance(f, ast.Name) and f.id in made)
+                        or self.qualname(f) in {*self.stubs.classes, MODULE_LIST, SEQUENTIAL}
+                    ):
+                        message = (
+                            f"`{ast.unparse(x)}` is a module, which can only be assigned after "
+                            "`super().__init__()`"
+                        )
+                        self.errors.append(Error(s.lineno, f"{node.name}.__init__", message))
+                        break
 
     def branched(self, tree: ast.Module) -> ast.Module:
         """The program, where a layer that __init__ may make, as in self.up =
@@ -2614,12 +2694,17 @@ class Translator(Dtypes):
         self.sizes = {p.name: p.size for p in present}
         self.lists = set()
         self.permuted = {}
+        self.drawn = {}
+        self.gone_over = training.only_gone_over(f.node)
         self.growing = appended_names(f.node.body)
         self.after_loop = set()
         self.one_branch = set()
         self.branches = self.splits = 0
         self.taken = {n for p in present if p.module is not None for n in p.ints}
         self.configs_made = []
+        self.case_name = case.name
+        self.optional_locals = set()
+        self.returned_none.pop(case.name, None)
         self.sig = case.sig
         self.case = case.flags
         # fields may depend on the flags, so they're computed again per case
@@ -2738,7 +2823,16 @@ class Translator(Dtypes):
                 continue
             if self.in_init and is_super_init(s):
                 continue  # nn.Module's __init__
+            groups = training.group_loop(s) if isinstance(s, ast.For) else None
+            if groups is not None and self.value_kind(groups[0]) == training.OPTIMIZER:
+                for x in groups[1]:
+                    out.append(ir.At(x.lineno, self.text(x), ir.Let("(option)", self.term(x))))
+                continue
             if isinstance(s, ast.For):
+                kept = self.kept_after(s, stmts[i + 1 :])
+                if kept:
+                    out += self.first_iteration(s, kept)
+                    s = rest_of_range(s)
                 out.append(ir.At(s.lineno, self.text(s), self.loop(s)))
                 continue
             if isinstance(s, ast.With) and all(self.is_context(x) for x in s.items):
@@ -2895,6 +2989,7 @@ class Translator(Dtypes):
             set(self.after_loop),
             set(self.one_branch),
             dict(self.permuted),
+            dict(self.drawn),
         )
 
     def restore(self, s: State) -> None:
@@ -2902,6 +2997,7 @@ class Translator(Dtypes):
         self.config_locals, self.nones = dict(s.config_locals), set(s.nones)
         self.value_locals, self.dtypes = dict(s.value_locals), dict(s.dtypes)
         self.lists, self.permuted = set(s.lists), dict(s.permuted)
+        self.drawn = dict(s.drawn)
         self.after_loop, self.one_branch = set(s.after_loop), set(s.one_branch)
         # a term may depend on what was known, e.g. on whether a local is None
         self.terms = {}
@@ -2937,6 +3033,7 @@ class Translator(Dtypes):
                 if a.dtypes.get(n) != b.dtypes.get(n):
                     self.dtypes.pop(n, None)
         self.permuted.update((n, p) for n, p in b.permuted.items() if n in self.locals)
+        self.drawn = {n: d for n, d in a.drawn.items() if b.drawn.get(n) == d}
         self.one_branch |= b.one_branch
         self.after_loop |= b.after_loop
         return names
@@ -2950,6 +3047,7 @@ class Translator(Dtypes):
         self.dtypes.pop(name, None)
         self.lists.discard(name)
         self.permuted.pop(name, None)
+        self.drawn.pop(name, None)
 
     def is_context(self, item: ast.withitem) -> bool:
         """torch.no_grad() and the like, which don't affect shapes."""
@@ -2997,12 +3095,10 @@ class Translator(Dtypes):
                 raise FrontendError(f"`print`'s keyword `{k.arg}` isn't supported", k.value)
         out = []
         for a in e.args:
-            if isinstance(a, ast.Constant) and isinstance(a.value, str):
-                continue
+            values = [a]
             if isinstance(a, ast.JoinedStr):
-                out += [self.term(v.value) for v in a.values if isinstance(v, ast.FormattedValue)]
-                continue
-            out.append(self.term(a))
+                values = [v.value for v in a.values if isinstance(v, ast.FormattedValue)]
+            out += [self.term(v) for v in values if self.value_kind(v) != training.STRING]
         return out
 
     def loop(self, s: ast.For) -> Json:
@@ -3021,6 +3117,10 @@ class Translator(Dtypes):
                 raise FrontendError("`enumerate` with a start isn't supported", over)
             over, targets = over.args[0], s.target.elts
         arrays = self.list_local(over)  # for x in xs, over a list of arrays
+        drawn = self.drawn_from(over)  # for i in torch.randint(n, (k,))
+        if drawn is not None:
+            over, arrays = over.func.value if isinstance(over, ast.Call) else over, None
+            arrays = ir.Var(self.locals[over.id])
         items = None if bounds or arrays else self.list_instance(over)
         if items is None and bounds is None and arrays is None:
             raise FrontendError(
@@ -3049,6 +3149,8 @@ class Translator(Dtypes):
         target = targets[-1].id
         # an array the body reassigns may be of another type from the second iteration
         self.dtypes = {n: k for n, k in self.dtypes.items() if n not in assigned}
+        self.drawn = {n: d for n, d in self.drawn.items() if n not in assigned}
+        drawn_before = dict(self.drawn)
         # and an array may be as the last assignment to it in the body leaves it
         permuted_before = dict(self.permuted)
         last_values = {
@@ -3062,7 +3164,7 @@ class Translator(Dtypes):
             if p is not None:
                 self.permuted[name] = p
         var = self.assign(target)
-        if items is None and arrays is None:
+        if items is None and (arrays is None or drawn is not None):
             self.dtypes[target] = NUMBER
         first: list[Json] = []
         if items is not None:
@@ -3085,6 +3187,8 @@ class Translator(Dtypes):
             length = self.stub_call(self.stubs.functions["builtins.len"], [("x", arrays)], {}, s)
             bounds = (ir.Lit(0), length)
             first = [ir.Let(var, ir.Slice(arrays, [ir.IndexItem(ir.Var(index))]))]
+            if drawn is not None:
+                first = [ir.Let(var, drawn)]
             if len(targets) == 2:
                 first.append(ir.Let(self.assign(targets[0].id), ir.Var(index)))
             var = index
@@ -3118,7 +3222,7 @@ class Translator(Dtypes):
         self.permuted = {
             n: p for n, p in {**permuted_before, **self.permuted}.items() if n in self.locals
         }
-        self.lists = lists_before
+        self.lists, self.drawn = lists_before, drawn_before
         for name in (assigned | bound) - set(carried):
             self.locals.pop(name, None)
             self.module_locals.pop(name, None)
@@ -3129,6 +3233,42 @@ class Translator(Dtypes):
         if bounds is not None:
             return ir.For(var, *bounds, pairs, body)
         return ir.Loop(pairs, body)
+
+    def kept_after(self, s: ast.For, after: list[ast.stmt]) -> list[str]:
+        """The locals that only the body of a loop over a range assigns, and
+        that what follows the loop reads, like the loss of the last iteration:
+        Python raises an error if there's none."""
+        if (
+            self.range_bounds(s.iter) is None
+            or not isinstance(s.target, ast.Name)
+            or any(isinstance(n, (ast.Break, ast.Continue)) for x in s.body for n in ast.walk(x))
+        ):
+            return []
+        assigned = assigned_names(s.body)
+        if assigned & {n.id for n in ast.walk(s.iter) if isinstance(n, ast.Name)}:
+            return []  # the range is another one after the first iteration
+        new = assigned - self.locals.keys() - self.module_locals.keys() - {s.target.id}
+        new -= self.config_locals.keys() | self.value_locals.keys() | self.nones
+        return sorted(n for n in new if read_first(after, n))
+
+    def first_iteration(self, s: ast.For, kept: list[str]) -> list[Json]:
+        """The first iteration of a loop over a range, which must have one."""
+        what = f"the loop must run, for `{kept[0]}` to be known after it"
+        ints = [["start", ir.IntType()], ["stop", ir.IntType()]]
+        runs = [["Lt", ir.Id("start"), ir.Id("stop")]]
+        self.env[what] = [ir.signature(ints, ["Tuple", []], runs, [], [])]
+        bounds = self.range_bounds(s.iter)
+        out = [ir.At(s.lineno, self.text(s), ir.Let("(runs)", ir.Call(what, list(bounds))))]
+        known = {*self.locals, *self.module_locals, *self.config_locals}
+        self.dtypes[s.target.id] = NUMBER
+        out.append(ir.At(s.lineno, self.text(s), ir.Let(self.assign(s.target.id), bounds[0])))
+        self.dtypes[s.target.id] = NUMBER
+        body, _ = self.block(s.body)
+        # the others that it assigns are the next iteration's to assign
+        for name in assigned_names(s.body) - known - set(kept):
+            self.forget(name)
+        self.terms = {}
+        return out + body
 
     def range_bounds(self, e: ast.expr) -> tuple[Json, Json] | None:
         """The terms for a and b in range(a, b), or 0 and n in range(n)."""
@@ -3182,6 +3322,9 @@ class Translator(Dtypes):
 
     def compared(self, test: ast.Compare) -> Json:
         """The IR of a comparison, or a chain of them."""
+        sides = [self.value_kind(x) for x in [test.left, *test.comparators]]
+        if sides == [training.STRING] * 2:
+            return ir.Truth(ir.Scalar())  # split == "train", which isn't known
         terms = [self.term(x) for x in [test.left, *test.comparators]]
         cs = []
         for op, a, b in zip(test.ops, terms, terms[1:]):
@@ -3833,6 +3976,8 @@ class Translator(Dtypes):
                 p = self.permutation(s.value)
                 k = self.dtype(s.value)
                 names = [self.assign(x.id) for x in target.elts]
+                if self.gives_optional(t):
+                    self.optional_locals |= set(names)
                 if isinstance(k, Every):
                     self.dtypes.update((x.id, k[0]) for x in target.elts)
                 elif isinstance(k, tuple) and len(k) == len(target.elts):
@@ -3866,6 +4011,12 @@ class Translator(Dtypes):
             kind = self.value_kind(s.value)
             if kind is not None:
                 # device = idx.device: not a shape, so it's only bound
+                if kind == training.PARAMETERS:
+                    self.parameters("a list", s.value)
+                elif isinstance(s.value, ast.Call):
+                    self.training_made(s.value)
+                elif isinstance(s.value, ast.JoinedStr):
+                    self.option(s.value)
                 self.assign(target.id)
                 del self.locals[target.id]
                 self.value_locals[target.id] = kind
@@ -3878,9 +4029,14 @@ class Translator(Dtypes):
             t = self.term(s.value)
             k = self.dtype(s.value)
             p = self.permutation(s.value)
+            drawn = self.draws(target.id, s.value)
             name = self.assign(target.id)
+            if self.may_be_none(t):
+                self.optional_locals.add(name)
             if p is not None:
                 self.permuted[target.id] = p
+            if drawn is not None:
+                self.drawn[target.id] = drawn
             self.dtypes[target.id] = k
             return ir.Let(name, t)
         if isinstance(s, ast.AnnAssign):
@@ -3936,6 +4092,8 @@ class Translator(Dtypes):
             return ir.Let(self.locals[xs.id], t)
         if isinstance(s, ast.AugAssign):
             return self.augmented(s)
+        if isinstance(s, ast.Expr) and (self.training_step(s.value) or self.saves(s.value)):
+            return None
         if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
             # called for what it does. nothing a call can do changes the shape
             # of an array that the caller has: see in_place
@@ -3963,7 +4121,7 @@ class Translator(Dtypes):
                 # None, which an Optional return type allows too
                 if not (self.returns_none or ret[0] == "Optional"):
                     raise FrontendError("a checked function must return a value", s)
-                return ir.Return(ir.Tuple([]))
+                return self.gives(ir.Tuple([]))
             if (
                 isinstance(s.value, ast.Tuple)
                 and ret[0] == "Tuple"
@@ -3976,8 +4134,8 @@ class Translator(Dtypes):
                     ir.Tuple([]) if t[0] == "Optional" and self.static_none(x) else self.term(x)
                     for x, t in zip(s.value.elts, ret[1])
                 ]
-                return ir.Return(ir.Tuple(items))
-            return ir.Return(self.term(s.value))
+                return self.gives(ir.Tuple(items))
+            return self.gives(self.term(s.value))
         kind = {
             ast.If: "`if`", ast.For: "`for`", ast.While: "`while`", ast.With: "`with`",
             ast.Try: "`try`", ast.FunctionDef: "a nested function",
@@ -4094,6 +4252,7 @@ class Translator(Dtypes):
         self.dtypes.pop(name, None)
         self.lists.discard(name)
         self.permuted.pop(name, None)
+        self.drawn.pop(name, None)
         self.value_locals.pop(name, None)
         self.after_loop.discard(name)
         self.one_branch.discard(name)
@@ -4437,6 +4596,9 @@ class Translator(Dtypes):
         and which it is must be known (see dtypes.py). None
         is a new dim, and ... is the dims that no item takes. x may also be a
         shape, as in x.shape[:-1]."""
+        rate = training.learning_rate(e)
+        if rate is not None and self.value_kind(rate[0]) == rate[1]:
+            return ir.Scalar()
         items = e.slice.elts if isinstance(e.slice, ast.Tuple) else [e.slice]
         out = []
         for item in items:
@@ -4566,6 +4728,20 @@ class Translator(Dtypes):
         if isinstance(f, ast.Name) and not self.is_local(f.id) and f.id in self.functions:
             return self.user_call(f.id, self.functions[f.id], [], args, keywords, e)
         q = self.qualname(f)
+        if q in training.OVER_PARAMETERS:
+            given = args.pop(0) if args else keywords.pop("parameters", None)
+            if given is None:
+                raise FrontendError(f"`{q}` doesn't take these arguments: missing `parameters`", e)
+            self.parameters(q, given)
+        scaler = f.value if isinstance(f, ast.Attribute) and f.attr == "scale" else None
+        if scaler is not None and self.value_kind(scaler) == training.SCALER:
+            if len(args) != 1 or keywords:
+                raise FrontendError(f"`{ast.unparse(f)}` takes one array", e)
+            return self.term(args[0])
+        counted = training.counts_parameters(e) if self.is_builtin(f, "sum") else None
+        if counted is not None:
+            self.parameters("sum", counted)
+            return ir.Opaque(self.text(e), None, ir.Lit(0))
         if q in FROM_DATA and args and isinstance(args[0], (ast.List, ast.BinOp, ast.ListComp)):
             t = self.from_data(args, keywords, e)
             if t is not None:
@@ -4602,7 +4778,7 @@ class Translator(Dtypes):
             callee = self.stubs.functions.get(f"builtins.{f.id}")
             if f.id in ("min", "max") and callee is not None and self.is_float(e):
                 # max(k / q, 1.0), which isn't an int that could be a size
-                callee = Callee(f"{callee.name}_float", callee.overloads[1:])
+                callee = Callee(f"{callee.name}_float", callee.overloads[-1:])
             if callee is not None:
                 return self.stub_call(callee, args, keywords, e)
         if self.is_builtin(f, "float"):
@@ -4648,7 +4824,10 @@ class Translator(Dtypes):
                     "be: use `.reshape(...)`, or `.contiguous()` first",
                     e,
                 )
-            return self.stub_call(callee, [("receiver", x)] + args, keywords, e)
+            t = self.stub_call(callee, [("receiver", x)] + args, keywords, e)
+            if f.attr == "item" and self.dtype(f.value) == INTS:
+                return ir.Opaque(self.text(e), None, t)  # an int, which isn't known
+            return t
         raise FrontendError(f"unsupported call `{ast.unparse(e)}`", e)
 
     def is_float(self, e: ast.expr) -> bool:
@@ -4922,6 +5101,8 @@ class Translator(Dtypes):
             raise FrontendError(
                 f"`.{e.attr}` is only supported on a local variable, e.g. `x.{e.attr}`", e
             )
+        if self.qualname(e) in ("math.pi", "math.e", "math.tau", "math.inf", "torch.pi"):
+            return ir.Scalar()
         if self.qualname(e) is not None:
             raise FrontendError(f"module attributes like `{ast.unparse(e)}` aren't supported", e)
         if e.attr not in self.stubs.properties and e.attr in self.stubs.methods:
@@ -4946,6 +5127,14 @@ class Translator(Dtypes):
         that the stubs declare (x.device), or a local holding one."""
         if isinstance(e, ast.Name):
             return self.value_locals.get(e.id)
+        if isinstance(e, ast.JoinedStr) or (
+            isinstance(e, ast.Constant) and isinstance(e.value, str)
+        ):
+            return training.STRING
+        if self.lists_parameters(e):
+            return training.PARAMETERS
+        if isinstance(e, ast.Call):
+            return training.CONSTRUCTORS.get(self.qualname(e.func) or "", (None, []))[0]
         if not isinstance(e, ast.Attribute):
             return None
         q = self.qualname(e)
@@ -4954,6 +5143,218 @@ class Translator(Dtypes):
         if isinstance(e.value, ast.Name) and e.value.id in self.locals:
             return self.stubs.value_attrs.get(e.attr)
         return None
+
+    # ---- training (see training.py) ----
+
+    def draws(self, name: str, e: ast.expr) -> tuple[str, str] | None:
+        """The names of the low and high of ix = torch.randint(low, high, (k,)),
+        which each index i of ix is between: data[i : i + n] has n entries, if
+        high is len(data) - n. Only if nothing else in the function could
+        write into ix, or know it by another name."""
+        if not (isinstance(e, ast.Call) and self.qualname(e.func) == "torch.randint"):
+            return None
+        bounds = training.randint_bounds(e)
+        if bounds is None or name not in self.gone_over or self.before is None:
+            return None
+        names = []
+        for what, x in zip(("low", "high"), bounds):
+            n = f"({name}'s {what})"
+            while n in self.taken:
+                n += "'"
+            self.taken.add(n)
+            t = ir.Lit(0) if x is None else self.term(x)
+            self.before.append(ir.At(e.lineno, self.text(e), ir.Let(n, t)))
+            self.locals[n] = n
+            names.append(n)
+        return names[0], names[1]
+
+    def drawn_from(self, e: ast.expr) -> Json | None:
+        """One of the ints of a local that draws made, if e is one, or is
+        ix.tolist()."""
+        if (
+            isinstance(e, ast.Call)
+            and isinstance(e.func, ast.Attribute)
+            and e.func.attr == "tolist"
+            and not e.args
+        ):
+            e = e.func.value
+        if not (isinstance(e, ast.Name) and e.id in self.drawn and e.id in self.locals):
+            return None
+        some = "one of the ints of torch.randint"
+        within = [["Le", ir.Id("low"), ir.Id("i")], ["Lt", ir.Id("i"), ir.Id("high")]]
+        ints = [["low", ir.IntType()], ["high", ir.IntType()]]
+        self.env[some] = [ir.signature(ints, ["IntExpr", ir.Id("i")], [], ["i"], within)]
+        return ir.Call(some, [ir.Var(n) for n in self.drawn[e.id]])
+
+    def training_made(self, e: ast.Call) -> None:
+        """Check a call that makes an optimizer, a scheduler or a scaler."""
+        q = self.qualname(e.func)
+        _, names = training.CONSTRUCTORS[q]
+        self.training_arguments(q, names, e)
+
+    def training_step(self, e: ast.expr) -> bool:
+        """Whether e is like optimizer.step(), which is then checked."""
+        if not (isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute)):
+            return False
+        kind = self.value_kind(e.func.value)
+        methods = training.METHODS.get(kind)
+        if methods is None:
+            return False
+        names = methods.get(e.func.attr)
+        if names is None:
+            raise FrontendError(
+                f"`{ast.unparse(e.func)}` isn't supported: of a `{kind}`'s methods, only "
+                + ", ".join(f"`{m}`" for m in methods),
+                e,
+            )
+        self.training_arguments(ast.unparse(e.func), names, e)
+        return True
+
+    def training_arguments(self, what: str, names: list[str], e: ast.Call) -> None:
+        given, problem = training.arguments(names, e)
+        if problem:
+            raise FrontendError(f"`{what}` doesn't take these arguments: {problem}", e)
+        for n, x in given.items():
+            if n == "params":
+                self.parameters(what, x)
+            elif n == "optimizer":
+                if self.value_kind(x) != training.OPTIMIZER:
+                    raise FrontendError(
+                        f"`{what}` takes an optimizer, and `{ast.unparse(x)}` isn't one", x
+                    )
+                if isinstance(x, ast.Call):
+                    self.training_made(x)
+            elif n == "schedulers" and isinstance(x, ast.List):
+                for y in x.elts:
+                    if self.value_kind(y) != training.SCHEDULER:
+                        raise FrontendError(
+                            f"`{what}` takes schedulers, and `{ast.unparse(y)}` isn't one", y
+                        )
+                    if isinstance(y, ast.Call):
+                        self.training_made(y)
+            elif n not in ("lr_lambda", "scale_fn", "device"):
+                self.option(x)
+
+    def lists_parameters(self, e: ast.expr) -> bool:
+        """Whether e is a list of parameters, like [p for p in net.parameters()
+        if p.dim() >= 2], or of groups of them."""
+        if isinstance(e, ast.ListComp):
+            gen = e.generators[0]
+            return (
+                len(e.generators) == 1
+                and isinstance(gen.target, ast.Name)
+                and isinstance(e.elt, ast.Name)
+                and e.elt.id == gen.target.id
+                and all(training.tests_parameter(x, e.elt.id) for x in gen.ifs)
+                and self.lists_parameters(gen.iter)
+            )
+        if isinstance(e, ast.Name):
+            return self.value_locals.get(e.id) == training.PARAMETERS
+        if isinstance(e, ast.List):
+            return bool(e.elts) and all(
+                isinstance(x, ast.Dict)
+                and any(isinstance(k, ast.Constant) and k.value == "params" for k in x.keys)
+                for x in e.elts
+            )
+        if not isinstance(e, ast.Call):
+            return False
+        if self.is_builtin(e.func, "list") and len(e.args) == 1:
+            return self.lists_parameters(e.args[0])
+        return (
+            isinstance(e.func, ast.Attribute)
+            and e.func.attr == "parameters"
+            and not e.args
+            and self.instance(e.func.value) is not None
+        )
+
+    def saves(self, e: ast.expr) -> bool:
+        """Whether e is torch.save(...) or net.load_state_dict(...), which
+        change no shape. What's saved is checked, and what's loaded isn't
+        known."""
+        if not isinstance(e, ast.Call):
+            return False
+        if self.qualname(e.func) == "torch.save":
+            for x in [*e.args, *(k.value for k in e.keywords)]:
+                self.saved(x)
+            return True
+        return (
+            isinstance(e.func, ast.Attribute)
+            and e.func.attr == "load_state_dict"
+            and (
+                self.instance(e.func.value) is not None
+                or self.value_kind(e.func.value) in training.METHODS
+            )
+        )
+
+    def saved(self, x: ast.expr) -> None:
+        if isinstance(x, ast.Dict):
+            for v in x.values:
+                self.saved(v)
+        elif (
+            isinstance(x, ast.Call)
+            and isinstance(x.func, ast.Attribute)
+            and x.func.attr == "state_dict"
+            and not x.args
+            and (
+                self.instance(x.func.value) is not None
+                or self.value_kind(x.func.value) in training.METHODS
+            )
+        ):
+            pass
+        elif self.config_value(x) is None and self.value_kind(x) != training.STRING:
+            self.option(x)
+
+    def option(self, x: ast.expr) -> None:
+        """Check a number, or a tuple of them, that's given as an option."""
+        if isinstance(x, (ast.Tuple, ast.List)):
+            for y in x.elts:
+                self.option(y)
+        elif isinstance(x, ast.JoinedStr):
+            for y in x.values:
+                if isinstance(y, ast.FormattedValue):
+                    self.option(y.value)
+        elif self.value_kind(x) == training.STRING:
+            pass
+        elif not isinstance(x, ast.Constant):
+            assert self.before is not None
+            t = ir.Let("(option)", self.term(x))
+            self.before.append(ir.At(x.lineno, self.text(x), t))
+
+    def parameters(self, what: str, x: ast.expr) -> None:
+        """Check that x is some parameters to train: net.parameters(), a list
+        of arrays, or of groups like {"params": net.parameters(), "lr": 0.1}."""
+        if isinstance(x, ast.BinOp) and isinstance(x.op, ast.Add):
+            self.parameters(what, x.left)
+            self.parameters(what, x.right)
+        elif isinstance(x, (ast.List, ast.Tuple)):
+            for y in x.elts:
+                if not isinstance(y, ast.Dict):
+                    self.option(y)
+                    continue
+                keys = [k.value if isinstance(k, ast.Constant) else None for k in y.keys]
+                if "params" not in keys:
+                    raise FrontendError(f"`{ast.unparse(y)}` must have `params`", y)
+                for k, v in zip(keys, y.values):
+                    self.parameters(what, v) if k == "params" else self.option(v)
+        elif isinstance(x, ast.Call) and self.is_builtin(x.func, "list") and len(x.args) == 1:
+            self.parameters(what, x.args[0])
+        elif isinstance(x, ast.ListComp) and self.lists_parameters(x):
+            self.parameters(what, x.generators[0].iter)
+        elif isinstance(x, ast.Name) and self.value_locals.get(x.id) == training.PARAMETERS:
+            pass  # checked where it's assigned
+        elif not (
+            isinstance(x, ast.Call)
+            and isinstance(x.func, ast.Attribute)
+            and x.func.attr == "parameters"
+            and not x.args
+            and not x.keywords
+            and self.instance(x.func.value) is not None
+        ):
+            raise FrontendError(
+                f"`{what}` takes a module's parameters, e.g. `net.parameters()`, a list of "
+                f"arrays, or one of groups, and not `{ast.unparse(x)}`",
+                x,
+            )
 
     def value_error(self, e: ast.expr, kind: str) -> str:
         return (
@@ -5161,10 +5562,9 @@ class Translator(Dtypes):
                 return OPAQUE
             raise BindError(f"`{p.name}` takes " + " or ".join(f'"{s}"' for s in p.strings))
         if p is not None and p.value is not None:
-            named = isinstance(a, ast.Constant) and isinstance(a.value, str)
             if is_none(a) or self.value_kind(a) == p.value:
                 return OPAQUE
-            if named and p.value.endswith(".device"):
+            if p.value.endswith(".device") and self.value_kind(a) == training.STRING:
                 return OPAQUE  # "cuda"
             raise BindError(f"`{p.name}` takes a `{p.value}`")
         if p is not None and p.witness is not None:
@@ -5563,6 +5963,19 @@ def buffer_of(e: ast.expr, self_name: str) -> tuple[str, ast.expr] | None:
     ):
         return e.args[0].value, e.args[1]
     return None
+
+
+def rest_of_range(s: ast.For) -> ast.For:
+    """A loop over a range without its first iteration."""
+    call = copy.copy(s.iter)
+    start, stop = call.args[:2] if len(call.args) > 1 else (ast.Constant(0), call.args[0])
+    second = ast.BinOp(start, ast.Add(), ast.Constant(1))
+    if isinstance(start, ast.Constant):
+        second = ast.Constant(start.value + 1)
+    call.args = [ast.fix_missing_locations(ast.copy_location(second, call)), stop]
+    s = copy.copy(s)
+    s.iter = call
+    return s
 
 
 def assigned_names(stmts: Sequence[ast.stmt]) -> set[str]:

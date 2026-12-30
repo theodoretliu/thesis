@@ -123,7 +123,10 @@ class RangeLoops(Checks):
                 "for i in x:\n        x = x + i\n    return x",
                 "`for` is only supported over a range",
             ),
-            ("for i in range(n):\n        y = x\n    return y", "assigned in a loop's body"),
+            (
+                "for i in range(n):\n        y = x\n        if i > 3:\n            break\n    return y",
+                "assigned in a loop's body",
+            ),
         ]:
             with self.subTest(body):
                 self.rejects(f + body, msg)
@@ -5095,3 +5098,223 @@ class Building(unittest.TestCase):
             with self.subTest(test):
                 got = configs.decided(ast.parse(test, mode="eval").body)
                 self.assertIs(got, value)
+
+
+class Training(Checks):
+    """Steps of training: optimizers, losses and random batches."""
+
+    NET = """
+        import math
+
+        def step(x: Float[Tensor, "n 3"], y: Float[Tensor, "n 1"], k: int) -> float:
+            net = nn.Sequential(nn.Linear(3, 8), nn.ReLU(), nn.Linear(8, 1))
+            opt = torch.optim.{optimizer}
+            loss = nn.MSELoss()(net(x), y)
+            {line}
+            opt.step()
+            return loss.item()
+    """
+
+    def step(self, line="loss.backward()", optimizer="SGD(net.parameters(), lr=0.1)"):
+        return self.NET.format(line=line, optimizer=optimizer)
+
+    def test_steps(self):
+        for optimizer in [
+            "SGD(net.parameters(), lr=0.1, momentum=0.9)",
+            "AdamW(list(net.parameters()), lr=3e-4 * k, betas=(0.9, 0.95))",
+            "Adam([p for p in net.parameters() if p.requires_grad and p.dim() >= 2])",
+            "AdamW([{'params': [p for p in net.parameters()], 'weight_decay': 0.0}], lr=0.1)",
+        ]:
+            with self.subTest(optimizer):
+                self.accepts(self.step(optimizer=optimizer))
+        for line in [
+            "loss.backward(); opt.zero_grad(set_to_none=True)",
+            "torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)",
+            "s = torch.optim.lr_scheduler.StepLR(opt, step_size=30); s.step()",
+            "s = torch.optim.lr_scheduler.StepLR(opt, 30); print(s.get_last_lr()[0])",
+            "print(f'{opt.param_groups[0][\"lr\"]:.4f}')",
+            "torch.save(net.state_dict(), 'net.pt')",
+            "torch.save({'net': net.state_dict(), 'opt': opt.state_dict(), 'k': k}, 'net.pt')",
+            "print(sum(p.numel() for p in net.parameters()) / 1e6)",
+            "print(math.cos(math.pi * k / 3))",
+        ]:
+            with self.subTest(line):
+                self.accepts(self.step(line))
+
+    def test_wrong_steps(self):
+        for optimizer, message in [
+            ("SGD(net.parameters(), learning_rate=0.1)", "unexpected keyword argument"),
+            ("SGD(net.parameters(), 0.1, 0, 0, 0, False, 1)", "`torch.optim.SGD`"),
+            ("AdamW(net, lr=0.1)", "takes a module's parameters"),
+            ("AdamW(x, lr=0.1)", "takes a module's parameters"),
+            ("AdamW(lr=0.1)", "missing `params`"),
+            ("Adam([p for p in net.parameters() if k.dim() > 1])", "in step"),
+            ("Adam([2 * p for p in net.parameters()])", "in step"),
+        ]:
+            with self.subTest(optimizer):
+                self.rejects(self.step(optimizer=optimizer), message)
+        for line, message in [
+            ("net(x).backward()", "Precondition not provable: prod(A) = n * 1 = 1"),
+            ("net(x).item()", "Precondition not provable"),
+            ("opt.zero_grads()", "`opt.zero_grads` isn't supported"),
+            ("s = torch.optim.lr_scheduler.StepLR(net, 30)", "takes an optimizer"),
+            ("print(opt.param_groups[3]['lr'])", "in step"),
+            ("torch.nn.utils.clip_grad_norm_(net.parameters())", "missing argument `max_norm`"),
+            ("torch.save(net(x[0, :2]), 'x.pt')", "expected in_features = 3, got 2"),
+        ]:
+            with self.subTest(line):
+                self.rejects(self.step(line), "in step", message)
+
+    def test_losses(self):
+        for loss, a, b in [
+            ("nn.MSELoss()", "n 3", "n 3"), ("nn.CrossEntropyLoss()", "n 3", "n"),
+            ("nn.CrossEntropyLoss(label_smoothing=0.1)", "n 3", "n"),
+            ("nn.BCEWithLogitsLoss()", "n 3", "n 3"), ("F.cross_entropy", "n 3 4", "n 4"),
+        ]:  # fmt: skip
+            for right in [True, False]:
+                with self.subTest(loss, right=right):
+                    self.check(f"""
+                        def f(x: Float[Tensor, "{a}"], y: Int[Tensor, "{b}"]) -> Float[Tensor, ""]:
+                            return {loss}(x, y{"" if right else "[1:]"})
+                    """, right)  # fmt: skip
+
+    def check(self, source, right):
+        if right:
+            self.accepts(source)
+        else:
+            self.rejects(source, "in f")
+
+    def test_random_batches(self):
+        f = """
+            def f(data: Int[Tensor, "n"], k: int, b: int) -> Int[Tensor, "b k"]:
+                ix = {ix}
+                {line}
+                return torch.stack([data[{at}] for i in {over}])
+        """
+        right = dict(ix="torch.randint(len(data) - k, (b,))", line="", at="i : i + k", over="ix")
+        for change in [
+            {}, {"at": "i + 1 : i + 1 + k"}, {"over": "ix.tolist()"},
+            {"ix": "torch.randint(high=len(data) - k, size=(b,))"},
+            {"ix": "torch.randint(0, data.size(0) - k, [b])"},
+        ]:  # fmt: skip
+            with self.subTest(change):
+                self.accepts(f.format(**{**right, **change}), {"f": ["k < n", "k >= 0", "b >= 1"]})
+        for change in [
+            {"at": "i + 2 : i + 2 + k"}, {"at": "i : i + k + 1"}, {"at": "i - 1 : i - 1 + k"},
+            {"ix": "torch.randint(len(data), (b,))"}, {"line": "ix += 5"}, {"over": "ix + 1"},
+            {"line": "iy = ix; iy.add_(5)"}, {"line": "k = 2 * k"},
+            {"line": "ix = ix if k > 3 else torch.randint(len(data), (b,))"},
+        ]:  # fmt: skip
+            with self.subTest(change):
+                self.rejects(f.format(**{**right, **change}), "in f")
+
+    def test_used_after_a_loop(self):
+        f = """
+            def f(x: Float[Tensor, "n 3"], k: int) -> Float[Tensor, "3 n"]:
+                {before}
+                for i in range({count}):
+                    y = x.T * i
+                    z = y.sum()
+                {after}
+                return y
+
+            def g(x: Float[Tensor, "n 3"]) -> Float[Tensor, "3 n"]:
+                return f(x, {k})
+        """
+        right = dict(before="", count="k", after="", k=1)
+        self.accepts(f.format(**right), {"f": ["k >= 1"]})
+        for change in [{"count": "3", "k": 0}, {"count": "2, k", "before": "assert k > 2", "k": 3}]:
+            with self.subTest(change):
+                self.accepts(f.format(**{**right, **change}))
+        needs = "the loop must run, for `y` to be known after it"
+        for change, message in [
+            ({"k": 0}, "k = 0 >= 1"), ({"count": "0"}, needs), ({"before": "assert k == 0"}, needs),
+            ({"after": "y = y.T"}, "expected 3, got n"),
+        ]:  # fmt: skip
+            with self.subTest(change):
+                self.rejects(f.format(**{**right, **change}), message)
+        # nothing is needed of a loop whose last value isn't used
+        self.accepts(f.format(**{**right, "after": "y = x.T", "k": 0}))
+
+    def test_floats_in_loops(self):
+        self.accepts("""
+            def f(x: Float[Tensor, "n"], k: int) -> float:
+                total, best, m = 0.0, float("inf"), 0
+                for i in range(k):
+                    total += x.sum().item()
+                    best = min(best, x.sum().item())
+                    best = max(3, best)
+                    m = max(m, i)
+                return total + best
+
+            def g(x: Float[Tensor, "n"], k: int) -> Float[Tensor, "{min(k,3)}"]:
+                return torch.zeros(min(k, 3))
+        """, {"g": ["k >= 0"]})  # fmt: skip
+
+    def test_strings(self):
+        self.accepts("""
+            def f(x: Float[Tensor, "n"], split: str = "train") -> Float[Tensor, "n"]:
+                if split == "train":
+                    print(f"{split}: {x.sum()}")
+                return x if split != "val" else 2 * x
+
+            def g(x: Float[Tensor, "n"]) -> Float[Tensor, "n"]:
+                return f(x, "val") + f(x)
+        """)
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "n"], split: str) -> Float[Tensor, "n"]:
+                return x if split == "train" else x[:1]
+            """,
+            "in f",
+        )
+
+    def test_never_none(self):
+        f = """
+            def f(x: Float[Tensor, "n"], k: Optional[int] = None) -> Optional[Float[Tensor, "n"]]:
+                if k is None:
+                    return None
+                return {value}
+
+            def g(x: Float[Tensor, "n"], k: Optional[int] = None) -> Optional[Float[Tensor, "n"]]:
+                y = f(x, k)
+                return y
+
+            def h(x: Float[Tensor, "n"]) -> Float[Tensor, "n"]:
+                return {call} * 2
+        """
+        self.accepts(f.format(value="x * k", call="f(x, 3)"))
+        for value, call in [("x * k", "f(x)"), ("x * k", "g(x, 3)"), ("None", "f(x, 3)")]:
+            with self.subTest(value, call=call):
+                self.rejects(f.format(value=value, call=call), "given None")
+
+
+class ConditionsOfArrays(Checks):
+    def test_asserts(self):
+        f = """
+            def f(x: Int[Tensor, "b t"], n: int) -> Int[Tensor, "b t"]:
+                assert {test}
+                return x
+        """
+        self.accepts(f.format(test="(x <= n).all()"))
+        for test in ["x.max() < n", "x.min().item() >= 0 and n > 3"]:
+            with self.subTest(test):
+                self.accepts(f.format(test=test), {"f": ["b >= 1", "t >= 1"]})
+        for test in ["x <= n", "x", "n > 3 and x > 2", "x % 2 == 0"]:
+            with self.subTest(test):
+                self.rejects(f.format(test=test), "a condition must be a single value")
+
+
+class ModuleInit(Checks):
+    def test_super(self):
+        net = """
+            class Net(nn.Module):
+                def __init__(self, d: int):
+                    {first}
+                    self.layer = nn.Linear(d, d)
+
+                def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n d"]:
+                    return self.layer(x)
+        """
+        self.accepts(net.format(first="super().__init__()"), {"Net.__init__": ["d >= 0"]})
+        self.rejects(net.format(first="self.d = d"), "only be assigned after `super().__init__()`")

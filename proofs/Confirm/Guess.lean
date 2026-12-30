@@ -417,6 +417,19 @@ def invariant (c : CS) (x : Nat) (changes : List (Nat × Option (Change × Chang
   let (env, s) ← go.run { next := c.n + 1 }
   return ⟨s.next, s.facts ++ c.facts, env⟩
 
+/-- What a dim is if the slices that it comes from are within their dims, so that
+x[a:b] has b - a entries. That's only a guess, like the shape that it's for. -/
+def within (fs : List Fact) : Nat → Dim → Dim
+  | 0, d => d
+  | n + 1, d => match d with
+    | .bin .max (.lit 0) a => within fs n a
+    | .bin o a b => .bin o (within fs n a) (within fs n b)
+    | .var x =>
+      (fs.findSome? fun
+        | .imp (.le (.lit 0) _) (.eq (.var y) (.bin .min b _)) => if x = y then some b else none
+        | _ => none).getD d
+    | d => d
+
 /-- An empty list's arrays may have any shape, so it's given that of the arrays that
 the first iteration appends, found by checking it. -/
 def seed (p : Setup Key) (c : CS) (x : Nat) (a : Dim) (h : LoopHint) (body : Cmd) : CS :=
@@ -436,7 +449,10 @@ def seed (p : Setup Key) (c : CS) (x : Nat) (a : Dim) (h : LoopHint) (body : Cmd
           if d.scoped c.n then some d
           else
             let d := (norm E d).dim
-            if d.scoped c.n then some d else none
+            if d.scoped c.n then some d
+            else
+              let d := (norm E (within t.facts 12 d)).dim
+              if d.scoped c.n then some d else none
         let item : Item → Option Item
           | .dim d => (outer d).map .dim
           | .lst A => if A < c.n then some (.lst A) else none

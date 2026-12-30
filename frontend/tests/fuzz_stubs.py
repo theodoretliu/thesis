@@ -12,6 +12,7 @@ is needed.
 """
 
 import collections
+import inspect
 import math
 import random
 import re
@@ -25,6 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange, reduce, repeat
 
+from shapecheck import training
 from shapecheck.cli import DEFAULT_STUBS, check_file, checker_path
 from shapecheck.translate import load_stubs
 
@@ -379,5 +381,23 @@ def main() -> int:
     return 1 if bad else 0
 
 
+def optimizers() -> int:
+    """Compare what's known of optimizers and schedulers with torch: how many
+    have other arguments there."""
+    wrong = 0
+    for q, (_, names) in training.CONSTRUCTORS.items():
+        module, _, name = q.rpartition(".")
+        params = inspect.signature(getattr(eval(module), name).__init__).parameters
+        there = [
+            n + "*" * (p.kind == p.KEYWORD_ONLY) + "!" * (p.default is p.empty)
+            for n, p in list(params.items())[1:]
+        ]
+        if there != names:
+            wrong += 1
+            print(f"{q} takes {there}, not {names}")
+    print(f"{len(training.CONSTRUCTORS)} optimizers and the like, {wrong} with other arguments")
+    return wrong
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main() or optimizers() > 0)

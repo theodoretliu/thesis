@@ -35,7 +35,6 @@ STAGE = (
 SIDE = "min(input_resolution[0],input_resolution[1])"
 ALWAYS_FAILS = "this call always fails: "
 UNCONFIRMED = {
-    ("lists", "windows"): "a change to another number of dims",
     ("llama", "reshape_for_broadcast"): OVER,
     ("rope", "scale_last"): OVER,
     ("masks", "masked_softmax"): RUN,

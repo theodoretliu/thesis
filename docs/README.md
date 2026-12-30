@@ -84,6 +84,7 @@ methods check.
 | edits | An assert that can't hold, given the ones before it, is an error | done | [50-asserts-that-fail.md](50-asserts-that-fail.md) |
 | scripts | A function may make a module and call it, as tests do | done | [51-modules-made-in-functions.md](51-modules-made-in-functions.md) |
 | scripts | A function may make a config, and asserts pass through lists of layers | done | [52-configs-made-in-functions.md](52-configs-made-in-functions.md) |
+| scripts | Training steps: optimizers, losses, random batches, and locals used after a loop | done | [53-training-steps.md](53-training-steps.md) |
 
 ## Scorecard after steps 0–9
 

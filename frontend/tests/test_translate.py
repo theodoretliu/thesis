@@ -108,7 +108,7 @@ class Signatures(unittest.TestCase):
             ("def f(x) -> int: return x", "parameter x needs an annotation"),
             ("def f(x: int, **kw) -> int: return x", r"\*\*kwargs"),
             ("def f(*xs: int) -> int: return 0", r"\*args is only supported in stubs"),
-            ("def f(x: str) -> int: return 0", "unsupported annotation `str`"),
+            ("def f(x: bytes) -> int: return 0", "unsupported annotation `bytes`"),
             ("def f(x: int) -> Tensor: return 0", "needs a shape"),
             (
                 'def f(x: Float[Tensor, "n"]) -> Float[Tensor, "#m"]: return x',
@@ -1931,14 +1931,11 @@ class OptionalReturns(unittest.TestCase):
     def test_return_types(self):
         fs, errors = functions(LM)
         self.assertEqual(errors, [])
-        ret = [
-            "Tuple",
-            [
-                ["Array", [["Id", "b"], ["BroadcastDim", "t"], ["Id", "vocab"]]],
-                ["Optional", ["Array", []]],
-            ],
-        ]
-        self.assertEqual(fs["LM.forward"]["sig"]["ret"], ret)
+        logits = ["Array", [["Id", "b"], ["BroadcastDim", "t"], ["Id", "vocab"]]]
+        loss = ["Array", []]
+        # with targets, the loss is never None
+        self.assertEqual(fs["LM.forward"]["sig"]["ret"], ["Tuple", [logits, loss]])
+        ret = ["Tuple", [logits, ["Optional", loss]]]
         self.assertEqual(fs["LM.forward[targets=None]"]["sig"]["ret"], ret)
 
     def test_none_where_optional(self):

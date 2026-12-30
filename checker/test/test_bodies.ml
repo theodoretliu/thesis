@@ -998,19 +998,22 @@ let () =
   (* n >= 0 isn't needed: n is also a dim, of x *)
   expect "an assert's divisor is inferred positive" (fun () ->
       inferred (split true) = [ show_constr (at_least 1 "h") ]);
-  expect "an assert about a tensor is dropped" (fun () ->
-      checks
-        (def "f"
-           [ ("x", arr [ Id "n" ]) ]
-           (arr [ Id "n" ])
-           [ Assume (Le (Id "x", Int 3)); Return (var "x") ]));
+  (* assert x <= 3, for an array x: an error in Python, unless it has one
+     element *)
+  let about_array dims c =
+    def "f"
+      [ ("k", TypeInt); ("x", arr dims) ]
+      (arr dims)
+      [ Assume c; Return (var "x") ]
+  in
+  expect "an assert about an array of several elements is an error" (fun () ->
+      rejects
+        ~saying:[ "a condition must be a single value" ]
+        (about_array [ Id "n" ] (Le (Id "x", Int 3))));
+  expect "one about an array of one element is dropped" (fun () ->
+      checks (about_array [ Int 1; Int 1 ] (Le (Id "x", Int 3))));
   expect "and infers nothing, even for its divisor" (fun () ->
-      inferred
-        (def "f"
-           [ ("k", TypeInt); ("x", arr [ Id "n" ]) ]
-           (arr [ Id "n" ])
-           [ Assume (Eq (Div (Id "k", Id "k"), Id "x")); Return (var "x") ])
-      = []);
+      inferred (about_array [] (Eq (Div (Id "k", Id "k"), Id "x"))) = []);
   (* def fold(x: [b, n], k: int) -> [b, k, n // k]:
        assert x.size(1) % k == 0
        return x.reshape(x.size(0), k, -1) *)
@@ -1329,6 +1332,41 @@ let () =
   expect "but must be proved without inference" (fun () ->
       match check_fundef (("head", Sig head) :: env) caller with
       | () -> false
+      | exception TypeError m -> contains m "Precondition not provable")
+
+(* def draw(low: int, high: int) requires low < high
+   def f(x: [n], k: int): draw(0, n - k) *)
+let () =
+  let ints a b = [ (a, TypeInt); (b, TypeInt) ] in
+  let sub =
+    { mul_int with params = ints "a" "b"; ret = IntExpr (Sub (Id "a", Id "b")) }
+  in
+  let draw =
+    {
+      mul_int with
+      params = ints "low" "high";
+      ret = TypeInt;
+      requires = [ Lt (Id "low", Id "high") ];
+    }
+  in
+  let env = ("draw", Sig draw) :: ("sub", Sig sub) :: env in
+  let f high =
+    def "f"
+      [ ("x", arr [ Id "n" ]); ("k", TypeInt) ]
+      (arr [ Id "n" ])
+      [
+        Let ("n'", call "size" [ var "x"; Lit 0 ]);
+        Let ("high", call "sub" [ var "n'"; high ]);
+        Let ("i", call "draw" [ Lit 0; var "high" ]);
+        Return (var "x");
+      ]
+  in
+  expect "a bound on a difference is inferred as a relation" (fun () ->
+      List.map show_constr (infer_requires env (f (var "k")))
+      = [ show_constr (Lt (Id "k", Id "n")) ]);
+  expect "but not on a difference with a number" (fun () ->
+      match infer_requires env (f (Lit 3)) with
+      | _ -> false
       | exception TypeError m -> contains m "Precondition not provable")
 
 (* nanoGPT milestone 4: indexing with ints and lists *)

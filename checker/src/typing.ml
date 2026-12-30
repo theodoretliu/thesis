@@ -2475,6 +2475,32 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
           | Lt (a, (Id _ | Prod _)) -> is [ 0 ] a
           | _ -> false
         in
+        (* and a bound on a difference is a relation between what it's of:
+           randint(n - k, ...) needs n - k >= 1, which is k < n *)
+        let apart c e =
+          let between least a b =
+            match
+              (expr_of_dim a mapping, expr_of_dim b mapping, !inference)
+            with
+            | Ok a, Ok b, Some inf -> (
+                match (Z3utils.determined_int a, named inf b) with
+                | Some k, Some (Sub (x, y), _)
+                  when k + least = 0 || k + least = 1 -> (
+                    match
+                      (List.assoc_opt x inf.names, List.assoc_opt y inf.names)
+                    with
+                    | Some ex, Some ey ->
+                        prove_or_infer_le ~strict:(k + least = 1) ey ex
+                        && Z3utils.prove e
+                    | _ -> false)
+                | _ -> false)
+            | _ -> false
+          in
+          match c with
+          | Le (a, (Id _ as b)) -> between 0 a b
+          | Lt (a, (Id _ as b)) -> between 1 a b
+          | _ -> false
+        in
         let by_factors = function
           | Eq (Mul (b, Div (a, _)), _) as c when divides c -> (
               match (expr_of_dim b mapping, expr_of_dim a mapping) with
@@ -2494,6 +2520,7 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
               when (if inferable c then prove_or_infer else Z3utils.prove) e ->
                 ()
             | Ok e when lower_bound c && prove_or_infer e -> ()
+            | Ok e when apart c e -> ()
             | Ok _ when (inferred || divides c || within c) && relates c -> ()
             | Ok _ ->
                 raise
@@ -3614,6 +3641,14 @@ let slice_dim (dim : string)
   in
   let bound_expr what b = Option.bind b (int_expr what) in
   Option.iter (fun x -> ignore (offer_nonneg x)) (bound_expr "start" start);
+  (* x[i : i + k] has k entries if k >= 0. in a loop that's needed at once: a
+     list of such slices is only known to have items of one shape if the length
+     doesn't depend on i, and nothing fails until the next is appended *)
+  (match (!inference, bound_expr "start" start, bound_expr "stop" stop) with
+  | Some { bounds = _ :: _; _ }, Some a, Some b
+    when Z3utils.determined_int a = None ->
+      ignore (prove_or_infer (mk_ge ctx b a))
+  | _ -> ());
   (match bound_expr "stop" stop with
   | Some x when offer_nonneg x && not (Z3utils.prove (mk_le ctx x n)) ->
       offer (relation ~strict:false x n)
@@ -4626,14 +4661,29 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             let statable =
               Result.is_ok (constr_expr ~positive:(fun _ -> true) c mapping')
             in
-            (if statable then
-               match constr_expr ~positive c mapping' with
-               | Ok e ->
-                   can_hold label e;
-                   learn e;
-                   (* the signature has those that always run *)
-                   if not (List.mem c fd.sg.ensures) then pass c mapping'
-               | Error _ -> ());
+            if statable then
+              match constr_expr ~positive c mapping' with
+              | Ok e ->
+                  can_hold label e;
+                  learn e;
+                  (* the signature has those that always run *)
+                  if not (List.mem c fd.sg.ensures) then pass c mapping'
+              | Error _ -> ()
+            else
+              (* a comparison with an array of several elements isn't a bool *)
+              StringMap.iter
+                (fun x v ->
+                  match v with
+                  | Dimensions l
+                    when constr_mentions c x
+                         && not (all_ones (Z3utils.expand l)) ->
+                      here (fun () ->
+                          raise
+                            (TypeError
+                               ("a condition must be a single value, and this \
+                                 tests " ^ string_of_arg v)))
+                  | _ -> ())
+                locals;
             walk ~loop locals kinds mapping rest
         | Assert c ->
             let e = here (fun () -> condition locals c) in

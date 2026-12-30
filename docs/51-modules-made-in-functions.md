@@ -37,7 +37,7 @@ in check_small, `y = net(torch.randn(2, 63))`: Net.forward: Could not type check
 ## Limitations
 
 - `GPT(GPTConfig(n_layer=2))` wasn't supported, since a config couldn't be made in a function. It is since [docs/52](52-configs-made-in-functions.md).
-- Neither are optimizers, so a training step isn't checked.
+- Neither are optimizers, so a training step isn't checked. (Now it is: [docs/53](53-training-steps.md).)
 - An `nn.ModuleList`, or an `nn.Sequential` with `*[... for _ in range(n)]`, can only be made in `__init__`.
 - A layer that `forward` makes each time it's called is accepted if the shapes are right. It's usually a mistake, since it's never trained.
 - `len(xs)` is only known for a list of arrays that's appended to, and not for `xs = [x, y]` alone.
