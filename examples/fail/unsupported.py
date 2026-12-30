@@ -5,7 +5,7 @@ from torch import Tensor
 # the frontend rejects what it can't translate, and still checks the rest
 # expect-error: unsupported.py:14: in repeated: `while` isn't supported yet
 # expect-error: unsupported.py:24: in untyped_call: `helper` has no annotations
-# expect-error: unsupported.py:28: in unknown: no stub for `torch.frobnicate`
+# expect-error: unsupported.py:28: in unknown: PyTorch 2.16 has no `torch.frobnicate`
 # expect-error: unsupported.py:32: in evens: only a comprehension with one `for` and no `if`
 # expect-error: unsupported.py:36: in mismatched, `return x * y`: operator.mul: No overload matches
 

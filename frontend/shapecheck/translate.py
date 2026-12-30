@@ -66,6 +66,7 @@ from . import (
     datasets,
     gather,
     ir,
+    kinds,
     patterns,
     toplevel,
     training,
@@ -898,6 +899,7 @@ class Translator(Dtypes, Batches, Values):
         # the statements after the one translated, in its block and those around it
         self.following: list[list[ast.stmt]] = []
         self.skipped: dict[tuple[int, int], tuple[ast.stmt, str]] | None = None
+        self.misuses: dict[int, kinds.Misuse] = {}  # by line (see kinds.py)
         self.unknown: dict[str, int] = {}
         self.without: dict[int, str | None] = {}  # see translate
         self.top_level = False  # whether any of it is checked
@@ -2921,7 +2923,15 @@ class Translator(Dtypes, Batches, Values):
             root = self.aliases.get(f.id, "torch") if isinstance(f, ast.Name) else "torch"
             return root.split(".")[0] not in ("torch", "einops")
 
-        found = {k: why for k, (s, why) in sorted(self.skipped.items()) if not other_library(s)}
+        def has_error(s: ast.stmt) -> bool:
+            last = s.lineno if hasattr(s, "body") else s.end_lineno or s.lineno
+            return any(n in self.misuses for n in range(s.lineno, last + 1))
+
+        found = {
+            k: why
+            for k, (s, why) in sorted(self.skipped.items())
+            if not other_library(s) and not has_error(s)
+        }
         reasons = {}
         for (line, _), why in found.items():
             if "isn't known, from line" not in why:
@@ -6889,4 +6899,5 @@ def translate(
     except SyntaxError as e:
         t.errors.append(Error(e.lineno or 1, None, f"syntax error: {e.msg}"))
         return {"env": [], "functions": []}, t
+    t.misuses = {m.line: m for m in kinds.find(tree, stubs)}  # translating changes the tree
     return t.translate(tree), t

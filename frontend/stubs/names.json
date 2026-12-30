@@ -1,0 +1,889 @@
+{
+ "array": {
+  "method": "abs abs_ absolute absolute_ acos acos_ acosh acosh_ add add_ addbmm addbmm_ addcdiv addcdiv_ addcmul addcmul_ addmm addmm_ addmv addmv_ addr addr_ adjoint all allclose amax amin aminmax angle any apply_ arccos arccos_ arccosh arccosh_ arcsin arcsin_ arcsinh arcsinh_ arctan arctan2 arctan2_ arctan_ arctanh arctanh_ argmax argmin argsort argwhere as_strided as_strided_ as_strided_scatter as_subclass asin asin_ asinh asinh_ atan atan2 atan2_ atan_ atanh atanh_ backward baddbmm baddbmm_ bernoulli bernoulli_ bfloat16 bincount bitwise_and bitwise_and_ bitwise_left_shift bitwise_left_shift_ bitwise_not bitwise_not_ bitwise_or bitwise_or_ bitwise_right_shift bitwise_right_shift_ bitwise_xor bitwise_xor_ bmm bool broadcast_to byte cauchy_ ccol_indices cdouble ceil ceil_ cfloat chalf char cholesky cholesky_inverse cholesky_solve chunk clamp clamp_ clamp_max clamp_max_ clamp_min clamp_min_ clip clip_ clone coalesce col_indices conj conj_physical conj_physical_ const_data_ptr contiguous copy_ copysign copysign_ corrcoef cos cos_ cosh cosh_ count_nonzero cov cpu cross crow_indices cuda cummax cummin cumprod cumprod_ cumsum cumsum_ data_ptr deg2rad deg2rad_ dense_dim dequantize det detach detach_ diag diag_embed diagflat diagonal diagonal_scatter diff digamma digamma_ dim dim_order dist div div_ divide divide_ dot double dsplit eig element_size eq eq_ equal erf erf_ erfc erfc_ erfinv erfinv_ exp exp2 exp2_ exp_ expand expand_as expm1 expm1_ exponential_ fill_ fill_diagonal_ fix fix_ flatten flip fliplr flipud float float_power float_power_ floor floor_ floor_divide floor_divide_ fmax fmin fmod fmod_ frac frac_ frexp gather gcd gcd_ ge ge_ geometric_ geqrf ger get_device greater greater_ greater_equal greater_equal_ gt gt_ half hardshrink hash_tensor heaviside heaviside_ histc histogram hsplit hypot hypot_ i0 i0_ igamma igamma_ igammac igammac_ index index_add index_add_ index_copy index_copy_ index_fill index_fill_ index_put index_put_ index_reduce index_reduce_ index_select indices inner int int_repr inverse ipu is_coalesced is_complex is_conj is_contiguous is_distributed is_floating_point is_inference is_neg is_nonzero is_pinned is_same_size is_set_to is_shared is_signed isclose isfinite isinf isnan isneginf isposinf isreal istft item kron kthvalue lcm lcm_ ldexp ldexp_ le le_ lerp lerp_ less less_ less_equal less_equal_ lgamma lgamma_ log log10 log10_ log1p log1p_ log2 log2_ log_ log_normal_ log_softmax logaddexp logaddexp2 logcumsumexp logdet logical_and logical_and_ logical_not logical_not_ logical_or logical_or_ logical_xor logical_xor_ logit logit_ logsumexp long lstsq lt lt_ lu lu_solve map2_ map_ masked_fill masked_fill_ masked_scatter masked_scatter_ masked_select matmul matrix_exp matrix_power max maximum mean median min minimum mm mode module_load moveaxis movedim msort mtia mul mul_ multinomial multiply multiply_ mv mvlgamma mvlgamma_ nan_to_num nan_to_num_ nanmean nanmedian nanquantile nansum narrow narrow_copy ndimension ne ne_ neg neg_ negative negative_ nelement new new_empty new_empty_strided new_full new_ones new_tensor new_zeros nextafter nextafter_ nonzero nonzero_static norm normal_ not_equal not_equal_ numel numpy orgqr ormqr outer permute pin_memory pinverse polygamma polygamma_ positive pow pow_ prelu prod put put_ q_per_channel_axis q_per_channel_scales q_per_channel_zero_points q_scale q_zero_point qr qscheme quantile rad2deg rad2deg_ random_ ravel reciprocal reciprocal_ record_stream register_hook register_post_accumulate_grad_hook reinforce relu relu_ remainder remainder_ renorm renorm_ repeat repeat_interleave requires_grad_ reshape reshape_as resize resize_ resize_as resize_as_ resize_as_sparse_ resolve_conj resolve_neg retain_grad roll rot90 round round_ row_indices rsqrt rsqrt_ scatter scatter_ scatter_add scatter_add_ scatter_reduce scatter_reduce_ select select_scatter set_ sgn sgn_ share_memory_ short sigmoid sigmoid_ sign sign_ signbit sin sin_ sinc sinc_ sinh sinh_ size slice_inverse slice_scatter slogdet smm softmax solve sort sparse_dim sparse_mask sparse_resize_ sparse_resize_and_clear_ split split_with_sizes sqrt sqrt_ square square_ squeeze squeeze_ sspaddmm std stft storage storage_offset storage_type stride sub sub_ subtract subtract_ sum sum_to_size svd swapaxes swapaxes_ swapdims swapdims_ symeig t t_ take take_along_dim tan tan_ tanh tanh_ tensor_split tile to to_dense to_mkldnn to_padded_tensor to_sparse to_sparse_bsc to_sparse_bsr to_sparse_coo to_sparse_csc to_sparse_csr tolist topk trace transpose transpose_ triangular_solve tril tril_ triu triu_ true_divide true_divide_ trunc trunc_ type type_as unbind unflatten unfold uniform_ unique unique_consecutive unsafe_chunk unsafe_split unsafe_split_with_sizes unsqueeze unsqueeze_ untyped_storage values var vdot view view_as vsplit where xlogy xlogy_ xpu zero_",
+  "value": "H T data device dtype grad grad_dtype grad_fn imag is_cpu is_cuda is_ipu is_leaf is_maia is_meta is_mkldnn is_mps is_mtia is_nested is_quantized is_sparse is_sparse_csr is_vulkan is_xla is_xpu itemsize layout mH mT name nbytes ndim output_nr real requires_grad retains_grad shape volatile"
+ },
+ "modules": {
+  "math": {
+   "function": "acos acosh asin asinh atan atan2 atanh cbrt ceil comb copysign cos cosh degrees dist erf erfc exp exp2 expm1 fabs factorial floor fmod frexp fsum gamma gcd hypot isclose isfinite isinf isnan isqrt lcm ldexp lgamma log log10 log1p log2 modf nextafter perm pow prod radians remainder sin sinh sqrt sumprod tan tanh trunc ulp",
+   "value": "e fma fmax fmin inf integer isnormal issubnormal nan pi signbit tau"
+  },
+  "numpy": {
+   "class": "bool bool_ broadcast busdaycalendar byte bytes_ cdouble character clongdouble complex128 complex64 complexfloating csingle datetime64 double dtype errstate finfo flatiter flexible float16 float32 float64 floating generic half iinfo inexact int16 int32 int64 int8 int_ intc integer intp long longdouble longlong matrix memmap ndarray ndenumerate ndindex nditer number object_ poly1d recarray record short signedinteger single str_ timedelta64 ubyte ufunc uint uint16 uint32 uint64 uint8 uintc uintp ulong ulonglong unsignedinteger ushort vectorize void",
+   "function": "abs absolute acos acosh add all allclose amax amin angle any append apply_along_axis apply_over_axes arange arccos arccosh arcsin arcsinh arctan arctan2 arctanh argmax argmin argpartition argsort argwhere around array array2string array_equal array_equiv array_repr array_split array_str asanyarray asarray asarray_chkfinite ascontiguousarray asfortranarray asin asinh asmatrix astype atan atan2 atanh atleast_1d atleast_2d atleast_3d average bartlett base_repr binary_repr bincount bitwise_and bitwise_count bitwise_invert bitwise_left_shift bitwise_not bitwise_or bitwise_right_shift bitwise_xor blackman block bmat broadcast_arrays broadcast_shapes broadcast_to busday_count busday_offset can_cast cbrt ceil choose clip column_stack common_type compress concat concatenate conj conjugate convolve copy copysign copyto corrcoef correlate cos cosh count_nonzero cov cross cumprod cumsum cumulative_prod cumulative_sum datetime_as_string datetime_data deg2rad degrees delete diag diag_indices diag_indices_from diagflat diagonal diff digitize divide divmod dot dsplit dstack ediff1d einsum einsum_path empty empty_like equal exp exp2 expand_dims expm1 extract eye fabs fill_diagonal fix flatnonzero flip fliplr flipud float_power floor floor_divide fmax fmin fmod format_float_positional format_float_scientific frexp from_dlpack frombuffer fromfile fromfunction fromiter frompyfunc fromregex fromstring full full_like gcd genfromtxt geomspace get_include get_printoptions getbufsize geterr geterrcall gradient greater greater_equal hamming hanning heaviside histogram histogram2d histogram_bin_edges histogramdd hsplit hstack hypot i0 identity imag indices info inner insert interp intersect1d invert is_busday isclose iscomplex iscomplexobj isdtype isfinite isfortran isin isinf isnan isnat isneginf isposinf isreal isrealobj isscalar issubdtype iterable ix_ kaiser kron lcm ldexp left_shift less less_equal lexsort linspace load loadtxt log log10 log1p log2 logaddexp logaddexp2 logical_and logical_not logical_or logical_xor logspace mask_indices matmul matrix_transpose matvec max maximum may_share_memory mean median meshgrid min min_scalar_type minimum mintypecode mod modf moveaxis multiply nan_to_num nanargmax nanargmin nancumprod nancumsum nanmax nanmean nanmedian nanmin nanpercentile nanprod nanquantile nanstd nansum nanvar ndim negative nested_iters nextafter nonzero not_equal ones ones_like outer packbits pad partition percentile permute_dims piecewise place poly polyadd polyder polydiv polyfit polyint polymul polysub polyval positive pow power printoptions prod promote_types ptp put put_along_axis putmask quantile rad2deg radians ravel ravel_multi_index real real_if_close reciprocal remainder repeat require reshape resize result_type right_shift rint roll rollaxis roots rot90 round save savetxt savez savez_compressed searchsorted select set_printoptions setbufsize setdiff1d seterr seterrcall setxor1d shape shares_memory show_config show_runtime sign signbit sin sinc sinh size sort sort_complex spacing split sqrt square squeeze stack std subtract sum swapaxes take take_along_axis tan tanh tensordot test tile trace transpose trapezoid tri tril tril_indices tril_indices_from trim_zeros triu triu_indices triu_indices_from true_divide trunc typename union1d unique unique_all unique_counts unique_inverse unique_values unpackbits unravel_index unstack unwrap vander var vdot vecdot vecmat vsplit vstack where zeros zeros_like",
+   "module": "char conftest core ctypeslib dtypes emath exceptions f2py fft lib linalg ma matlib matrixlib polynomial random rec strings testing tests typing version",
+   "value": "DataSource False_ Inf Infinity NINF NZERO NaN PINF PZERO ScalarType True_ add_docstring add_newdoc add_newdoc_ufunc alltrue asfarray bool8 byte_bounds c_ cast cfloat clongfloat compare_chararrays complex complex192 complex256 complex_ cumproduct deprecate deprecate_with_doc e euler_gamma fastCopyAndTranspose find_common_type float float128 float96 float_ format_parser get_array_wrap geterrobj in1d index_exp inf infty int issctype issubclass_ issubsctype little_endian longcomplex longfloat lookfor mat maximum_sctype mgrid nan nbytes newaxis obj2sctype object ogrid pi product r_ recfromcsv recfromtxt round_ row_stack s_ safe_eval sctype2char sctypeDict sctypes set_numeric_ops set_string_function seterrobj singlecomplex sometrue source str string_ tracemalloc_domain trapz typecodes unicode_ who"
+  },
+  "numpy.fft": {
+   "function": "fft fft2 fftfreq fftn fftshift hfft ifft ifft2 ifftn ifftshift ihfft irfft irfft2 irfftn rfft rfft2 rfftfreq rfftn test",
+   "module": "tests"
+  },
+  "numpy.linalg": {
+   "class": "LinAlgError",
+   "function": "cholesky cond cross det diagonal eig eigh eigvals eigvalsh inv lstsq matmul matrix_norm matrix_power matrix_rank matrix_transpose multi_dot norm outer pinv qr slogdet solve svd svdvals tensordot tensorinv tensorsolve test trace vecdot vector_norm",
+   "module": "lapack_lite tests"
+  },
+  "numpy.random": {
+   "class": "BitGenerator Generator MT19937 PCG64 PCG64DXSM Philox RandomState SFC64 SeedSequence",
+   "function": "beta binomial bytes chisquare choice default_rng dirichlet exponential f gamma geometric get_bit_generator get_state gumbel hypergeometric laplace logistic lognormal logseries multinomial multivariate_normal negative_binomial noncentral_chisquare noncentral_f normal pareto permutation poisson power rand randint randn random random_integers random_sample ranf rayleigh sample seed set_bit_generator set_state shuffle standard_cauchy standard_exponential standard_gamma standard_normal standard_t test triangular uniform vonmises wald weibull zipf",
+   "module": "bit_generator mtrand tests"
+  },
+  "time": {
+   "class": "struct_time",
+   "function": "asctime clock_getres clock_gettime clock_gettime_ns clock_settime clock_settime_ns ctime get_clock_info gmtime localtime mktime monotonic monotonic_ns perf_counter perf_counter_ns process_time process_time_ns sleep strftime strptime thread_time thread_time_ns time time_ns tzset",
+   "value": "CLOCK_MONOTONIC CLOCK_MONOTONIC_RAW CLOCK_PROCESS_CPUTIME_ID CLOCK_REALTIME CLOCK_THREAD_CPUTIME_ID CLOCK_UPTIME_RAW altzone daylight timezone tzname"
+  },
+  "torch": {
+   "class": "AcceleratorError AggregationType AliasDb AnyType Argument ArgumentSpec AwaitType BFloat16Storage BFloat16Tensor BenchmarkConfig BenchmarkExecutionStats Block BoolStorage BoolTensor BoolType BufferDict ByteStorage ByteTensor CallStack Capsule CharStorage CharTensor ClassType Code CompilationUnit CompleteArgumentSpec ComplexDoubleStorage ComplexFloatStorage ComplexType ConcreteModuleType ConcreteModuleTypeBuilder DeepCopyMemoTable DeserializationStorageContext DeviceObjType DictType DisableTorchFunction DisableTorchFunctionSubclass DispatchKey DispatchKeySet DoubleStorage DoubleTensor EnumType ErrorReport Event ExcludeDispatchKeyGuard ExecutionPlan FatalError FileCheck FloatStorage FloatTensor FloatType FunctionSchema Future FutureType Generator GradScaler Gradient Graph GraphExecutorState HalfStorage HalfTensor IODescriptor InferredType IntStorage IntTensor IntType InterfaceType JITException ListType LiteScriptModule LockingLogger LoggerBase LongStorage LongTensor ModuleDict Node NoneType NoopLogger NumberType OperatorInfo OptionalType OutOfMemoryError ParameterDict PyObjectType PyTorchFileReader PyTorchFileWriter QInt32Storage QInt8Storage QUInt2x4Storage QUInt4x2Storage QUInt8Storage RRefType ScriptClass ScriptClassFunction ScriptDict ScriptDictIterator ScriptDictKeyIterator ScriptFunction ScriptList ScriptListIterator ScriptMethod ScriptModule ScriptModuleSerializer ScriptObject ScriptObjectProperty SerializationStorageContext ShortStorage ShortTensor Size StaticModule Storage StorageBase Stream StreamObjType StringType SymBool SymBoolType SymFloat SymInt SymIntType Tag Tensor TensorType ThroughputBenchmark TracingState TupleType Type TypedStorage UnionType UntypedStorage Use Value autocast device dtype enable_grad finfo iinfo inference_mode layout memory_format no_grad qscheme set_grad_enabled",
+   "function": "abs abs_ absolute acos acos_ acosh acosh_ adaptive_avg_pool1d adaptive_max_pool1d add addbmm addcdiv addcmul addmm addmv addmv_ addr adjoint affine_grid_generator alias_copy all allclose alpha_dropout alpha_dropout_ amax amin aminmax angle any arange arccos arccos_ arccosh arccosh_ arcsin arcsin_ arcsinh arcsinh_ arctan arctan2 arctan_ arctanh arctanh_ are_deterministic_algorithms_enabled argmax argmin argsort argwhere as_strided as_strided_ as_strided_copy as_strided_scatter as_tensor asarray asin asin_ asinh asinh_ atan atan2 atan_ atanh atanh_ atleast_1d atleast_2d atleast_3d autocast_decrement_nesting autocast_increment_nesting avg_pool1d baddbmm bartlett_window batch_norm batch_norm_backward_elemt batch_norm_backward_reduce batch_norm_elemt batch_norm_gather_stats batch_norm_gather_stats_with_counts batch_norm_stats batch_norm_update_stats bernoulli bilinear binary_cross_entropy_with_logits bincount binomial bitwise_and bitwise_left_shift bitwise_not bitwise_or bitwise_right_shift bitwise_xor blackman_window block_diag bmm broadcast_shapes broadcast_tensors broadcast_to bucketize can_cast cartesian_prod cat ccol_indices_copy cdist ceil ceil_ celu celu_ chain_matmul channel_shuffle cholesky cholesky_inverse cholesky_solve choose_qparams_optimized chunk clamp clamp_ clamp_max clamp_max_ clamp_min clamp_min_ classproperty clear_autocast_cache clip clip_ clone col_indices_copy column_stack combinations compile compiled_with_cxx11_abi complex concat concatenate cond conj conj_physical conj_physical_ constant_pad_nd conv1d conv2d conv3d conv_tbc conv_transpose1d conv_transpose2d conv_transpose3d convolution copysign corrcoef cos cos_ cosh cosh_ cosine_embedding_loss cosine_similarity count_nonzero cov cross crow_indices_copy ctc_loss cudnn_affine_grid_generator cudnn_batch_norm cudnn_convolution cudnn_convolution_add_relu cudnn_convolution_relu cudnn_convolution_transpose cudnn_grid_sampler cudnn_is_acceptable cummax cummin cumprod cumsum cumulative_trapezoid deg2rad deg2rad_ dequantize det detach detach_ detach_copy diag diag_embed diagflat diagonal diagonal_copy diagonal_scatter diff digamma dist div divide dot dropout dropout_ dsmm dsplit dstack eig einsum embedding embedding_bag embedding_renorm_ empty empty_like empty_permuted empty_quantized empty_strided eq equal erf erf_ erfc erfc_ erfinv exp exp2 exp2_ exp_ expand_copy expm1 expm1_ eye fake_quantize_per_channel_affine fake_quantize_per_tensor_affine fbgemm_linear_fp16_weight fbgemm_linear_fp16_weight_fp32_activation fbgemm_linear_int8_weight fbgemm_linear_int8_weight_fp32_activation fbgemm_linear_quantize_weight fbgemm_pack_gemm_matrix_fp16 fbgemm_pack_quantized_matrix feature_alpha_dropout feature_alpha_dropout_ feature_dropout feature_dropout_ fill fill_ fix fix_ flatten flip fliplr flipud float_power floor floor_ floor_divide fmax fmin fmod fork frac frac_ frexp frobenius_norm from_dlpack from_file from_numpy frombuffer full full_like fused_moving_avg_obs_fake_quant gather gcd gcd_ ge geqrf ger get_autocast_cpu_dtype get_autocast_dtype get_autocast_gpu_dtype get_autocast_ipu_dtype get_autocast_xla_dtype get_default_device get_default_dtype get_deterministic_debug_mode get_device get_device_module get_file_path get_float32_matmul_precision get_num_interop_threads get_num_threads get_rng_state gradient greater greater_equal grid_sampler grid_sampler_2d grid_sampler_3d group_norm gru gru_cell gt hamming_window hann_window hardshrink hash_tensor heaviside hinge_embedding_loss histc histogram histogramdd hsmm hsplit hspmm hstack hypot i0 i0_ igamma igammac imag import_ir_module import_ir_module_from_buffer index_add index_copy index_fill index_put index_put_ index_reduce index_select indices_copy init_num_threads initial_seed inner instance_norm int_repr inverse is_anomaly_check_nan_enabled is_anomaly_enabled is_autocast_cache_enabled is_autocast_cpu_enabled is_autocast_enabled is_autocast_ipu_enabled is_autocast_xla_enabled is_complex is_conj is_deterministic_algorithms_warn_only_enabled is_distributed is_floating_point is_grad_enabled is_inference is_inference_mode_enabled is_neg is_nonzero is_same_size is_signed is_storage is_tensor is_vulkan_available is_warn_always_enabled isclose isfinite isin isinf isnan isneginf isposinf isreal istft kaiser_window kl_div kron kthvalue layer_norm lcm lcm_ ldexp ldexp_ le lerp less less_equal lgamma linspace load lobpcg log log10 log10_ log1p log1p_ log2 log2_ log_ log_softmax logaddexp logaddexp2 logcumsumexp logdet logical_and logical_not logical_or logical_xor logit logit_ logspace logsumexp lstm lstm_cell lstsq lt lu lu_solve lu_unpack manual_seed margin_ranking_loss masked_fill masked_scatter masked_select matmul matrix_exp matrix_power matrix_rank max max_pool1d max_pool1d_with_indices max_pool2d max_pool3d maximum mean median merge_type_from_type_comment meshgrid min minimum miopen_batch_norm miopen_convolution miopen_convolution_add_relu miopen_convolution_relu miopen_convolution_transpose miopen_ctc_loss miopen_depthwise_convolution miopen_rnn mkldnn_adaptive_avg_pool2d mkldnn_convolution mkldnn_linear_backward_weights mkldnn_max_pool2d mkldnn_max_pool3d mkldnn_rnn_layer mm mode moveaxis movedim msort mul multinomial multiply mv mvlgamma nan_to_num nan_to_num_ nanmean nanmedian nanquantile nansum narrow narrow_copy native_batch_norm native_channel_shuffle native_dropout native_group_norm native_layer_norm native_norm ne neg neg_ negative negative_ nextafter nonzero nonzero_static norm norm_except_dim normal not_equal nuclear_norm numel ones ones_like orgqr ormqr outer pairwise_distance parse_ir parse_schema parse_type_comment pca_lowrank pdist permute permute_copy pinverse pixel_shuffle pixel_unshuffle poisson poisson_nll_loss polar polygamma positive pow prelu prepare_multiprocessing_environment prod profiler_allow_cudagraph_cupti_lazy_reinit_cuda12 promote_types put q_per_channel_axis q_per_channel_scales q_per_channel_zero_points q_scale q_zero_point qr quantile quantize_per_channel quantize_per_tensor quantize_per_tensor_dynamic quantized_batch_norm quantized_gru quantized_gru_cell quantized_lstm quantized_lstm_cell quantized_max_pool1d quantized_max_pool2d quantized_max_pool3d quantized_rnn_relu_cell quantized_rnn_tanh_cell rad2deg rad2deg_ rand rand_like randint randint_like randn randn_like randperm range ravel real reciprocal reciprocal_ relu relu_ remainder renorm repeat_interleave reshape resize_as_ resize_as_sparse_ resolve_conj resolve_neg result_type rms_norm rnn_relu rnn_relu_cell rnn_tanh rnn_tanh_cell roll rot90 round round_ row_indices_copy row_stack rrelu rrelu_ rsqrt rsqrt_ rsub saddmm save scalar_tensor scatter scatter_add scatter_reduce searchsorted seed segment_reduce select select_copy select_scatter selu selu_ set_anomaly_enabled set_autocast_cache_enabled set_autocast_cpu_dtype set_autocast_cpu_enabled set_autocast_dtype set_autocast_enabled set_autocast_gpu_dtype set_autocast_ipu_dtype set_autocast_ipu_enabled set_autocast_xla_dtype set_autocast_xla_enabled set_default_device set_default_dtype set_default_tensor_type set_deterministic_debug_mode set_float32_matmul_precision set_flush_denormal set_num_interop_threads set_num_threads set_printoptions set_rng_state set_warn_always sgn sigmoid sigmoid_ sign signbit sin sin_ sinc sinc_ sinh sinh_ slice_copy slice_inverse slice_scatter slogdet smm softmax solve sort sparse_bsc_tensor sparse_bsr_tensor sparse_compressed_tensor sparse_coo_tensor sparse_csc_tensor sparse_csr_tensor split split_copy split_with_sizes split_with_sizes_copy spmm sqrt sqrt_ square square_ squeeze squeeze_copy sspaddmm stack std std_mean stft sub subtract sum svd svd_lowrank swapaxes swapdims sym_constrain_range sym_constrain_range_for_size sym_float sym_fresh_size sym_int sym_ite sym_max sym_min sym_not sym_sqrt sym_sum symeig t t_copy take take_along_dim tan tan_ tanh tanh_ tensor tensor_split tensordot thread_safe_generator threshold threshold_ tile to_dlpack topk trace transpose transpose_copy trapezoid trapz triangular_solve tril tril_indices triplet_margin_loss triu triu_indices true_divide trunc trunc_ typename unbind unbind_copy unflatten unfold_copy unify_type_list unique unique_consecutive unravel_index unsafe_chunk unsafe_split unsafe_split_with_sizes unsqueeze unsqueeze_copy use_deterministic_algorithms values_copy vander var var_mean vdot view_as_complex view_as_complex_copy view_as_real view_as_real_copy view_copy vmap vsplit vstack wait where while_loop xlogy xlogy_ zero_ zeros zeros_like",
+   "module": "accelerator amp ao autograd backends builtins classes compiler contrib cpp cpu ctypes cuda distributed distributions export fft foreach func functional functools futures fx glob hub importlib inspect jit library linalg masked math monitor mps mtia multiprocessing nativert nested nn numa onnx ops optim os overrides package platform profiler quantization quasirandom random return_types serialization signal sparse special storage sys testing textwrap threading torch torch_version types typing typing_extensions utils version warnings windows xpu",
+   "value": "AVG PRIVATE_OPS SUM TYPE_CHECKING USE_GLOBAL_DEPS USE_RTLD_GLOBAL_WITH_LIBTORCH bcomplex32 bfloat16 bit bits16 bits1x8 bits2x4 bits4x2 bits8 bool cdouble cfloat chalf channels_last channels_last_3d complex128 complex32 complex64 contiguous_format default_generator double e float float16 float32 float4_e2m1fn_x2 float64 float8_e4m3fn float8_e4m3fnuz float8_e5m2 float8_e5m2fnuz float8_e5m3fnu float8_e8m0fnu half has_cuda has_cudnn has_lapack has_mkl has_mkldnn has_mps has_openmp has_spectral inf int int1 int16 int2 int3 int32 int4 int5 int6 int64 int7 int8 jagged legacy_contiguous_format long nan newaxis per_channel_affine per_channel_affine_float_qparams per_channel_symmetric per_tensor_affine per_tensor_symmetric pi preserve_format qint32 qint8 quint2x4 quint4x2 quint8 short sparse_bsc sparse_bsr sparse_coo sparse_csc sparse_csr strided uint1 uint16 uint2 uint3 uint32 uint4 uint5 uint6 uint64 uint7 uint8"
+  },
+  "torch.amp": {
+   "class": "GradScaler autocast",
+   "function": "custom_bwd custom_fwd is_autocast_available",
+   "module": "autocast_mode grad_scaler"
+  },
+  "torch.autograd": {
+   "class": "Any DeviceType Function Mapping NestedIOFunction OrderedDict ProfilerActivity ProfilerConfig ProfilerEvent ProfilerState SavedTensor Sequence Variable detect_anomaly enable_grad enforce_grad_layout_policy inference_mode no_grad set_detect_anomaly set_grad_enabled set_multithreading_enabled",
+   "function": "backward cast grad gradcheck gradgradcheck handle_torch_function has_torch_function is_multithreading_enabled is_tensor_like is_view_replay_enabled kineto_available overload variable",
+   "module": "anomaly_mode forward_ad function functional grad_mode graph profiler profiler_legacy profiler_util torch warnings"
+  },
+  "torch.cuda": {
+   "class": "AcceleratorError Any BFloat16Storage BFloat16Tensor BoolStorage BoolTensor ByteStorage ByteTensor CUDAGraph CUDAPluggableAllocator Callable CharStorage CharTensor ComplexDoubleStorage ComplexFloatStorage CudaError DeferredCudaCallError DoubleStorage DoubleTensor Enum Event ExternalStream FloatStorage FloatTensor GreenContext HalfStorage HalfTensor HostMemPool IntStorage IntTensor LocalizedAllocator LongStorage LongTensor MemPool NewType OutOfMemoryError ShortStorage ShortTensor Stream StreamContext auto cudaStatus device device_of graph use_mem_pool",
+   "function": "Optional cache caching_allocator_alloc caching_allocator_delete caching_allocator_disabled caching_allocator_enable can_device_access_peer cast change_current_allocator check_error classproperty clock_rate cudart current_blas_handle current_device current_solver_handle current_stream default_stream device_count device_memory_used empty_cache execute_on_streams export_dot export_graph_data get_allocator_backend get_arch_list get_device_capability get_device_name get_device_properties get_gencode_flags get_per_process_memory_fraction get_rng_state get_rng_state_all get_stream_from_external get_sync_debug_mode graph_pool_handle host_memory_stats host_memory_stats_as_nested_dict init initial_seed ipc_collect is_available is_bf16_supported is_current_stream_capturing is_initialized is_tf32_supported list_gpu_processes lru_cache make_graphed_callables manual_seed manual_seed_all max_memory_allocated max_memory_cached max_memory_reserved mem_get_info memory_allocated memory_cached memory_reserved memory_snapshot memory_stats memory_stats_as_nested_dict memory_summary memory_usage power_draw reset_accumulated_host_memory_stats reset_accumulated_memory_stats reset_max_memory_allocated reset_max_memory_cached reset_peak_host_memory_stats reset_peak_memory_stats seed seed_all set_device set_per_process_memory_fraction set_rng_state set_rng_state_all set_stream set_sync_debug_mode stream synchronize temperature utilization",
+   "module": "amp comm gds glob graph_annotations graphs green_contexts importlib jiterator memory nccl nvtx os platform profiler random sparse streams threading torch traceback tunable warnings",
+   "value": "DEVICE_REQUIREMENT DEVICE_REQUIREMENT_POST_JETSON_SBSA_UNIFICATION Device PYTORCH_RELEASES_CODE_CC TYPE_CHECKING default_generators has_half has_magma"
+  },
+  "torch.distributions": {
+   "class": "AbsTransform AffineTransform Bernoulli Beta Binomial CatTransform Categorical Cauchy Chi2 ComposeTransform ContinuousBernoulli CorrCholeskyTransform CumulativeDistributionTransform Dirichlet Distribution ExpTransform Exponential ExponentialFamily FisherSnedecor Gamma GeneralizedPareto Geometric Gumbel HalfCauchy HalfNormal Independent IndependentTransform InverseGamma Kumaraswamy LKJCholesky Laplace LogNormal LogisticNormal LowRankMultivariateNormal LowerCholeskyTransform MixtureSameFamily Multinomial MultivariateNormal NegativeBinomial Normal OneHotCategorical OneHotCategoricalStraightThrough Pareto Poisson PositiveDefiniteTransform PowerTransform RelaxedBernoulli RelaxedOneHotCategorical ReshapeTransform SigmoidTransform SoftmaxTransform SoftplusTransform StackTransform StickBreakingTransform StudentT TanhTransform Transform TransformedDistribution Uniform VonMises Weibull Wishart",
+   "function": "biject_to identity_transform kl_divergence register_kl transform_to",
+   "module": "bernoulli beta binomial categorical cauchy chi2 constraint_registry constraints continuous_bernoulli dirichlet distribution exp_family exponential fishersnedecor gamma generalized_pareto geometric gumbel half_cauchy half_normal independent inverse_gamma kl kumaraswamy laplace lkj_cholesky log_normal logistic_normal lowrank_multivariate_normal mixture_same_family multinomial multivariate_normal negative_binomial normal one_hot_categorical pareto poisson relaxed_bernoulli relaxed_categorical studentT transformed_distribution transforms uniform utils von_mises weibull wishart"
+  },
+  "torch.fft": {
+   "class": "Tensor",
+   "function": "fft fft2 fftfreq fftn fftshift hfft hfft2 hfftn ifft ifft2 ifftn ifftshift ihfft ihfft2 ihfftn irfft irfft2 irfftn rfft rfft2 rfftfreq rfftn",
+   "module": "torch",
+   "value": "common_args factory_common_args"
+  },
+  "torch.linalg": {
+   "class": "LinAlgError",
+   "function": "cholesky cholesky_ex cond cross det diagonal eig eigh eigvals eigvalsh householder_product inv inv_ex ldl_factor ldl_factor_ex ldl_solve lstsq lu lu_factor lu_factor_ex lu_solve matmul matrix_exp matrix_norm matrix_power matrix_rank matrix_sqrth multi_dot norm pinv polar qr slogdet solve solve_ex solve_triangular svd svdvals tensorinv tensorsolve vander vecdot vector_norm",
+   "value": "common_notes"
+  },
+  "torch.nn": {
+   "class": "AdaptiveAvgPool1d AdaptiveAvgPool2d AdaptiveAvgPool3d AdaptiveLogSoftmaxWithLoss AdaptiveMaxPool1d AdaptiveMaxPool2d AdaptiveMaxPool3d AlphaDropout AvgPool1d AvgPool2d AvgPool3d BCELoss BCEWithLogitsLoss BatchNorm1d BatchNorm2d BatchNorm3d Bilinear Buffer CELU CTCLoss ChannelShuffle CircularPad1d CircularPad2d CircularPad3d ConstantPad1d ConstantPad2d ConstantPad3d Container Conv1d Conv2d Conv3d ConvTranspose1d ConvTranspose2d ConvTranspose3d CosineEmbeddingLoss CosineSimilarity CrossEntropyLoss CrossMapLRN2d DataParallel Dropout Dropout1d Dropout2d Dropout3d ELU Embedding EmbeddingBag FeatureAlphaDropout Flatten Fold FractionalMaxPool2d FractionalMaxPool3d GELU GLU GRU GRUCell GaussianNLLLoss GroupNorm Hardshrink Hardsigmoid Hardswish Hardtanh HingeEmbeddingLoss HuberLoss Identity InstanceNorm1d InstanceNorm2d InstanceNorm3d KLDivLoss L1Loss LPPool1d LPPool2d LPPool3d LSTM LSTMCell LayerNorm LazyBatchNorm1d LazyBatchNorm2d LazyBatchNorm3d LazyConv1d LazyConv2d LazyConv3d LazyConvTranspose1d LazyConvTranspose2d LazyConvTranspose3d LazyInstanceNorm1d LazyInstanceNorm2d LazyInstanceNorm3d LazyLinear LeakyReLU Linear LinearCrossEntropyLoss LinearCrossEntropyOptions LocalResponseNorm LogSigmoid LogSoftmax MSELoss MarginRankingLoss MaxPool1d MaxPool2d MaxPool3d MaxUnpool1d MaxUnpool2d MaxUnpool3d Mish Module ModuleDict ModuleList MultiLabelMarginLoss MultiLabelSoftMarginLoss MultiMarginLoss MultiheadAttention NLLLoss NLLLoss2d PReLU PairwiseDistance Parameter ParameterDict ParameterList PixelShuffle PixelUnshuffle PoissonNLLLoss RMSNorm RNN RNNBase RNNCell RNNCellBase RReLU ReLU ReLU6 ReflectionPad1d ReflectionPad2d ReflectionPad3d ReplicationPad1d ReplicationPad2d ReplicationPad3d SELU Sequential SiLU Sigmoid SmoothL1Loss SoftMarginLoss Softmax Softmax2d Softmin Softplus Softshrink Softsign SyncBatchNorm Tanh Tanhshrink Threshold Transformer TransformerDecoder TransformerDecoderLayer TransformerEncoder TransformerEncoderLayer TripletMarginLoss TripletMarginWithDistanceLoss Unflatten Unfold UninitializedBuffer UninitializedParameter Upsample UpsamplingBilinear2d UpsamplingNearest2d ZeroPad1d ZeroPad2d ZeroPad3d",
+   "function": "factory_kwargs",
+   "module": "attention backends common_types cpp functional grad init intrinsic modules parallel parameter qat quantizable quantized utils"
+  },
+  "torch.nn.functional": {
+   "class": "Callable DType ScalingAlgorithm ScalingType SwizzleType Tensor",
+   "function": "Optional adaptive_avg_pool1d adaptive_avg_pool2d adaptive_avg_pool3d adaptive_max_pool1d adaptive_max_pool1d_with_indices adaptive_max_pool2d adaptive_max_pool2d_with_indices adaptive_max_pool3d adaptive_max_pool3d_with_indices affine_grid alpha_dropout assert_int_or_pair avg_pool1d avg_pool2d avg_pool3d batch_norm bilinear binary_cross_entropy binary_cross_entropy_with_logits boolean_dispatch celu celu_ channel_shuffle conv1d conv2d conv3d conv_tbc conv_transpose1d conv_transpose2d conv_transpose3d cosine_embedding_loss cosine_similarity cross_entropy ctc_loss dropout dropout1d dropout2d dropout3d elu elu_ embedding embedding_bag feature_alpha_dropout fold fractional_max_pool2d fractional_max_pool2d_with_indices fractional_max_pool3d fractional_max_pool3d_with_indices gaussian_nll_loss gelu glu grid_sample group_norm grouped_mm gumbel_softmax handle_torch_function hardshrink hardsigmoid hardswish hardtanh hardtanh_ has_torch_function has_torch_function_unary has_torch_function_variadic hinge_embedding_loss huber_loss instance_norm interpolate kl_div l1_loss layer_norm leaky_relu leaky_relu_ linear linear_cross_entropy local_response_norm log_softmax logsigmoid lp_pool1d lp_pool2d lp_pool3d margin_ranking_loss max_pool1d max_pool1d_with_indices max_pool2d max_pool2d_with_indices max_pool3d max_pool3d_with_indices max_unpool1d max_unpool2d max_unpool3d mish mse_loss multi_head_attention_forward multi_margin_loss multilabel_margin_loss multilabel_soft_margin_loss native_channel_shuffle nll_loss normalize one_hot pad pairwise_distance pdist pixel_shuffle pixel_unshuffle poisson_nll_loss prelu quantize_tensor quantize_tensor_dual relu relu6 relu_ rms_norm rrelu rrelu_ scaled_addmm scaled_addmm_ scaled_dot_product_attention scaled_grouped_mm scaled_mm selu selu_ sigmoid silu smooth_l1_loss soft_margin_loss softmax softmin softplus softshrink softsign tanh tanhshrink threshold threshold_ triplet_margin_loss triplet_margin_with_distance_loss unfold upsample upsample_bilinear upsample_nearest",
+   "module": "dataclasses enum grad importlib math np torch warnings",
+   "value": "BroadcastingList1 BroadcastingList2 BroadcastingList3 GRID_SAMPLE_INTERPOLATION_MODES GRID_SAMPLE_PADDING_MODES TYPE_CHECKING reproducibility_notes sparse_support_notes tf32_notes"
+  },
+  "torch.nn.init": {
+   "class": "Callable ParamSpec Tensor TypeVar",
+   "function": "Literal calculate_gain constant constant_ dirac dirac_ eye eye_ kaiming_normal kaiming_normal_ kaiming_uniform kaiming_uniform_ normal normal_ ones_ orthogonal orthogonal_ sparse sparse_ trunc_normal_ uniform uniform_ xavier_normal xavier_normal_ xavier_uniform xavier_uniform_ zeros_",
+   "module": "math torch warnings"
+  },
+  "torch.nn.parameter": {
+   "class": "Any Buffer OrderedDict Parameter UninitializedBuffer UninitializedParameter UninitializedTensorMixin",
+   "function": "is_lazy",
+   "module": "torch"
+  },
+  "torch.nn.utils": {
+   "function": "clip_grad_norm clip_grad_norm_ clip_grad_value_ clip_grads_with_norm_ convert_conv2d_weight_memory_format convert_conv3d_weight_memory_format fuse_conv_bn_eval fuse_conv_bn_weights fuse_linear_bn_eval fuse_linear_bn_weights get_total_norm parameters_to_vector remove_spectral_norm remove_weight_norm skip_init spectral_norm vector_to_parameters weight_norm",
+   "module": "clip_grad convert_parameters fusion init memory_format parametrizations parametrize prune rnn stateless"
+  },
+  "torch.nn.utils.rnn": {
+   "class": "Any Callable Iterable PackedSequence PackedSequence_ Tensor TypeVar",
+   "function": "NamedTuple Self bind copy_method_params invert_permutation pack_padded_sequence pack_sequence pad_packed_sequence pad_sequence unpack_sequence unpad_sequence",
+   "module": "torch warnings"
+  },
+  "torch.optim": {
+   "class": "ASGD Adadelta Adafactor Adagrad Adam AdamW Adamax LBFGS Muon NAdam Optimizer RAdam RMSprop Rprop SGD SparseAdam",
+   "function": "preserve_state_dtype_on_load swap_in_optimizer_params_and_state",
+   "module": "adadelta adagrad adam adamax adamw asgd functional lbfgs lr_scheduler nadam optimizer radam rmsprop rprop sgd sparse_adam swa_utils"
+  },
+  "torch.optim.lr_scheduler": {
+   "class": "Any ChainedScheduler ConstantLR CosineAnnealingLR CosineAnnealingWarmRestarts Counter CyclicLR ExponentialLR LRScheduler LambdaLR LinearLR MultiStepLR MultiplicativeLR OneCycleLR Optimizer PolynomialLR ReduceLROnPlateau SequentialLR StepLR SupportsFloat Tensor partial ref",
+   "function": "Literal Self TypedDict bisect_right cast override wraps",
+   "module": "math types warnings",
+   "value": "EPOCH_DEPRECATION_WARNING TYPE_CHECKING annotations inf"
+  },
+  "torch.random": {
+   "class": "Generator",
+   "function": "fork_rng get_rng_state initial_seed manual_seed seed set_rng_state thread_safe_generator",
+   "module": "contextlib torch warnings",
+   "value": "TYPE_CHECKING default_generator"
+  },
+  "torch.special": {
+   "class": "Tensor",
+   "function": "airy_ai bessel_j0 bessel_j1 bessel_y0 bessel_y1 chebyshev_polynomial_t chebyshev_polynomial_u chebyshev_polynomial_v chebyshev_polynomial_w digamma entr erf erfc erfcx erfinv exp2 expit expm1 gammainc gammaincc gammaln hermite_polynomial_h hermite_polynomial_he i0 i0e i1 i1e laguerre_polynomial_l legendre_polynomial_p log1p log_ndtr log_softmax logit logsumexp modified_bessel_i0 modified_bessel_i1 modified_bessel_k0 modified_bessel_k1 multigammaln ndtr ndtri polygamma psi round scaled_modified_bessel_k0 scaled_modified_bessel_k1 shifted_chebyshev_polynomial_t shifted_chebyshev_polynomial_u shifted_chebyshev_polynomial_v shifted_chebyshev_polynomial_w sinc softmax spherical_bessel_j0 xlog1py xlogy zeta",
+   "module": "torch",
+   "value": "common_args multi_dim_common"
+  },
+  "torch.utils.checkpoint": {
+   "class": "Annotated Any BinaryIO CheckpointError CheckpointFunction CheckpointPolicy DefaultDeviceType ForwardRef Generic GraphExecGroup IO LoggingTensorMode NewType ParamSpec ParamSpecArgs ParamSpecKwargs Protocol ReferenceType SavedTensor SelectiveCheckpointContext SupportsAbs SupportsBytes SupportsComplex SupportsFloat SupportsIndex SupportsInt SupportsRound Text TextIO TorchDispatchMode TypeAliasType TypeVar TypeVarTuple defaultdict",
+   "function": "AbstractSet AsyncContextManager AsyncGenerator AsyncIterable AsyncIterator Awaitable ByteString Callable ChainMap ClassVar Collection Concatenate Container ContextManager Coroutine Counter DefaultDict Deque Dict Final FrozenSet Generator Hashable ItemsView Iterable Iterator KeysView List Literal LiteralString Mapping MappingView Match MutableMapping MutableSequence MutableSet NamedTuple Never NoReturn NotRequired Optional OrderedDict Pattern Required Reversible Self Sequence Set Sized Tuple Type TypeAlias TypeGuard TypedDict Union Unpack ValuesView assert_never assert_type capture_logs cast check_backward_validity checkpoint checkpoint_sequential clear_overloads create_selective_checkpoint_contexts dataclass_transform detach_variable final get_args get_device_states get_origin get_overloads get_type_hints is_typeddict no_type_check no_type_check_decorator noop_context_fn overload override reveal_type runtime_checkable set_checkpoint_debug_enabled set_checkpoint_early_stop set_device_states tree_map",
+   "module": "contextlib contextvars enum functools fx_traceback itertools platform torch uuid warnings weakref",
+   "value": "AnyStr SAC_IGNORED_OPS TYPE_CHECKING annotations"
+  },
+  "torch.utils.data": {
+   "class": "BatchSampler ChainDataset ConcatDataset DFIterDataPipe DataChunk DataLoader Dataset DistributedSampler IterDataPipe IterableDataset MapDataPipe RandomSampler Sampler SequentialSampler StackDataset Subset SubsetRandomSampler TensorDataset WeightedRandomSampler functional_datapipe guaranteed_datapipes_determinism non_deterministic runtime_validation_disabled",
+   "function": "argument_validation default_collate default_convert get_worker_info random_split runtime_validation",
+   "module": "backward_compatibility dataloader datapipes dataset distributed graph graph_settings sampler"
+  }
+ },
+ "network": "Module T_destination add_module apply assign_to_params_buffers bfloat16 buffers call_super_init children compile copying cpu cuda data double dump_patches eval extra_repr float forward get_buffer get_extra_state get_parameter get_submodule grad half ipu load_state_dict module modules mtia named_buffers named_children named_modules named_parameters parameters persistent register_backward_hook register_buffer register_forward_hook register_forward_pre_hook register_full_backward_hook register_full_backward_pre_hook register_load_state_dict_post_hook register_load_state_dict_pre_hook register_module register_parameter register_state_dict_post_hook register_state_dict_pre_hook requires_grad_ set_extra_state set_submodule share_memory state_dict swapping to to_empty train training type xpu zero_grad",
+ "networks": {
+  "torch.nn.AdaptiveAvgPool1d": {
+   "can": "call",
+   "names": "output_size"
+  },
+  "torch.nn.AdaptiveAvgPool2d": {
+   "can": "call",
+   "names": "output_size"
+  },
+  "torch.nn.AdaptiveAvgPool3d": {
+   "can": "call",
+   "names": "output_size"
+  },
+  "torch.nn.AdaptiveLogSoftmaxWithLoss": {
+   "can": "call",
+   "names": "cutoffs device div_value dtype head head_bias head_size in_features log_prob n_classes n_clusters predict reset_parameters shortlist_size tail"
+  },
+  "torch.nn.AdaptiveMaxPool1d": {
+   "can": "call",
+   "names": "output_size return_indices"
+  },
+  "torch.nn.AdaptiveMaxPool2d": {
+   "can": "call",
+   "names": "output_size return_indices"
+  },
+  "torch.nn.AdaptiveMaxPool3d": {
+   "can": "call",
+   "names": "output_size return_indices"
+  },
+  "torch.nn.AlphaDropout": {
+   "can": "call",
+   "names": "inplace p"
+  },
+  "torch.nn.AvgPool1d": {
+   "can": "call",
+   "names": "ceil_mode count_include_pad kernel_size padding stride"
+  },
+  "torch.nn.AvgPool2d": {
+   "can": "call",
+   "names": "ceil_mode count_include_pad divisor_override kernel_size padding stride"
+  },
+  "torch.nn.AvgPool3d": {
+   "can": "call",
+   "names": "ceil_mode count_include_pad divisor_override kernel_size padding stride"
+  },
+  "torch.nn.BCELoss": {
+   "can": "call",
+   "names": "mean reduction weight"
+  },
+  "torch.nn.BCEWithLogitsLoss": {
+   "can": "call",
+   "names": "mean pos_weight reduction weight"
+  },
+  "torch.nn.BatchNorm1d": {
+   "can": "call",
+   "names": "affine bias device dtype eps meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.BatchNorm2d": {
+   "can": "call",
+   "names": "affine bias device dtype eps meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.BatchNorm3d": {
+   "can": "call",
+   "names": "affine bias device dtype eps meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.Bilinear": {
+   "can": "call",
+   "names": "bias device dtype in1_features in2_features out_features reset_parameters weight"
+  },
+  "torch.nn.CELU": {
+   "can": "call",
+   "names": "alpha inplace"
+  },
+  "torch.nn.CTCLoss": {
+   "can": "call",
+   "names": "blank mean reduction zero_infinity"
+  },
+  "torch.nn.ChannelShuffle": {
+   "can": "call",
+   "names": "groups"
+  },
+  "torch.nn.CircularPad1d": {
+   "can": "call",
+   "names": "circular padding"
+  },
+  "torch.nn.CircularPad2d": {
+   "can": "call",
+   "names": "circular padding"
+  },
+  "torch.nn.CircularPad3d": {
+   "can": "call",
+   "names": "circular padding"
+  },
+  "torch.nn.ConstantPad1d": {
+   "can": "call",
+   "names": "constant padding value"
+  },
+  "torch.nn.ConstantPad2d": {
+   "can": "call",
+   "names": "constant padding value"
+  },
+  "torch.nn.ConstantPad3d": {
+   "can": "call",
+   "names": "constant padding value"
+  },
+  "torch.nn.Container": {
+   "can": "call",
+   "names": ""
+  },
+  "torch.nn.Conv1d": {
+   "can": "call",
+   "names": "bias circular device dilation dtype groups in_channels kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.Conv2d": {
+   "can": "call",
+   "names": "bias circular device dilation dtype groups in_channels kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.Conv3d": {
+   "can": "call",
+   "names": "bias circular device dilation dtype groups in_channels kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.ConvTranspose1d": {
+   "can": "call",
+   "names": "ConvTranspose bias circular device dilation dtype groups in_channels kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.ConvTranspose2d": {
+   "can": "call",
+   "names": "ConvTranspose bias circular device dilation dtype groups in_channels kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.ConvTranspose3d": {
+   "can": "call",
+   "names": "ConvTranspose bias circular device dilation dtype groups in_channels kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.CosineEmbeddingLoss": {
+   "can": "call",
+   "names": "margin mean reduction"
+  },
+  "torch.nn.CosineSimilarity": {
+   "can": "call",
+   "names": "dim eps"
+  },
+  "torch.nn.CrossEntropyLoss": {
+   "can": "call",
+   "names": "ignore_index label_smoothing mean reduction weight"
+  },
+  "torch.nn.CrossMapLRN2d": {
+   "can": "call",
+   "names": "alpha beta k size"
+  },
+  "torch.nn.DataParallel": {
+   "can": "call",
+   "names": "device_ids dim gather mps output_device parallel_apply replicate scatter src_device_obj"
+  },
+  "torch.nn.Dropout": {
+   "can": "call",
+   "names": "inplace p"
+  },
+  "torch.nn.Dropout1d": {
+   "can": "call",
+   "names": "inplace p"
+  },
+  "torch.nn.Dropout2d": {
+   "can": "call",
+   "names": "inplace p"
+  },
+  "torch.nn.Dropout3d": {
+   "can": "call",
+   "names": "inplace p"
+  },
+  "torch.nn.ELU": {
+   "can": "call",
+   "names": "alpha inplace"
+  },
+  "torch.nn.Embedding": {
+   "can": "call",
+   "names": "device dtype embedding_dim freeze from_pretrained max_norm norm_type num_embeddings padding_idx reset_parameters scale_grad_by_freq sparse weight"
+  },
+  "torch.nn.EmbeddingBag": {
+   "can": "call",
+   "names": "EmbeddingBag device dtype embedding_dim from_pretrained include_last_offset max_norm mean mode norm_type num_embeddings padding_idx requires_grad reset_parameters scale_grad_by_freq sparse weight"
+  },
+  "torch.nn.FeatureAlphaDropout": {
+   "can": "call",
+   "names": "inplace p"
+  },
+  "torch.nn.Flatten": {
+   "can": "call",
+   "names": "end_dim start_dim"
+  },
+  "torch.nn.Fold": {
+   "can": "call",
+   "names": "dilation kernel_size output_size padding stride"
+  },
+  "torch.nn.FractionalMaxPool2d": {
+   "can": "call",
+   "names": "kernel_size output_ratio output_size return_indices"
+  },
+  "torch.nn.FractionalMaxPool3d": {
+   "can": "call",
+   "names": "kernel_size output_ratio output_size return_indices"
+  },
+  "torch.nn.GELU": {
+   "can": "call",
+   "names": "approximate none"
+  },
+  "torch.nn.GLU": {
+   "can": "call",
+   "names": "dim"
+  },
+  "torch.nn.GRU": {
+   "can": "call",
+   "names": "GRU LSTM RNN_RELU RNN_TANH all_weights batch_first bias bidirectional check_forward_args check_hidden_size check_input device dropout dtype flatten_parameters get_expected_hidden_size hidden_size input_size mode num_layers permute_hidden proj_size reset_parameters"
+  },
+  "torch.nn.GRUCell": {
+   "can": "call",
+   "names": "bias bias_hh bias_ih device dtype hidden_size input_size nonlinearity reset_parameters tanh weight_hh weight_ih"
+  },
+  "torch.nn.GaussianNLLLoss": {
+   "can": "call",
+   "names": "eps full mean reduction"
+  },
+  "torch.nn.GroupNorm": {
+   "can": "call",
+   "names": "affine bias device dtype eps num_channels num_groups reset_parameters weight"
+  },
+  "torch.nn.Hardshrink": {
+   "can": "call",
+   "names": "lambd"
+  },
+  "torch.nn.Hardsigmoid": {
+   "can": "call",
+   "names": "inplace"
+  },
+  "torch.nn.Hardswish": {
+   "can": "call",
+   "names": "inplace"
+  },
+  "torch.nn.Hardtanh": {
+   "can": "call",
+   "names": "inplace max_val min_val"
+  },
+  "torch.nn.HingeEmbeddingLoss": {
+   "can": "call",
+   "names": "margin mean reduction"
+  },
+  "torch.nn.HuberLoss": {
+   "can": "call",
+   "names": "delta mean reduction"
+  },
+  "torch.nn.Identity": {
+   "can": "call",
+   "names": ""
+  },
+  "torch.nn.InstanceNorm1d": {
+   "can": "call",
+   "names": "affine bias device dtype eps meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.InstanceNorm2d": {
+   "can": "call",
+   "names": "affine bias device dtype eps meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.InstanceNorm3d": {
+   "can": "call",
+   "names": "affine bias device dtype eps meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.KLDivLoss": {
+   "can": "call",
+   "names": "log_target mean reduction"
+  },
+  "torch.nn.L1Loss": {
+   "can": "call",
+   "names": "mean reduction"
+  },
+  "torch.nn.LPPool1d": {
+   "can": "call",
+   "names": "ceil_mode kernel_size norm_type stride"
+  },
+  "torch.nn.LPPool2d": {
+   "can": "call",
+   "names": "ceil_mode kernel_size norm_type stride"
+  },
+  "torch.nn.LPPool3d": {
+   "can": "call",
+   "names": "ceil_mode kernel_size norm_type stride"
+  },
+  "torch.nn.LSTM": {
+   "can": "call",
+   "names": "GRU LSTM RNN_RELU RNN_TANH all_weights batch_first bias bidirectional check_forward_args check_hidden_size check_input device dropout dtype flatten_parameters get_expected_cell_size get_expected_hidden_size hidden_size input_size mode num_layers permute_hidden proj_size reset_parameters"
+  },
+  "torch.nn.LSTMCell": {
+   "can": "call",
+   "names": "bias bias_hh bias_ih device dtype hidden_size input_size nonlinearity reset_parameters tanh weight_hh weight_ih"
+  },
+  "torch.nn.LayerNorm": {
+   "can": "call",
+   "names": "bias device dtype elementwise_affine eps normalized_shape reset_parameters weight"
+  },
+  "torch.nn.LazyBatchNorm1d": {
+   "can": "call",
+   "names": "affine bias cls_to_become device dtype eps has_uninitialized_params initialize_parameters meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.LazyBatchNorm2d": {
+   "can": "call",
+   "names": "affine bias cls_to_become device dtype eps has_uninitialized_params initialize_parameters meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.LazyBatchNorm3d": {
+   "can": "call",
+   "names": "affine bias cls_to_become device dtype eps has_uninitialized_params initialize_parameters meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.LazyConv1d": {
+   "can": "call",
+   "names": "bias circular cls_to_become device dilation dtype groups has_uninitialized_params in_channels initialize_parameters kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.LazyConv2d": {
+   "can": "call",
+   "names": "bias circular cls_to_become device dilation dtype groups has_uninitialized_params in_channels initialize_parameters kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.LazyConv3d": {
+   "can": "call",
+   "names": "bias circular cls_to_become device dilation dtype groups has_uninitialized_params in_channels initialize_parameters kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.LazyConvTranspose1d": {
+   "can": "call",
+   "names": "ConvTranspose bias circular cls_to_become device dilation dtype groups has_uninitialized_params in_channels initialize_parameters kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.LazyConvTranspose2d": {
+   "can": "call",
+   "names": "ConvTranspose bias circular cls_to_become device dilation dtype groups has_uninitialized_params in_channels initialize_parameters kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.LazyConvTranspose3d": {
+   "can": "call",
+   "names": "ConvTranspose bias circular cls_to_become device dilation dtype groups has_uninitialized_params in_channels initialize_parameters kernel_size out_channels output_padding padding padding_mode reflect replicate reset_parameters same stride transposed valid weight zeros"
+  },
+  "torch.nn.LazyInstanceNorm1d": {
+   "can": "call",
+   "names": "affine bias cls_to_become device dtype eps has_uninitialized_params initialize_parameters meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.LazyInstanceNorm2d": {
+   "can": "call",
+   "names": "affine bias cls_to_become device dtype eps has_uninitialized_params initialize_parameters meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.LazyInstanceNorm3d": {
+   "can": "call",
+   "names": "affine bias cls_to_become device dtype eps has_uninitialized_params initialize_parameters meta momentum num_batches_tracked num_features reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.LazyLinear": {
+   "can": "call",
+   "names": "bias cls_to_become device dtype has_uninitialized_params in_features initialize_parameters out_features reset_parameters weight"
+  },
+  "torch.nn.LeakyReLU": {
+   "can": "call",
+   "names": "inplace negative_slope"
+  },
+  "torch.nn.Linear": {
+   "can": "call",
+   "names": "bias device dtype in_features out_features reset_parameters weight"
+  },
+  "torch.nn.LinearCrossEntropyLoss": {
+   "can": "call",
+   "names": "ignore_index label_smoothing linear mean num_classes options out_features reduction weight"
+  },
+  "torch.nn.LocalResponseNorm": {
+   "can": "call",
+   "names": "alpha beta k size"
+  },
+  "torch.nn.LogSigmoid": {
+   "can": "call",
+   "names": ""
+  },
+  "torch.nn.LogSoftmax": {
+   "can": "call",
+   "names": "dim"
+  },
+  "torch.nn.MSELoss": {
+   "can": "call",
+   "names": "mean reduction"
+  },
+  "torch.nn.MarginRankingLoss": {
+   "can": "call",
+   "names": "margin mean reduction"
+  },
+  "torch.nn.MaxPool1d": {
+   "can": "call",
+   "names": "ceil_mode dilation kernel_size padding return_indices stride"
+  },
+  "torch.nn.MaxPool2d": {
+   "can": "call",
+   "names": "ceil_mode dilation kernel_size padding return_indices stride"
+  },
+  "torch.nn.MaxPool3d": {
+   "can": "call",
+   "names": "ceil_mode dilation kernel_size padding return_indices stride"
+  },
+  "torch.nn.MaxUnpool1d": {
+   "can": "call",
+   "names": "kernel_size padding stride"
+  },
+  "torch.nn.MaxUnpool2d": {
+   "can": "call",
+   "names": "kernel_size padding stride"
+  },
+  "torch.nn.MaxUnpool3d": {
+   "can": "call",
+   "names": "kernel_size padding stride"
+  },
+  "torch.nn.Mish": {
+   "can": "call",
+   "names": "inplace"
+  },
+  "torch.nn.Module": {
+   "can": "call",
+   "names": ""
+  },
+  "torch.nn.ModuleDict": {
+   "can": "call index len loop",
+   "names": "clear items keys pop update values"
+  },
+  "torch.nn.ModuleList": {
+   "can": "call index len loop",
+   "names": "append extend insert pop"
+  },
+  "torch.nn.MultiLabelMarginLoss": {
+   "can": "call",
+   "names": "mean reduction"
+  },
+  "torch.nn.MultiLabelSoftMarginLoss": {
+   "can": "call",
+   "names": "mean reduction weight"
+  },
+  "torch.nn.MultiMarginLoss": {
+   "can": "call",
+   "names": "margin mean p reduction weight"
+  },
+  "torch.nn.MultiheadAttention": {
+   "can": "call",
+   "names": "add_zero_attn attn_mask batch_first bias_k bias_v device dropout dtype embed_dim head_dim in_proj_bias in_proj_weight k_proj_weight kdim key_padding_mask merge_masks num_heads out_proj q_proj_weight v_proj_weight vdim"
+  },
+  "torch.nn.NLLLoss": {
+   "can": "call",
+   "names": "ignore_index mean reduction weight"
+  },
+  "torch.nn.NLLLoss2d": {
+   "can": "call",
+   "names": "ignore_index mean reduction weight"
+  },
+  "torch.nn.PReLU": {
+   "can": "call",
+   "names": "device dtype init num_parameters reset_parameters weight"
+  },
+  "torch.nn.PairwiseDistance": {
+   "can": "call",
+   "names": "eps keepdim norm"
+  },
+  "torch.nn.ParameterDict": {
+   "can": "call index len loop",
+   "names": "Parameter Tensor clear copy fromkeys get items keys pop popitem setdefault update values x"
+  },
+  "torch.nn.ParameterList": {
+   "can": "call index len loop",
+   "names": "Parameter Tensor append extend x"
+  },
+  "torch.nn.PixelShuffle": {
+   "can": "call",
+   "names": "upscale_factor"
+  },
+  "torch.nn.PixelUnshuffle": {
+   "can": "call",
+   "names": "downscale_factor"
+  },
+  "torch.nn.PoissonNLLLoss": {
+   "can": "call",
+   "names": "eps full log_input mean reduction"
+  },
+  "torch.nn.RMSNorm": {
+   "can": "call",
+   "names": "device dtype elementwise_affine eps normalized_shape reset_parameters weight"
+  },
+  "torch.nn.RNN": {
+   "can": "call",
+   "names": "GRU LSTM RNN_RELU RNN_TANH all_weights batch_first bias bidirectional check_forward_args check_hidden_size check_input device dropout dtype flatten_parameters get_expected_hidden_size hidden_size input_size mode nonlinearity num_layers permute_hidden proj_size relu reset_parameters tanh"
+  },
+  "torch.nn.RNNBase": {
+   "can": "call",
+   "names": "GRU LSTM RNN_RELU RNN_TANH all_weights batch_first bias bidirectional check_forward_args check_hidden_size check_input device dropout dtype flatten_parameters get_expected_hidden_size hidden_size input_size mode num_layers permute_hidden proj_size reset_parameters"
+  },
+  "torch.nn.RNNCell": {
+   "can": "call",
+   "names": "bias bias_hh bias_ih device dtype hidden_size input_size nonlinearity relu reset_parameters tanh weight_hh weight_ih"
+  },
+  "torch.nn.RNNCellBase": {
+   "can": "call",
+   "names": "bias bias_hh bias_ih device dtype hidden_size input_size nonlinearity reset_parameters tanh weight_hh weight_ih"
+  },
+  "torch.nn.RReLU": {
+   "can": "call",
+   "names": "inplace lower upper"
+  },
+  "torch.nn.ReLU": {
+   "can": "call",
+   "names": "inplace"
+  },
+  "torch.nn.ReLU6": {
+   "can": "call",
+   "names": "inplace max_val min_val"
+  },
+  "torch.nn.ReflectionPad1d": {
+   "can": "call",
+   "names": "padding reflect"
+  },
+  "torch.nn.ReflectionPad2d": {
+   "can": "call",
+   "names": "padding reflect"
+  },
+  "torch.nn.ReflectionPad3d": {
+   "can": "call",
+   "names": "padding reflect"
+  },
+  "torch.nn.ReplicationPad1d": {
+   "can": "call",
+   "names": "padding replicate"
+  },
+  "torch.nn.ReplicationPad2d": {
+   "can": "call",
+   "names": "padding replicate"
+  },
+  "torch.nn.ReplicationPad3d": {
+   "can": "call",
+   "names": "padding replicate"
+  },
+  "torch.nn.SELU": {
+   "can": "call",
+   "names": "inplace"
+  },
+  "torch.nn.Sequential": {
+   "can": "call index len loop",
+   "names": "append extend insert pop"
+  },
+  "torch.nn.SiLU": {
+   "can": "call",
+   "names": "inplace"
+  },
+  "torch.nn.Sigmoid": {
+   "can": "call",
+   "names": ""
+  },
+  "torch.nn.SmoothL1Loss": {
+   "can": "call",
+   "names": "beta mean reduction"
+  },
+  "torch.nn.SoftMarginLoss": {
+   "can": "call",
+   "names": "mean reduction"
+  },
+  "torch.nn.Softmax": {
+   "can": "call",
+   "names": "dim"
+  },
+  "torch.nn.Softmax2d": {
+   "can": "call",
+   "names": ""
+  },
+  "torch.nn.Softmin": {
+   "can": "call",
+   "names": "dim"
+  },
+  "torch.nn.Softplus": {
+   "can": "call",
+   "names": "beta threshold"
+  },
+  "torch.nn.Softshrink": {
+   "can": "call",
+   "names": "lambd"
+  },
+  "torch.nn.Softsign": {
+   "can": "call",
+   "names": ""
+  },
+  "torch.nn.SyncBatchNorm": {
+   "can": "call",
+   "names": "affine bias convert_sync_batchnorm device dtype eps hpu meta momentum num_batches_tracked num_features process_group qconfig reset_parameters reset_running_stats running_mean running_var track_running_stats version weight"
+  },
+  "torch.nn.Tanh": {
+   "can": "call",
+   "names": ""
+  },
+  "torch.nn.Tanhshrink": {
+   "can": "call",
+   "names": ""
+  },
+  "torch.nn.Threshold": {
+   "can": "call",
+   "names": "inplace threshold value"
+  },
+  "torch.nn.Transformer": {
+   "can": "call",
+   "names": "batch_first d_model decoder device dtype encoder generate_square_subsequent_mask nhead"
+  },
+  "torch.nn.TransformerDecoder": {
+   "can": "call",
+   "names": "TransformerDecoderLayer layers norm num_layers"
+  },
+  "torch.nn.TransformerDecoderLayer": {
+   "can": "call",
+   "names": "activation device dropout dropout1 dropout2 dropout3 dtype linear1 linear2 multihead_attn norm1 norm2 norm3 norm_first self_attn"
+  },
+  "torch.nn.TransformerEncoder": {
+   "can": "call",
+   "names": "TransformerEncoderLayer enable_nested_tensor encoder_layer layers mask mask_check norm num_layers src_key_padding_mask use_nested_tensor"
+  },
+  "torch.nn.TransformerEncoderLayer": {
+   "can": "call",
+   "names": "activation activation_relu_or_gelu device dropout dropout1 dropout2 dtype linear1 linear2 norm1 norm2 norm_first self_attn src_key_padding_mask src_mask"
+  },
+  "torch.nn.TripletMarginLoss": {
+   "can": "call",
+   "names": "eps margin mean p reduction swap"
+  },
+  "torch.nn.TripletMarginWithDistanceLoss": {
+   "can": "call",
+   "names": "distance_function margin mean reduction swap"
+  },
+  "torch.nn.Unflatten": {
+   "can": "call",
+   "names": "dim unflattened_size"
+  },
+  "torch.nn.Unfold": {
+   "can": "call",
+   "names": "dilation kernel_size padding stride"
+  },
+  "torch.nn.Upsample": {
+   "can": "call",
+   "names": "align_corners mode name nearest recompute_scale_factor scale_factor size"
+  },
+  "torch.nn.UpsamplingBilinear2d": {
+   "can": "call",
+   "names": "align_corners bilinear mode name nearest recompute_scale_factor scale_factor size"
+  },
+  "torch.nn.UpsamplingNearest2d": {
+   "can": "call",
+   "names": "align_corners mode name nearest recompute_scale_factor scale_factor size"
+  },
+  "torch.nn.ZeroPad1d": {
+   "can": "call",
+   "names": "constant padding value"
+  },
+  "torch.nn.ZeroPad2d": {
+   "can": "call",
+   "names": "constant padding value"
+  },
+  "torch.nn.ZeroPad3d": {
+   "can": "call",
+   "names": "constant padding value"
+  }
+ },
+ "objects": {
+  "torch.Generator": {
+   "can": "",
+   "names": "clone_state device get_offset get_state graphsafe_get_state graphsafe_set_state initial_seed manual_seed philox_state seed set_offset set_state"
+  },
+  "torch.device": {
+   "can": "",
+   "names": "index type"
+  },
+  "torch.optim.ASGD": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group alpha ax capturable defaults differentiable eta foreach fused grad hooked lambd load_state_dict lr maximize mu param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step t0 weight_decay zero_grad"
+  },
+  "torch.optim.Adadelta": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook acc_delta add_param_group capturable defaults differentiable eps foreach fused grad hooked load_state_dict lr maximize param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook rho square_avg state state_dict step weight_decay zero_grad"
+  },
+  "torch.optim.Adafactor": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group capturable defaults differentiable foreach fused grad hooked load_state_dict param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step zero_grad"
+  },
+  "torch.optim.Adagrad": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group capturable defaults differentiable eps foreach found_inf fused grad grad_scale hooked initial_accumulator_value load_state_dict lr lr_decay maximize param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook share_memory state state_dict step sum weight_decay zero_grad"
+  },
+  "torch.optim.Adam": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group amsgrad betas capturable cpu decoupled_weight_decay defaults differentiable eps exp_avg exp_avg_sq foreach found_inf fused grad grad_scale hooked load_state_dict lr max_exp_avg_sq maximize param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step weight_decay zero_grad"
+  },
+  "torch.optim.AdamW": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group amsgrad betas capturable cpu decoupled_weight_decay defaults differentiable eps exp_avg exp_avg_sq foreach found_inf fused grad grad_scale hooked load_state_dict lr max_exp_avg_sq maximize param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step weight_decay zero_grad"
+  },
+  "torch.optim.Adamax": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group betas capturable defaults differentiable eps exp_avg exp_inf foreach fused grad hooked load_state_dict lr maximize param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step weight_decay zero_grad"
+  },
+  "torch.optim.LBFGS": {
+   "can": "",
+   "names": "H_diag Optimizer OptimizerPostHook OptimizerPreHook add_param_group al capturable d defaults differentiable foreach func_evals fused grad history_size hooked line_search_fn load_state_dict lr max_eval max_iter maximize n_iter old_dirs old_stps param_groups param_names params prev_flat_grad prev_loss profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook ro state state_dict step strong_wolfe t tolerance_change tolerance_grad zero_grad"
+  },
+  "torch.optim.Muon": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group capturable defaults differentiable foreach fused grad hooked load_state_dict param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step zero_grad"
+  },
+  "torch.optim.NAdam": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group betas capturable decoupled_weight_decay defaults differentiable eps exp_avg exp_avg_sq foreach fused grad hooked load_state_dict lr maximize momentum_decay mu_product param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step weight_decay zero_grad"
+  },
+  "torch.optim.Optimizer": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group capturable defaults differentiable foreach fused grad hooked load_state_dict param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step zero_grad"
+  },
+  "torch.optim.RAdam": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group betas capturable decoupled_weight_decay defaults differentiable eps exp_avg exp_avg_sq foreach fused grad hooked load_state_dict lr maximize param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step weight_decay zero_grad"
+  },
+  "torch.optim.RMSprop": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group alpha capturable centered defaults differentiable eps foreach fused grad grad_avg hooked load_state_dict lr maximize momentum momentum_buffer param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook square_avg state state_dict step weight_decay zero_grad"
+  },
+  "torch.optim.Rprop": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group capturable defaults differentiable etas foreach fused grad hooked load_state_dict lr maximize param_groups param_names params prev profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step step_size step_sizes zero_grad"
+  },
+  "torch.optim.SGD": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group capturable dampening defaults differentiable foreach found_inf fused grad grad_scale hooked load_state_dict lr maximize momentum momentum_buffer nesterov param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step weight_decay zero_grad"
+  },
+  "torch.optim.SparseAdam": {
+   "can": "",
+   "names": "Optimizer OptimizerPostHook OptimizerPreHook add_param_group betas capturable defaults differentiable eps exp_avg exp_avg_sq foreach fused grad hooked load_state_dict lr maximize param_groups param_names params profile_hook_step register_load_state_dict_post_hook register_load_state_dict_pre_hook register_state_dict_post_hook register_state_dict_pre_hook register_step_post_hook register_step_pre_hook state state_dict step zero_grad"
+  },
+  "torch.utils.data.ConcatDataset": {
+   "can": "index len",
+   "names": "cummulative_sizes cumsum cumulative_sizes datasets"
+  },
+  "torch.utils.data.DataLoader": {
+   "can": "len loop",
+   "names": "batch_sampler batch_size check_worker_number_rationality collate_fn dataset drop_last generator in_order multiprocessing_context num_workers persistent_workers pin_memory pin_memory_device prefetch_factor sampler sched_getaffinity timeout worker_init_fn"
+  },
+  "torch.utils.data.Subset": {
+   "can": "index len",
+   "names": "dataset indices"
+  },
+  "torch.utils.data.TensorDataset": {
+   "can": "index len",
+   "names": "tensors"
+  }
+ },
+ "versions": {
+  "math": "3.12",
+  "numpy": "2.5",
+  "torch": "2.16"
+ }
+}

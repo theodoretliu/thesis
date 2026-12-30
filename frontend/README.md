@@ -190,6 +190,13 @@ arguments, and the batches of a `DataLoader` over a `TensorDataset` are known: s
 shapes: see [docs/56](../docs/56-dataset-classes.md). A function without annotations, like `train(model, loader)`,
 is checked where the top level calls it: see [docs/57](../docs/57-followed-calls.md).
 
+## Kinds of things
+
+Before a file is translated, `kinds.py` goes through all of it, also what isn't annotated. It finds uses that
+can't work for what a name holds, like `view` of an `nn.Linear`, and names that PyTorch doesn't have, like
+`torch.view`. Those are always errors. The names are in `stubs/names.json`, which `scripts/names.py` writes from the
+installed PyTorch and NumPy. See [docs/62-kinds.md](../docs/62-kinds.md).
+
 ## Optional parameters
 
 An `Optional[T]` parameter (or `Union[T, None]`, `T | None`) is `None` or a `T` at each call, and the

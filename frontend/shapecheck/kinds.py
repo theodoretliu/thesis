@@ -1,0 +1,1191 @@
+"""What kind of thing each name holds, and uses of it that can't work.
+
+    net = nn.Linear(3, 4)
+    net.view(5, 10)      # a Linear has no view
+    torch.view(x, 5, 10) # and neither does torch
+    n = x.item()
+    n.sum()              # nor does a number
+
+The checker's types are the shapes of arrays, so to it these are only code that isn't
+supported. This goes through a file by itself, before it's translated. It keeps the
+kind of each name: a module, a function, a class, a network, a number, a string, an
+array, or an object like an optimizer. Wherever a kind isn't certain it's None, of
+which nothing is said.
+
+A function is gone through by itself, with the kinds that its annotations give, and
+again for each call, with the kinds of the arguments. What's in an `if` in a function
+that's called may not run for that call, so nothing is said of it then.
+
+Which names PyTorch and NumPy have is in stubs/names.json (see scripts/names.py)."""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import json
+from collections import Counter
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from functools import lru_cache, reduce
+from pathlib import Path
+from typing import Any
+
+from .signatures import last_name as last
+
+MODULE, FUNCTION, CLASS, NETWORK = "module", "function", "class", "network"
+NUMBER, STRING, ARRAY, SHAPE, OBJECT = "number", "string", "array", "shape", "object"
+TUPLE, LIST, NONE = "tuple", "list", "None"
+SELF = "self"  # a method's own object, which may be of a subclass
+
+MAX_DEPTH = 8  # calls within calls
+MAX_CALLS = 400  # that are followed in a file
+
+LIBRARIES = {"torch": "PyTorch", "numpy": "NumPy", "math": "Python", "time": "Python"}
+OPERATORS = {
+    ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.FloorDiv: "//", ast.Mod: "%",
+    ast.Pow: "**", ast.MatMult: "@",
+}  # fmt: skip
+# what gives a number, whatever it's called on
+COUNTS = {"item", "dim", "ndimension", "numel", "nelement"}
+# what gives something else than an array in some calls
+TAKES_LISTS = {"tensor", "as_tensor", "asarray"}
+VARIES = {"where", "nonzero", "unique", "unique_consecutive", "size", "tolist"}
+ARRAY_VALUES = {
+    **dict.fromkeys(["T", "H", "mT", "mH", "data", "real", "imag"], ARRAY),
+    **dict.fromkeys(["ndim", "itemsize", "nbytes", "is_leaf", "requires_grad"], NUMBER),
+    "shape": SHAPE,
+}
+# calls that say what kind their argument is
+ASKS = {"isinstance", "issubclass", "hasattr", "callable", "type", "is_tensor", "getattr"}
+# decorators that leave a function as it is
+PLAIN = {"no_grad", "inference_mode", "enable_grad", "jaxtyped", "typechecked", "staticmethod"}
+JAXTYPING = {
+    "Float", "Int", "Bool", "Shaped", "Num", "Inexact", "Integer", "UInt", "Real", "Complex",
+    "Float16", "Float32", "Float64", "BFloat16", "Int8", "Int16", "Int32", "Int64", "UInt8",
+}  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Kind:
+    tag: str
+    name: str = ""  # e.g. torch.nn.Linear, or the name of a class or function of the file
+    node: Any = None  # the definition, for one of the file's
+    # a DataLoader's dataset, the kinds of a tuple's items, or a constant's value
+    of: Any = None
+
+    def said(self) -> str:
+        short = self.name.rpartition(".")[2]
+        article = "an" if short[:1] in "AEIO" else "a"
+        return {
+            MODULE: "a Python module",
+            FUNCTION: "a function",
+            CLASS: "a class",
+            NETWORK: f"{article} `{short}`",
+            OBJECT: f"{article} `{short}`",
+            NUMBER: "a number",
+            STRING: "a string",
+            ARRAY: "an array",
+            SHAPE: "a shape",
+            TUPLE: "a tuple",
+            LIST: "a list",
+            NONE: "None",
+        }[self.tag]
+
+
+def join(a: Kind | None, b: Kind | None) -> Kind | None:
+    """What's either of two kinds."""
+    if a == b:
+        return a
+    same = a is not None and b is not None and a.tag == b.tag and a.tag in (NUMBER, STRING)
+    return Kind(a.tag) if same else None
+
+
+Env = dict  # dict[str, Kind | None], for Python 3.9
+
+
+class Names:
+    """names.json"""
+
+    def __init__(self, path: Path) -> None:
+        data = json.loads(path.read_text())
+        self.versions = data["versions"]
+        self.modules = {
+            m: {n: kind for kind, names in kinds.items() for n in names.split()}
+            for m, kinds in data["modules"].items()
+        }
+        self.methods = set(data["array"]["method"].split())
+        self.array = self.methods | set(data["array"]["value"].split())
+        self.network = set(data["network"].split())
+        self.networks = {q: set(d["names"].split()) for q, d in data["networks"].items()}
+        self.objects = {q: set(d["names"].split()) for q, d in data["objects"].items()}
+        self.can = {
+            q: set(d["can"].split()) for q, d in {**data["networks"], **data["objects"]}.items()
+        }
+        self.shared = {*self.network, *dir(object)}
+
+
+@lru_cache(maxsize=1)
+def names() -> Names:
+    return Names(Path(__file__).resolve().parent.parent / "stubs" / "names.json")
+
+
+@dataclass(frozen=True)
+class Misuse:
+    line: int
+    function: str | None  # None at the top level
+    message: str
+
+
+def find(tree: ast.Module, stubs: Any) -> list[Misuse]:
+    """The uses that can't work, the first of each line."""
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names):
+            return []  # any name may be something else
+    return Flow(tree, names(), stubs).run()
+
+
+class Flow:
+    def __init__(self, tree: ast.Module, names: Names, stubs: Any) -> None:
+        self.tree = tree
+        self.names = names
+        self.stubs = stubs
+        self.found: dict[int, Misuse] = {}
+        self.quiet = 0
+        self.function: str | None = None
+        self.called: list[int] = []  # the lines of the calls that are being followed
+        self.failed: list[bool] = []  # and whether each has stopped at an error
+        self.loops = 0  # those that this is in
+        self.following: list[ast.AST] = []
+        self.results: dict[Any, Kind | None] = {}
+        self.top: Env = {}
+        self.bound = Counter(bindings(tree.body))
+        self.classes = {s.name: s for s in tree.body if isinstance(s, ast.ClassDef)}
+        nodes = list(ast.walk(tree))
+        self.shared = {x for n in nodes if isinstance(n, ast.Global) for x in n.names}
+        stored = [n.attr for n in nodes if isinstance(n, ast.Attribute) and not is_load(n)]
+        self.stored = Counter(stored)
+        # an attribute may be set, or asked for, by its name
+        self.named = {
+            a.value
+            for n in nodes
+            if isinstance(n, ast.Call)
+            for a in n.args
+            if isinstance(a, ast.Constant) and isinstance(a.value, str)
+        }
+        self.sets_any = any(
+            isinstance(n, ast.Call)
+            and last(n.func) == "setattr"
+            and not (len(n.args) > 1 and isinstance(n.args[1], ast.Constant))
+            for n in nodes
+        )
+        self.asks_version = any(
+            isinstance(n, ast.Attribute) and n.attr == "__version__" for n in nodes
+        )
+        self.attributes: dict[tuple[str, str], Kind | None] = {}
+
+    def run(self) -> list[Misuse]:
+        self.quiet = 1
+        self.block(self.tree.body, self.top)
+        self.quiet = 0
+        # a function may run at any time, so it's sure only of names that are
+        # bound once
+        # bound once, and not to a None that another file may replace
+        self.top = {
+            x: k if self.bound[x] == 1 and k != Kind(NONE) else None for x, k in self.top.items()
+        }
+        for s in self.tree.body:
+            if isinstance(s, FUNCTIONS):
+                self.alone(s, None)
+            elif isinstance(s, ast.ClassDef):
+                for m in s.body:
+                    if isinstance(m, FUNCTIONS):
+                        self.alone(m, s)
+        self.results.clear()
+        self.top = {}
+        self.block(self.tree.body, self.top)
+        return [self.found[line] for line in sorted(self.found)]
+
+    # ---- what's reported ----
+
+    def wrong(self, e: ast.AST, message: str) -> None:
+        if self.quiet or True in self.failed:
+            return
+        if self.called:
+            self.failed = [True] * len(self.failed)
+            message += f" (`{self.function}` is called on line {self.called[-1]})"
+        self.found.setdefault(e.lineno, Misuse(e.lineno, self.function, message))
+
+    # ---- functions ----
+
+    def alone(self, f: ast.FunctionDef, cls: ast.ClassDef | None) -> None:
+        env: Env = dict.fromkeys(bindings(f.body))
+        for a in parameters(f):
+            env[a.arg] = self.annotated(a.annotation)
+        first = f.args.args[0].arg if f.args.args else None
+        if cls is not None and first is not None and "staticmethod" not in decorators(f):
+            env[first] = None if "classmethod" in decorators(f) else Kind(SELF, cls.name, cls)
+        outer, self.function = self.function, f"{cls.name}.{f.name}" if cls else f.name
+        self.block(f.body, env)
+        self.function = outer
+
+    def annotated(self, a: ast.expr | None) -> Kind | None:
+        """What a parameter or result is, by its annotation."""
+        if isinstance(a, ast.Constant) and isinstance(a.value, str):
+            try:
+                a = ast.parse(a.value, mode="eval").body
+            except SyntaxError:
+                return None
+        if isinstance(a, ast.Subscript) and last(a.value) in JAXTYPING:
+            of = a.slice.elts[0] if isinstance(a.slice, ast.Tuple) and a.slice.elts else None
+            return Kind(ARRAY) if of is not None and last(of) == "Tensor" else None
+        if isinstance(a, ast.Name) and a.id in ("int", "float"):
+            return Kind(NUMBER)
+        return None
+
+    def follow(self, f: ast.FunctionDef, own: Kind | None, call: ast.Call, env: Env) -> Kind | None:
+        """What a call of one of the file's functions gives, after going
+        through it with the kinds of the arguments."""
+        returns = self.annotated(f.returns)
+        if (
+            isinstance(f, ast.AsyncFunctionDef)
+            or not decorators(f) <= PLAIN
+            or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in ast.walk(f))
+        ):
+            return None
+        given: Env = dict.fromkeys(bindings(f.body))
+        params = parameters(f)
+        given.update((a.arg, None) for a in params)
+        names = [a.arg for a in [*f.args.posonlyargs, *f.args.args]]
+        if own is not None and "staticmethod" not in decorators(f):
+            if not names:
+                return returns
+            given[names.pop(0)] = own
+        starred = any(isinstance(a, ast.Starred) for a in call.args)
+        starred = starred or any(k.arg is None for k in call.keywords)
+        if not starred and (own is None or own.tag != SELF):
+            why = miscounted(f, names, call)
+            if why is not None:
+                self.wrong(call, f"{show(call)}: {why}")
+                return returns
+        if not starred:
+            hints = {a.arg: a.annotation for a in params}
+            values = [*zip(names, call.args), *((k.arg, k.value) for k in call.keywords)]
+            for x, value in values:
+                if x not in hints or x in (star(f.args.vararg), star(f.args.kwarg)):
+                    continue
+                given[x] = self.quietly(value, env)
+                hint = self.annotated(hints[x])
+                if hint is not None and hint.tag == ARRAY and is_never_array(given[x]):
+                    self.wrong(
+                        value,
+                        f"`{f.name}` takes an array for `{x}`, and {show(value)} is "
+                        f"{given[x].said()}",
+                    )
+                    given[x] = hint
+                given[x] = given[x] or hint
+            for x, default in defaults(f):
+                if x not in [y for y, _ in values] and isinstance(default, ast.Constant):
+                    given[x] = self.quietly(default, {})
+        key = (f, own, tuple(sorted((x, k) for x, k in given.items() if k is not None and x)),
+               bool(self.quiet))  # fmt: skip
+        try:
+            if key in self.results:
+                return returns or self.results[key]
+        except TypeError:
+            return returns
+        if f in self.following or len(self.following) >= MAX_DEPTH or len(self.results) > MAX_CALLS:
+            return returns
+        self.results[key] = None
+        outer, self.function = (
+            self.function,
+            (f"{own.name.rpartition('.')[2]}.{f.name}" if own is not None else f.name),
+        )
+        self.following.append(f)
+        self.called.append(call.lineno)
+        self.failed.append(False)
+        gives: list[Kind | None] = []
+        try:
+            ends = self.block(f.body, given, gives)
+        finally:
+            self.called.pop()
+            self.failed.pop()
+            self.following.pop()
+            self.function = outer
+        if own is not None and own.tag == SELF:
+            return returns  # a subclass's may give something else
+        if not ends:
+            gives.append(None if is_empty(f) else Kind(NONE))
+        if gives:
+            self.results[key] = reduce(join, gives)
+        return returns or self.results[key]
+
+    # ---- statements ----
+
+    def block(self, stmts: list[ast.stmt], env: Env, gives: list | None = None) -> bool:
+        """Goes through statements, and says whether they always leave: after
+        that, nothing runs."""
+        for i, s in enumerate(stmts):
+            taken = self.decided(s.test, env) if isinstance(s, ast.If) else None
+            if taken is not None:
+                self.kind(s.test, env)
+                if self.block(s.body if taken else s.orelse, env, gives):
+                    return True
+                continue
+            if self.statement(s, env, gives):
+                return True
+            if self.called and isinstance(s, ast.If) and leaves(s):
+                # what's after it may not run for this call
+                self.quiet += 1
+                try:
+                    return self.block(stmts[i + 1 :], env, gives)
+                finally:
+                    self.quiet -= 1
+        return False
+
+    def statement(self, s: ast.stmt, env: Env, gives: list | None) -> bool:
+        if isinstance(s, ast.Expr):
+            self.kind(s.value, env)
+        elif isinstance(s, ast.Assign):
+            value = self.kind(s.value, env)
+            for t in s.targets:
+                self.assign(t, value, s.value, env)
+        elif isinstance(s, ast.AnnAssign):
+            value = None if s.value is None else self.kind(s.value, env)
+            self.assign(s.target, value, s.value, env)
+        elif isinstance(s, ast.AugAssign):
+            value = self.operator(s, s.op, s.target, s.value, env)
+            self.assign(s.target, value, None, env)
+        elif isinstance(s, ast.Return):
+            value = Kind(NONE) if s.value is None else self.kind(s.value, env)
+            if gives is not None:
+                gives.append(value)
+            return True
+        elif isinstance(s, (ast.Raise, ast.Break, ast.Continue)):
+            return True
+        elif isinstance(s, ast.Assert):
+            self.kind(s.test, env)
+            self.asked(s.test, env)
+        elif isinstance(s, ast.If):
+            return self.branches(s, env, gives)
+        elif isinstance(s, (ast.For, ast.While, ast.AsyncFor)):
+            self.loop(s, env, gives)
+        elif isinstance(s, (ast.With, ast.AsyncWith)):
+            catches = False
+            for item in s.items:
+                self.kind(item.context_expr, env)
+                name = last(getattr(item.context_expr, "func", item.context_expr)) or ""
+                catches |= "raises" in name.lower() or name == "suppress"
+                if item.optional_vars is not None:
+                    self.assign(item.optional_vars, None, None, env)
+            if not catches:
+                return self.block(s.body, env, gives)
+            self.unsure(s.body, env, gives)
+        elif isinstance(s, (ast.Import, ast.ImportFrom)):
+            self.imported(s, env)
+        elif isinstance(s, FUNCTIONS):
+            here = s in self.tree.body and not decorators(s) - PLAIN
+            env[s.name] = Kind(FUNCTION, s.name, s) if here else None
+        elif isinstance(s, ast.ClassDef):
+            env[s.name] = Kind(CLASS, s.name, s) if self.classes.get(s.name) is s else None
+        elif not isinstance(s, (ast.Pass, ast.Global, ast.Nonlocal)):
+            # try, match, del
+            self.unsure([s], env, gives)
+        return False
+
+    def unsure(self, stmts: list[ast.stmt], env: Env, gives: list | None) -> None:
+        """Statements that may stop anywhere."""
+        if gives is not None and any(isinstance(n, ast.Return) for s in stmts for n in ast.walk(s)):
+            gives.append(None)
+        env.update(dict.fromkeys(bindings(stmts)))
+
+    def decided(self, test: ast.expr, env: Env) -> bool | None:
+        """Whether a test holds for the call that's followed, if the kinds and
+        values of its arguments say."""
+        if not self.called:
+            return None
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            of = self.decided(test.operand, env)
+            return None if of is None else not of
+        if isinstance(test, ast.BoolOp):
+            parts = [self.decided(x, env) for x in test.values]
+            stops = isinstance(test.op, ast.Or)
+            if stops in parts and None not in parts[: parts.index(stops)]:
+                return stops
+            return None if None in parts else not stops
+        if isinstance(test, ast.Compare) and len(test.ops) == 1:
+            a, b = (self.quietly(x, env) for x in (test.left, test.comparators[0]))
+            op = test.ops[0]
+            if a is None or b is None:
+                return None
+            if isinstance(op, (ast.Is, ast.IsNot)) and b.tag == NONE:
+                return (a.tag == NONE) == isinstance(op, ast.Is)
+            known = {a.tag, b.tag} <= {NUMBER, STRING} and None not in (a.of, b.of)
+            if known and isinstance(op, (ast.Eq, ast.NotEq)):
+                return (a.of == b.of) == isinstance(op, ast.Eq)
+            return None
+        k = self.quietly(test, env) if isinstance(test, (ast.Name, ast.Constant)) else None
+        if k is not None and k.tag == NONE:
+            return False
+        return (
+            bool(k.of) if k is not None and k.tag in (NUMBER, STRING) and k.of is not None else None
+        )
+
+    def branches(self, s: ast.If, env: Env, gives: list | None) -> bool:
+        self.kind(s.test, env)
+        self.asked(s.test, env)
+        if ast.unparse(s.test) in ("TYPE_CHECKING", "typing.TYPE_CHECKING"):
+            return self.block(s.body, env, gives)
+        one, other = dict(env), dict(env)
+        self.quiet += bool(self.called)
+        try:
+            ends = self.block(s.body, one, gives)
+            ends_other = self.block(s.orelse, other, gives)
+        finally:
+            self.quiet -= bool(self.called)
+        for x in {*one, *other}:
+            a, b = one.get(x), other.get(x)
+            env[x] = b if ends else a if ends_other else join(a, b)
+        return ends and ends_other
+
+    def loop(self, s: ast.For | ast.While, env: Env, gives: list | None) -> None:
+        item, target, more = None, None, isinstance(s, ast.While)
+        if isinstance(s, ast.While):
+            self.kind(s.test, env)
+        else:
+            item, target = self.item(s.iter, self.kind(s.iter, env)), s.target
+
+        def once(inside: Env, gives: list | None) -> Env:
+            if target is None:
+                self.asked(s.test, inside)
+            else:
+                self.each(target, s.iter, item, inside)
+            self.block(s.body, inside, gives)
+            return inside
+
+        # a `break` or `continue` leaves with other values than the body's end
+        jumps = any(isinstance(n, (ast.Break, ast.Continue)) for n in ast.walk(s))
+        if jumps or self.loops > 3:
+            env.update(dict.fromkeys(bindings([s])))
+        # a while loop's body may not run for the call that's followed
+        self.quiet += bool(self.called) and more
+        self.loops += 1
+        try:
+            self.settle(bindings([s]), env, once)
+            after = once(dict(env), gives)
+        finally:
+            self.loops -= 1
+            self.quiet -= bool(self.called) and more
+        for x, k in after.items():
+            env[x] = join(env[x], k) if x in env and not jumps else env.get(x)
+        self.block(s.orelse, dict(env), gives)
+
+    def settle(self, names: list[str], env: Env, once: Callable) -> None:
+        """What's true of the names at the start of each time around a loop."""
+        for _ in range(4):
+            self.quiet += 1
+            try:
+                after = once(dict(env), [])
+            finally:
+                self.quiet -= 1
+            changed = [x for x in names if x in env and join(env[x], after.get(x)) != env[x]]
+            if not changed:
+                return
+            env.update((x, join(env[x], after.get(x))) for x in changed)
+        env.update(dict.fromkeys(names))
+
+    def item(self, e: ast.expr, over: Kind | None) -> Kind | None:
+        """What a loop over e, which is an `over`, gives each time."""
+        if over is None:
+            return None
+        if over.tag in (MODULE, FUNCTION, CLASS, NUMBER, NONE) or not self.can(over, "loop"):
+            if over.tag != CLASS or hasattr(builtins, over.name):  # a metaclass may
+                self.wrong(e, f"{show(e)} is {over.said()}, so it can't be looped over")
+            return None
+        return {ARRAY: Kind(ARRAY), SHAPE: Kind(NUMBER), STRING: Kind(STRING)}.get(over.tag)
+
+    def each(self, target: ast.expr, e: ast.expr, item: Kind | None, env: Env) -> None:
+        """Assigns a loop's target."""
+        self.assign(target, item, None, env)
+        f = e.func if isinstance(e, ast.Call) else None
+        called = self.quietly(f, env) if f is not None else None
+        if called == Kind(CLASS, "range"):
+            self.assign(target, Kind(NUMBER), None, env)
+        elif called == Kind(CLASS, "enumerate") and isinstance(target, ast.Tuple) and e.args:
+            if len(target.elts) == 2:
+                over = self.quiet_item(e.args[0], env)
+                self.each(target.elts[1], e.args[0], over, env)
+                self.assign(target.elts[0], Kind(NUMBER), None, env)
+        elif isinstance(target, ast.Tuple):
+            over = self.quietly(e, env)
+            if over is not None and over.tag == OBJECT and over.of is not None:
+                for t in target.elts:
+                    self.assign(t, Kind(ARRAY), None, env)
+
+    def quiet_item(self, e: ast.expr, env: Env) -> Kind | None:
+        self.quiet += 1
+        try:
+            return self.item(e, self.kind(e, env))
+        finally:
+            self.quiet -= 1
+
+    def assign(self, t: ast.expr, value: Kind | None, e: ast.expr | None, env: Env) -> None:
+        if isinstance(t, ast.Name):
+            env[t.id] = None if t.id in self.shared else value
+        elif isinstance(t, ast.Starred):
+            self.assign(t.value, None, None, env)
+        elif isinstance(t, (ast.Tuple, ast.List)):
+            parts: list[Kind | None] = [None] * len(t.elts)
+            if value is not None and value.tag == NONE:
+                self.wrong(
+                    t, f"{'this' if e is None else show(e)} is None, so it can't be unpacked"
+                )
+            elif value is not None and value.tag == TUPLE:
+                rest = any(isinstance(x, ast.Starred) for x in t.elts)
+                if len(value.of) == len(t.elts) and not rest:
+                    parts = list(value.of)
+                elif len(value.of) < len(t.elts) - rest or not rest:
+                    self.wrong(t, f"{len(t.elts)} names for a tuple of {len(value.of)}")
+            elif value is not None and value.tag in (SHAPE, ARRAY):
+                parts = [Kind(NUMBER if value.tag == SHAPE else ARRAY)] * len(t.elts)
+            elif isinstance(e, ast.List) and len(e.elts) == len(t.elts):
+                before = dict(env)
+                parts = [self.quietly(x, before) for x in e.elts]
+            for x, k in zip(t.elts, parts):
+                self.assign(x, k, None, env)
+        elif isinstance(t, (ast.Attribute, ast.Subscript)):
+            base = self.kind(t.value, env)
+            if isinstance(t, ast.Subscript):
+                self.kind(t.slice, env)
+                if base is not None and base.tag in (MODULE, FUNCTION, CLASS, NUMBER, STRING):
+                    self.wrong(t, f"{show(t.value)} is {base.said()}, so `[...] =` can't be used")
+
+    def asked(self, test: ast.expr, env: Env) -> None:
+        """Forgets what a test may be about: isinstance(x, nn.Module)."""
+        for n in ast.walk(test):
+            # `if x:` is asked of what may be None
+            about: list[ast.expr] = [n] if isinstance(n, ast.Name) else []
+            if isinstance(n, ast.Call) and last(n.func) in ASKS:
+                about = list(n.args)
+            elif isinstance(n, ast.Compare) and isinstance(n.ops[0], (ast.Is, ast.IsNot)):
+                about = [n.left, *n.comparators]
+            for x in about:
+                for y in ast.walk(x):
+                    k = env.get(y.id) if isinstance(y, ast.Name) else None
+                    if is_value(k) and (x is not n or k.tag == NONE):
+                        env[y.id] = None
+
+    def imported(self, s: ast.Import | ast.ImportFrom, env: Env) -> None:
+        for a in s.names:
+            x = a.asname or a.name.split(".")[0]
+            if isinstance(s, ast.Import):
+                env[x] = Kind(MODULE, a.name if a.asname else x)
+                continue
+            env[x] = None
+            if s.level == 0 and s.module in self.names.modules:
+                env[x] = self.of_library(s.module, a.name, s)
+            elif s.level == 0 and f"{s.module}.{a.name}" in self.names.modules:
+                env[x] = Kind(MODULE, f"{s.module}.{a.name}")
+
+    def of_library(self, module: str, x: str, e: ast.AST) -> Kind | None:
+        """What a module's name x is. There may be none."""
+        if x.startswith("_") or module not in self.names.modules:
+            return None
+        tag = self.names.modules[module].get(x)
+        q = f"{module}.{x}"
+        if tag is None:
+            root = module.split(".")[0]
+            if (
+                x in self.stored
+                or x in self.named
+                or self.asks_version
+                or q in self.stubs.functions
+            ):
+                return None
+            also = " (arrays have one)" if x in self.names.methods and root == "torch" else ""
+            library = (
+                f"{LIBRARIES[root]} {self.names.versions.get(root, self.names.versions['math'])}"
+            )
+            self.wrong(e, f"{library} has no `{q}`{also}")
+            return None
+        return None if tag == "value" else Kind(tag, q)
+
+    # ---- expressions ----
+
+    def quietly(self, e: ast.expr, env: Env) -> Kind | None:
+        """What e is, where what's wrong in it is reported elsewhere."""
+        self.quiet += 1
+        try:
+            return self.kind(e, env)
+        finally:
+            self.quiet -= 1
+
+    def kind(self, e: ast.expr, env: Env) -> Kind | None:
+        """What e is, after going through its parts."""
+        if isinstance(e, ast.Name):
+            return self.name(e.id, env)
+        if isinstance(e, ast.Constant):
+            if isinstance(e.value, (int, float)):
+                return Kind(NUMBER, of=e.value)
+            if e.value is None:
+                return Kind(NONE)
+            return Kind(STRING, of=e.value) if isinstance(e.value, str) else None
+        if isinstance(e, (ast.Tuple, ast.List)):
+            items = [self.kind(x, env) for x in e.elts]
+            if isinstance(e, ast.List):
+                return Kind(LIST)
+            starred = any(isinstance(x, ast.Starred) for x in e.elts)
+            return None if starred else Kind(TUPLE, of=tuple(items))
+        if isinstance(e, ast.Attribute):
+            return self.attribute(e, self.kind(e.value, env))
+        if isinstance(e, ast.Call):
+            return self.call(e, env)
+        if isinstance(e, ast.BinOp):
+            return self.operator(e, e.op, e.left, e.right, env)
+        if isinstance(e, ast.Subscript):
+            return self.subscript(e, env)
+        if isinstance(e, ast.UnaryOp):
+            of = self.kind(e.operand, env)
+            if isinstance(e.op, ast.Not):
+                return Kind(NUMBER)
+            return Kind(of.tag) if of is not None and of.tag in (NUMBER, ARRAY) else None
+        if isinstance(e, ast.Compare):
+            kinds = [self.kind(x, env) for x in [e.left, *e.comparators]]
+            if len(kinds) == 2 and not isinstance(e.ops[0], (ast.Is, ast.IsNot, ast.In, ast.NotIn)):
+                tags = {k.tag for k in kinds if k is not None}
+                if ARRAY in tags and None not in kinds and tags <= {ARRAY, NUMBER}:
+                    return Kind(ARRAY)
+                return Kind(NUMBER) if tags == {NUMBER} and None not in kinds else None
+            return None
+        if isinstance(e, ast.BoolOp):
+            inner = dict(env)
+            for x in e.values:
+                self.kind(x, inner)
+                self.asked(x, inner)
+                if self.called:
+                    break  # the others may not run
+            return None
+        if isinstance(e, ast.IfExp):
+            self.kind(e.test, env)
+            inner = dict(env)
+            self.asked(e.test, inner)
+            self.quiet += bool(self.called)
+            try:
+                a, b = self.kind(e.body, inner), self.kind(e.orelse, inner)
+            finally:
+                self.quiet -= bool(self.called)
+            return join(a, b)
+        if isinstance(e, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            self.comprehension(e, env)
+            return Kind(LIST) if isinstance(e, ast.ListComp) else None
+        if isinstance(e, ast.JoinedStr):
+            for x in e.values:
+                if isinstance(x, ast.FormattedValue):
+                    self.kind(x.value, env)
+            return Kind(STRING)
+        if isinstance(e, ast.NamedExpr):
+            value = self.kind(e.value, env)
+            self.assign(e.target, value, None, env)
+            return value
+        if not isinstance(e, ast.Lambda):
+            for x in ast.iter_child_nodes(e):
+                if isinstance(x, ast.expr):
+                    self.kind(x, env)
+        return None
+
+    def comprehension(self, e: ast.expr, env: Env) -> None:
+        inner = dict(env)
+        for g in e.generators:
+            item = self.item(g.iter, self.kind(g.iter, inner))
+            inner.update(dict.fromkeys(stores(g.target)))
+            self.each(g.target, g.iter, item, inner)
+            for test in g.ifs:
+                self.kind(test, inner)
+                self.asked(test, inner)
+        some = bool(self.called) and any(g.ifs for g in e.generators)
+        self.quiet += some
+        try:
+            for x in [e.key, e.value] if isinstance(e, ast.DictComp) else [e.elt]:
+                self.kind(x, inner)
+        finally:
+            self.quiet -= some
+
+    def name(self, x: str, env: Env) -> Kind | None:
+        if x in env:
+            return None if x in self.shared else env[x]
+        if x in self.top:
+            return None if x in self.shared else self.top[x]
+        if x in ("NotImplemented", "Ellipsis") or x in self.bound:
+            return None
+        of = getattr(builtins, x, None)
+        if isinstance(of, type):
+            return Kind(CLASS, x)
+        return Kind(FUNCTION, x) if callable(of) else None
+
+    def attribute(self, e: ast.Attribute, of: Kind | None) -> Kind | None:
+        x = e.attr
+        if of is None or x.startswith("_"):
+            return None
+        if of.tag == MODULE:
+            return self.of_library(of.name, x, e)
+        if of.tag in (NETWORK, SELF) and of.node is not None and x in self.stored:
+            return self.of_self(of, x)
+        if x in self.stored or x in self.named or self.sets_any:
+            return None
+        if of.tag == ARRAY:
+            if x not in self.names.array:
+                self.wrong(e, f"{show(e.value)} is an array, which has no `{x}`")
+                return None
+            if x in self.names.methods:
+                return Kind(FUNCTION, f"torch.Tensor.{x}")
+            tag = ARRAY_VALUES.get(x)
+            return None if tag is None else Kind(tag)
+        has = self.has(of)
+        if has is not None and x not in has:
+            also = ""
+            if of.tag != NUMBER and x in self.names.array:
+                also = " (arrays have one)"
+            self.wrong(e, f"{show(e.value)} is {of.said()}, which has no `{x}`{also}")
+        return None
+
+    def has(self, of: Kind) -> set[str] | None:
+        """The attributes of a kind of thing, if they're known."""
+        if of.tag == NUMBER:
+            return {*dir(int), *dir(float), "bit_count", "is_integer"}
+        if of.tag == STRING:
+            return set(dir(str))
+        if of.tag == SHAPE:
+            return {*dir(tuple), "numel"}
+        if of.tag in (TUPLE, LIST, NONE):
+            if of.name:
+                return None  # x.topk(k).indices
+            return set(dir({TUPLE: tuple, LIST: list, NONE: None}[of.tag]))
+        if of.tag == CLASS and isinstance(getattr(builtins, of.name, None), type):
+            return set(dir(getattr(builtins, of.name)))
+        if of.tag == FUNCTION and of.node is None and not of.name.startswith("numpy."):
+            return set(dir(len)) | set(dir(find)) | {"cache_clear", "cache_info", "register"}
+        if of.tag == OBJECT:
+            return self.names.objects.get(of.name)
+        if of.tag == NETWORK and of.node is None:
+            own = self.names.networks.get(of.name)
+            if own is None or "index" in self.names.can[of.name]:
+                return None  # a ModuleDict's items are attributes
+            return own | self.names.network
+        if of.tag == NETWORK:
+            chain = self.chain(of.node)
+            if chain is None:
+                return None
+            classes, base = chain
+            if "index" in self.names.can[base] or any(
+                "__getattr" in x for c in classes for x in bindings(c.body)
+            ):
+                return None
+            own = {x for c in classes for x in bindings(c.body)}
+            return own | self.names.networks[base] | self.names.network
+        return None
+
+    def chain(self, cls: ast.ClassDef) -> tuple[list[ast.ClassDef], str] | None:
+        """A class, those of the file that it's from, and the one of torch.nn
+        that they're from."""
+        out = [cls]
+        while len(out) < 10:
+            c = out[-1]
+            if len(c.bases) != 1 or c.keywords or c.decorator_list:
+                return None
+            base = self.quietly(c.bases[0], {})
+            if base is None or base.tag != CLASS:
+                return None
+            if base.node is None:
+                return (out, base.name) if base.name in self.names.networks else None
+            out.append(base.node)
+        return None
+
+    def of_self(self, of: Kind, x: str) -> Kind | None:
+        """What self.x is, if one statement of the file sets an x."""
+        if self.stored[x] != 1 or x in self.named or self.sets_any:
+            return None
+        key = (of.name, x)
+        if key not in self.attributes:
+            self.attributes[key] = None
+            for f in of.node.body:
+                for s in ast.walk(f) if isinstance(f, ast.FunctionDef) else ():
+                    if isinstance(s, ast.Assign) and any(
+                        isinstance(t, ast.Attribute) and t.attr == x and last(t.value) == "self"
+                        for t in s.targets
+                    ):
+                        unknown = dict.fromkeys(a.arg for a in parameters(f))
+                        found = self.quietly(
+                            s.value, {**dict.fromkeys(bindings(f.body)), **unknown}
+                        )
+                        if found is not None and found.tag in (NETWORK, NUMBER):
+                            self.attributes[key] = found
+        return self.attributes[key]
+
+    def can(self, k: Kind, use: str) -> bool:
+        """Whether a kind of thing can be called, indexed or looped over, or
+        has a length. Yes if it isn't known."""
+        if k.tag == NETWORK and k.node is not None:
+            chain = self.chain(k.node)
+            if chain is None:
+                return True
+            classes, base = chain
+            method = {"index": "__getitem__", "loop": "__iter__", "len": "__len__"}.get(use, "")
+            own = {x for c in classes for x in bindings(c.body)}
+            return method in own or use in self.names.can[base] or "__getitem__" in own
+        if k.tag in (NETWORK, OBJECT):
+            can = self.names.can.get(k.name)
+            return can is None or use in can or (use == "loop" and "index" in can)
+        return k.tag not in {
+            "call": {MODULE, NUMBER, STRING, ARRAY, SHAPE, TUPLE, LIST, NONE},
+            "index": {MODULE, FUNCTION, NUMBER, NONE},
+            "loop": {MODULE, FUNCTION, NUMBER, NONE},
+            "len": {MODULE, FUNCTION, NUMBER, CLASS, NONE},
+        }.get(use, set())
+
+    def subscript(self, e: ast.Subscript, env: Env) -> Kind | None:
+        of, index = self.kind(e.value, env), self.kind(e.slice, env)
+        if of is None:
+            return None
+        plain = of.tag == CLASS and isinstance(getattr(builtins, of.name, None), type)
+        if plain and not hasattr(getattr(builtins, of.name), "__class_getitem__"):
+            if of.name != "type":
+                self.wrong(e, f"{show(e.value)} is a class, so it can't be indexed")
+            return None
+        if not self.can(of, "index"):
+            self.wrong(e, f"{show(e.value)} is {of.said()}, so it can't be indexed")
+            return None
+        if of.tag == ARRAY:
+            for x in e.slice.elts if isinstance(e.slice, ast.Tuple) else [e.slice]:
+                parts = [x.lower, x.upper, x.step] if isinstance(x, ast.Slice) else [x]
+                for part in parts:
+                    k = None if part is None else self.quietly(part, env)
+                    if is_never_array(k) and k.tag not in (SHAPE, TUPLE, LIST, NONE):
+                        self.wrong(e, f"{show(part)} is {k.said()}, so it can't be an index")
+            return Kind(ARRAY)
+        if of.tag == SHAPE and not isinstance(e.slice, ast.Slice):
+            return Kind(NUMBER) if index is not None and index.tag == NUMBER else None
+        if of.tag in (STRING, LIST, TUPLE) and isinstance(e.slice, ast.Tuple):
+            self.wrong(e, f"{show(e.value)} is {of.said()}, so it has only one index")
+        if of.tag == TUPLE and isinstance(e.slice, ast.Constant) and type(e.slice.value) is int:
+            if e.slice.value < len(of.of):
+                return of.of[e.slice.value]
+        return Kind(of.tag) if of.tag in (SHAPE, STRING) else None
+
+    def operator(
+        self, e: ast.AST, op: ast.operator, left: ast.expr, right: ast.expr, env: Env
+    ) -> Kind | None:
+        a, b = self.kind(left, env), self.kind(right, env)
+        if a is None or b is None or type(op) not in OPERATORS:
+            return None
+        if STRING in (a.tag, b.tag) or SHAPE in (a.tag, b.tag):
+            return None
+        for x, k in ((left, a), (right, b)):
+            if k.tag == NONE and {a.tag, b.tag} <= {NONE, ARRAY, NUMBER}:
+                self.wrong(e, f"{show(x)} is None, so `{OPERATORS[type(op)]}` can't be used on it")
+                return None
+        if {a.tag, b.tag} & {TUPLE, LIST, NONE}:
+            return None
+        for x, k in ((left, a), (right, b)):
+            other = b if k is a else a
+            if k.tag in (MODULE, FUNCTION, CLASS) or (k.tag == NETWORK and k.node is None):
+                if k.tag == CLASS and not hasattr(builtins, k.name):
+                    continue
+                if other.tag in (SELF, OBJECT) or (other.tag in (CLASS, NETWORK) and other.node):
+                    continue  # it may say what the operator does
+                symbol = OPERATORS[type(op)] + ("=" if isinstance(e, ast.AugAssign) else "")
+                self.wrong(e, f"{show(x)} is {k.said()}, so `{symbol}` can't be used on it")
+                return None
+        if {a.tag, b.tag} <= {ARRAY, NUMBER}:
+            return Kind(ARRAY if ARRAY in (a.tag, b.tag) else NUMBER)
+        return None
+
+    # ---- calls ----
+
+    def call(self, e: ast.Call, env: Env) -> Kind | None:
+        f = self.kind(e.func, env)
+        values = [a.value if isinstance(a, ast.Starred) else a for a in e.args]
+        given = [self.kind(a, env) for a in values]
+        for k in e.keywords:
+            self.kind(k.value, env)
+        if f is None:
+            return self.of_method(e, env)
+        if not self.can(f, "call"):
+            self.wrong(e, f"{show(e.func)} is {f.said()}, so it can't be called")
+            return None
+        starred = any(isinstance(a, ast.Starred) for a in e.args)
+        if f.tag == FUNCTION and f.node is not None:
+            return self.follow(f.node, None, e, env)
+        if f.tag in (NETWORK, SELF):
+            return self.run_network(f, e, env)
+        if f.tag == CLASS:
+            return self.made(f, e, given, starred, env)
+        if f.tag != FUNCTION:
+            return None
+        if f.name in ("len", "sum", "max", "min") and len(given) == 1 and given[0] is not None:
+            use = "len" if f.name == "len" else "loop"
+            if not starred and given[0].tag != CLASS and not self.can(given[0], use):
+                what = "has no length" if use == "len" else "can't be looped over"
+                self.wrong(e, f"{show(e.args[0])} is {given[0].said()}, which {what}")
+                return None
+            return Kind(NUMBER) if use == "len" else None
+        return self.library_call(f.name, e, env)
+
+    def of_method(self, e: ast.Call, env: Env) -> Kind | None:
+        """A call of a method of one of the file's networks."""
+        if not isinstance(e.func, ast.Attribute):
+            return None
+        own = self.quietly(e.func.value, env)
+        if own is None or own.tag not in (NETWORK, SELF) or own.node is None:
+            return None
+        return self.method(own, e.func.attr, e, env)
+
+    def method(self, own: Kind, name: str, e: ast.Call, env: Env) -> Kind | None:
+        if name in self.stored:
+            return None
+        chain = self.chain(own.node)
+        for c in chain[0] if chain is not None else [own.node]:
+            for f in c.body:
+                if isinstance(f, ast.FunctionDef) and f.name == name:
+                    if decorators(f) & {"property", "classmethod"}:
+                        return None
+                    return self.follow(f, own, e, env)
+        return None
+
+    def run_network(self, f: Kind, e: ast.Call, env: Env) -> Kind | None:
+        if f.node is not None:
+            return self.method(f, "forward", e, env)
+        if "MaxPool" in f.name:
+            return None  # return_indices gives two
+        return self.library_call(f"{f.name}.forward", e, env)
+
+    def made(
+        self, f: Kind, e: ast.Call, given: list[Kind | None], starred: bool, env: Env
+    ) -> Kind | None:
+        """What calling a class makes."""
+        if f.node is not None:
+            chain = self.chain(f.node)
+            if chain is None:
+                return None
+            for m in (m for c in chain[0] for m in c.body):
+                if getattr(m, "name", None) == "__init__" and isinstance(m, ast.FunctionDef):
+                    unknown = starred or any(k.arg is None for k in e.keywords)
+                    names = [a.arg for a in [*m.args.posonlyargs, *m.args.args]][1:]
+                    why = None if unknown or m.decorator_list else miscounted(m, names, e)
+                    if why is not None:
+                        self.wrong(e, f"{show(e)}: {why}")
+                    break
+            return Kind(NETWORK, f.name, f.node)
+        if f.name in self.names.networks:
+            self.library_call(f"{f.name}.__init__", e, env)
+            return Kind(NETWORK, f.name)
+        if f.name in self.names.objects:
+            of = None
+            if f.name.endswith(".DataLoader"):
+                plain = all(k.arg not in ("collate_fn", "batch_size", None) or (
+                    k.arg == "batch_size") for k in e.keywords)  # fmt: skip
+                data = given[0] if given and not starred else None
+                if plain and data is not None and data.tag == OBJECT:
+                    of = data.name if data.name.endswith(".TensorDataset") else None
+            return Kind(OBJECT, f.name, of=of)
+        if f.name in ("int", "float", "bool"):
+            return Kind(NUMBER)
+        if f.name == "str":
+            return Kind(STRING)
+        if f.name == "range" and not starred:
+            for a, k in zip(e.args, given):
+                if k is not None and k.tag not in (NUMBER, ARRAY, SELF):
+                    self.wrong(e, f"`range` takes ints, and {show(a)} is {k.said()}")
+        if f.name in ("enumerate", "list", "tuple", "set", "zip", "reversed", "sorted"):
+            for a, k in zip(e.args if f.name == "zip" else e.args[:1], given):
+                if starred or k is None or (k.tag == CLASS and k.node is not None):
+                    continue
+                if not self.can(k, "loop") or k.tag == CLASS and hasattr(builtins, k.name):
+                    self.wrong(e, f"{show(a)} is {k.said()}, which can't be looped over")
+                    break
+        return None
+
+    def library_call(self, q: str, e: ast.Call, env: Env) -> Kind | None:
+        """A call of a function of PyTorch, or a method of an array, by the
+        stubs."""
+        name = q.rpartition(".")[2]
+        method = q.startswith("torch.Tensor.")
+        if method and name in COUNTS:
+            return Kind(NUMBER)
+        if method and name == "size":
+            return Kind(NUMBER) if e.args or e.keywords else Kind(SHAPE)
+        if q in ("time.time", "time.perf_counter", "time.monotonic"):
+            return Kind(NUMBER)
+        callee = None if name in TAKES_LISTS else self.stubs.functions.get(q)
+        if name in TAKES_LISTS and q.startswith("torch."):
+            return Kind(ARRAY)
+        if callee is None or q.split(".")[0] not in ("torch", "builtins"):
+            return None
+        for i, (x, value) in enumerate(
+            [*((None, a) for a in e.args), *((k.arg, k.value) for k in e.keywords)]
+        ):
+            if isinstance(value, ast.Starred):
+                break
+            if x is None and i >= len(e.args):
+                break
+            k = self.quietly(value, env)
+            if not is_never_array(k) or k.tag in (STRING, SHAPE):
+                continue
+            wants = {wanted(ov, i + method if x is None else x) for ov in callee.overloads}
+            if k.tag in (TUPLE, LIST, NONE) and wants != {"an array"}:
+                continue
+            if wants and wants <= {"an array", "an int"}:
+                want = "an array" if "an array" in wants else "an int"
+                said = f"`{ast.unparse(e.func)}`" if len(ast.unparse(e.func)) < 40 else f"`{name}`"
+                self.wrong(value, f"{said} takes {want} here, and {show(value)} is {k.said()}")
+                return None
+        if q.startswith("builtins.") or name in VARIES:
+            return None
+        if any(k.arg is None or k.arg.startswith(("return_", "as_")) for k in e.keywords):
+            return None
+        returns = [ov.sig["ret"] for ov in callee.overloads]
+        if all(r[0] == "Array" for r in returns):
+            return Kind(ARRAY)
+        if all(r[0] == "Tuple" and r[1] == returns[0][1] for r in returns):
+            if all(item[0] == "Array" for item in returns[0][1]) and returns[0][1]:
+                return Kind(TUPLE, name, of=(Kind(ARRAY),) * len(returns[0][1]))
+        return None
+
+
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def wanted(ov: Any, at: int | str) -> str | None:
+    """Whether a stub's parameter, by its place or its name, is an array or an
+    int."""
+    types = dict(ov.sig["params"])
+    places = [p for p in ov.params if p.kind != "keyword"]
+    p = None
+    if isinstance(at, str):
+        p = next((p for p in ov.params if p.name == at), None)
+    elif places:
+        p = places[at] if at < len(places) else places[-1]
+        p = p if at < len(places) or p.kind == "varargs" else None
+    if (
+        p is None
+        or p.optional
+        or p.value is not None
+        or p.module is not None
+        or p.items is not None
+    ):
+        return None
+    if p.shape:
+        return "an int"
+    t = types.get(p.ir_name)
+    return {"Array": "an array", "Int": "an int"}.get(t[0]) if t else None
+
+
+def is_value(k: Kind | None) -> bool:
+    return (
+        k is not None
+        and k.tag not in (MODULE, SELF)
+        and not (k.tag in (CLASS, FUNCTION) and k.node is not None)
+    )
+
+
+def is_never_array(k: Kind | None) -> bool:
+    """Whether it's surely no array, and nothing that PyTorch can use as one,
+    or as an int."""
+    if k is None:
+        return False
+    if k.tag == CLASS:
+        return k.node is None
+    if k.tag == OBJECT:
+        return k.name != "torch.device"
+    return k.tag in (MODULE, FUNCTION, NETWORK, STRING, SHAPE, TUPLE, LIST, NONE)
+
+
+def show(e: ast.expr) -> str:
+    text = ast.unparse(e)
+    return f"`{text}`" if len(text) < 60 and "\n" not in text else "this"
+
+
+def is_empty(f: ast.FunctionDef) -> bool:
+    """Whether it's only a declaration, whose body is somewhere else."""
+    return all(
+        isinstance(s, ast.Pass) or isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
+        for s in f.body
+    )
+
+
+def miscounted(f: ast.FunctionDef, names: list[str], call: ast.Call) -> str | None:
+    """What's wrong with the number or the names of a call's arguments. names
+    are those that can be given by place."""
+    given = [k.arg for k in call.keywords]
+    if len(call.args) > len(names) and f.args.vararg is None:
+        return f"too many positional arguments: {len(call.args)}, and it takes {len(names)}"
+    only = [a.arg for a in f.args.kwonlyargs]
+    unknown = [x for x in given if x not in names and x not in only]
+    if unknown and f.args.kwarg is None:
+        return f"unexpected keyword argument `{unknown[0]}`"
+    required = names[: max(0, len(names) - len(f.args.defaults))]
+    required += [x for x, d in zip(only, f.args.kw_defaults) if d is None]
+    missing = [x for x in required if x not in names[: len(call.args)] and x not in given]
+    return f"missing argument `{missing[0]}`" if missing else None
+
+
+def star(a: ast.arg | None) -> str | None:
+    return None if a is None else a.arg
+
+
+def is_load(n: ast.Attribute) -> bool:
+    return isinstance(n.ctx, ast.Load)
+
+
+def parameters(f: ast.FunctionDef) -> list[ast.arg]:
+    a = f.args
+    rest = [x for x in (a.vararg, a.kwarg) if x is not None]
+    if rest:  # their annotations are of each item
+        rest = [ast.arg(x.arg, None) for x in rest]
+    return [*a.posonlyargs, *a.args, *a.kwonlyargs, *rest]
+
+
+def defaults(f: ast.FunctionDef) -> list[tuple[str, ast.expr]]:
+    names = [a.arg for a in [*f.args.posonlyargs, *f.args.args]]
+    last_ones = names[len(names) - len(f.args.defaults) :]
+    only = zip([a.arg for a in f.args.kwonlyargs], f.args.kw_defaults)
+    return [*zip(last_ones, f.args.defaults), *((x, d) for x, d in only if d is not None)]
+
+
+def decorators(f: ast.FunctionDef) -> set[str]:
+    return {last(d.func if isinstance(d, ast.Call) else d) or "?" for d in f.decorator_list}
+
+
+def leaves(s: ast.If) -> bool:
+    """Whether a function may return in s, so that what follows may not run."""
+    return any(isinstance(n, (ast.Return, ast.Raise, ast.Break, ast.Continue)) for n in ast.walk(s))
+
+
+def stores(t: ast.AST) -> Iterator[str]:
+    for n in ast.walk(t):
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            yield n.id
+
+
+def bindings(stmts: list[ast.stmt]) -> list[str]:
+    """The names that statements bind, each as often as they do, without those
+    of the functions and classes in them."""
+    out: list[str] = []
+    todo: list[ast.AST] = list(stmts)
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (*FUNCTIONS, ast.ClassDef)):
+            out.append(n.name)
+            continue
+        if isinstance(n, ast.Lambda):
+            continue
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            out.append(n.id)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            out += [a.asname or a.name.split(".")[0] for a in n.names]
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            out.append(n.name)
+        elif type(n).__name__ in ("MatchAs", "MatchStar") and n.name:
+            out.append(n.name)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            out += n.names
+        todo += ast.iter_child_nodes(n)
+    return out

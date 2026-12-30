@@ -32,5 +32,4 @@ class Trainer(nn.Module):
         return loss * 2
 
 
-# expect-error: in Trainer.scaled_loss, `return loss * 2`
-# expect-error: given None or array of shape []
+# expect-error: in Trainer.scaled_loss: `loss` is None, so `*` can't be used on it

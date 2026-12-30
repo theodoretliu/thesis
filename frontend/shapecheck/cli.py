@@ -60,7 +60,11 @@ LOCATED = re.compile(r"in (the top level|\S+), line (\d+), (.*)", re.S)
 LIMITS = re.compile(
     "only an array can be in a list|can't unpack|given tuple|isn't supported|is only supported|"
     # a tuple of arrays, and an annotation that's a name like ArrayLike
-    r"expected an int in a shape, got array|^`[^`]*`: annotation of \S+ \(array\[\*_"
+    r"expected an int in a shape, got array|^`[^`]*`: annotation of \S+ \(array\[\*_|"
+    # one that takes a shape too
+    r"nn\.LayerNorm\.__init__: .*given shape|"
+    # total = 0, and then total = total + x in a loop
+    r"it's Literal\[-?\d+\] before the first iteration, array of shape"
 )
 MAX_RERUNS = 20
 
@@ -103,6 +107,7 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     errors = [
         (e.line, f"in {e.function}: {e.message}" if e.function else e.message) for e in t.errors
     ]
+    misuses = list(t.misuses.values())
     # a function with Optional parameters is several checker functions
     lines = {v: t.functions[name].node.lineno for v, name in t.owners.items()}
     results = run_checker(program, checker) if program["functions"] else []
@@ -219,6 +224,12 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
 
     checked = sum(any(each(ns, lambda c: c.body is not None)) for ns in origins.values())
     passed = [n for n, ns in origins.items() if (xs := each(ns, lambda c: ok[c.name])) and all(xs)]
+    # what can't work whatever the shapes are is said once, and not also as something
+    # that isn't supported
+    errors = [e for e in errors if e[0] not in t.misuses]
+    errors += [(m.line, f"in {m.function or toplevel.NAME}: {m.message}") for m in misuses]
+    wrong = {m.function for m in misuses}
+    passed = [n for n in passed if n not in wrong]
     errors, notes = alike(errors, t.specialised), alike(notes, t.specialised)
     followed = t.followed.functions.values()
 

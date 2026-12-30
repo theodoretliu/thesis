@@ -1928,7 +1928,7 @@ class ArrayLists(Checks):
                     ys.append(x)
                     return x
                 """,
-                "only a list that this function makes",
+                "`ys` is an array, which has no `append`",
             ),
         ]:
             with self.subTest(src):
@@ -4925,7 +4925,7 @@ class ModulesMadeHere(Checks):
     def test_what_cannot_be_said(self):
         for line, message in [
             ("return x if k > 2 else Net(4, 4)(x)", "a part of an expression that may not run"),
-            ("return torch.relu(Net(4, 3))", "must be given a name, or called"),
+            ("return torch.relu(Net(4, 3))", "`Net(4, 3)` is a `Net`"),
             (
                 "return nn.Sequential(*[Net(4, 4) for _ in range(k)])(x)",
                 "must be given new modules",
@@ -5154,7 +5154,7 @@ class Training(Checks):
         for line, message in [
             ("net(x).backward()", "Precondition not provable: prod(A) = n * 1 = 1"),
             ("net(x).item()", "Precondition not provable"),
-            ("opt.zero_grads()", "`opt.zero_grads` isn't supported"),
+            ("opt.zero_grads()", "`opt` is a `SGD`, which has no `zero_grads`"),
             ("s = torch.optim.lr_scheduler.StepLR(net, 30)", "takes an optimizer"),
             ("print(opt.param_groups[3]['lr'])", "in step"),
             ("torch.nn.utils.clip_grad_norm_(net.parameters())", "missing argument `max_norm`"),
@@ -5282,9 +5282,152 @@ class Training(Checks):
                 return {call} * 2
         """
         self.accepts(f.format(value="x * k", call="f(x, 3)"))
-        for value, call in [("x * k", "f(x)"), ("x * k", "g(x, 3)"), ("None", "f(x, 3)")]:
+        for value, call, message in [
+            ("x * k", "f(x)", "`f(x)` is None"),
+            ("x * k", "g(x, 3)", "given None"),
+            ("None", "f(x, 3)", "`f(x, 3)` is None"),
+        ]:
             with self.subTest(value, call=call):
-                self.rejects(f.format(value=value, call=call), "given None")
+                self.rejects(f.format(value=value, call=call), message)
+
+
+class Kinds(Checks):
+    """What kind of thing a name holds, and uses that can't work (see kinds.py)."""
+
+    START = """
+        import math
+        from torch.utils.data import DataLoader, TensorDataset
+
+        class Net(nn.Module):
+            def __init__(self, d: int, out: int = 3):
+                super().__init__()
+                self.fc = nn.Linear(d, out)
+
+            def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b out"]:
+                return self.fc(x)
+
+        net, fc = Net(8), nn.Linear(8, 3)
+        x = torch.randn(4, 8)
+        opt = torch.optim.SGD(net.parameters(), lr=0.1)
+        data = TensorDataset(x, x)
+        n = x.sum().item()
+    """
+
+    def after(self, code: str) -> Report:
+        start = textwrap.dedent(self.START)
+        return report(start + textwrap.dedent(code).strip("\n") + "\n")
+
+    def test_misuses(self):
+        for code, message in [
+            ("fc.view(5, 10)", "`fc` is a `Linear`, which has no `view` (arrays have one)"),
+            ("net.shape", "`net` is a `Net`, which has no `shape`"),
+            ("net.fc.shape", "`net.fc` is a `Linear`, which has no `shape`"),
+            ("x.parameters()", "`x` is an array, which has no `parameters`"),
+            ("n.sum()", "`n` is a number, which has no `sum`"),
+            ("opt.backward()", "`opt` is a `SGD`, which has no `backward`"),
+            ("'abc'.view(3)", "is a string, which has no `view`"),
+            ("[x, x].mean()", "is a list, which has no `mean`"),
+            ("(x, x).mean()", "is a tuple, which has no `mean`"),
+            ("range.view(3)", "`range` is a class, which has no `view`"),
+            ("len.shape", "`len` is a function, which has no `shape`"),
+            ("torch.view(x, 32)", "has no `torch.view` (arrays have one)"),
+            ("from torch.nn import Dens", "has no `torch.nn.Dens`"),
+            ("math.foo(3)", "has no `math.foo`"),
+            ("x(3)", "`x` is an array, so it can't be called"),
+            ("n(3)", "`n` is a number, so it can't be called"),
+            ("nn(3)", "`nn` is a Python module, so it can't be called"),
+            ("x.shape(0)", "`x.shape` is a shape, so it can't be called"),
+            ("opt(x)", "`opt` is a `SGD`, so it can't be called"),
+            ("range[3]", "`range` is a class, so it can't be indexed"),
+            ("fc[0]", "`fc` is a `Linear`, so it can't be indexed"),
+            ("n[0]", "`n` is a number, so it can't be indexed"),
+            ("x[fc]", "`fc` is a `Linear`, so it can't be an index"),
+            ("'abc'[:, 1]", "is a string, so it has only one index"),
+            ("x + fc", "`fc` is a `Linear`, so `+` can't be used on it"),
+            ("x += torch", "`torch` is a Python module, so `+=` can't be used on it"),
+            ("x * x.sum", "`x.sum` is a function, so `*` can't be used on it"),
+            ("x * None", "`None` is None, so `*` can't be used on it"),
+            ("for a in n:\n    pass", "`n` is a number, so it can't be looped over"),
+            ("[a for a in fc]", "`fc` is a `Linear`, so it can't be looped over"),
+            ("len(net)", "`net` is a `Net`, which has no length"),
+            ("range(net)", "`range` takes ints, and `net`"),
+            ("enumerate(3)", "`3` is a number, which can't be looped over"),
+            ("F.relu(net)", "`F.relu` takes an array here, and `net` is a `Net`"),
+            ("F.relu([x, x])", "`F.relu` takes an array here, and `[x, x]` is a list"),
+            ("net(fc)", "`forward` takes an array for `x`, and `fc` is a `Linear`"),
+            ("fc(range)", "`fc` takes an array here, and `range` is a class"),
+            ("torch.randn(net)", "`torch.randn` takes an int here, and `net` is a `Net`"),
+            ("nn.Linear(3, nn)", "`nn.Linear` takes an int here, and `nn` is a Python module"),
+            ("Net()", "`Net()`: missing argument `d`"),
+            ("Net(8, 3, 4)", "`Net(8, 3, 4)`: too many positional arguments"),
+            ("Net(8, outs=3)", "unexpected keyword argument `outs`"),
+            ("net(x, x)", "`net(x, x)`: too many positional arguments"),
+            ("a, b = None", "is None, so it can't be unpacked"),
+            ("a, b = (x, x, x)", "2 names for a tuple of 3"),
+        ]:
+            with self.subTest(code):
+                r = self.after(code)
+                self.assertEqual(len(r.errors), 1, r.errors)
+                self.assertIn(message, r.errors[0])
+                self.assertFalse([m for m in r.notes if "not checked" in m])
+
+    def test_kinds_that_change(self):
+        """A kind is known only where it's certain."""
+        for code in [
+            "y = fc if n > 3 else x\ny.view(32)",
+            "y = None\nif n > 3:\n    y = x\nif y is not None:\n    y.view(32)",
+            "y = None\nfor i in range(3):\n    if y:\n        y.view(32)\n    y = x",
+            "y = 0\nfor i in range(3):\n    y = y + x\ny.view(32)",
+            "y = None\nfor i in range(9):\n    y = x\n    if i > 3:\n        break\ny.view(32)",
+            "y = 1\nwhile n > 3:\n    if n > 5:\n        y = x\n        continue\ny.view(32)",
+            "y = 1\ntry:\n    y = x\nfinally:\n    y.view(32)",
+            "import pytest\nwith pytest.raises(TypeError):\n    x(3)",
+            "if hasattr(torch, 'view'):\n    torch.view(x)",
+            "x.extra = 3\nx.extra",
+            "setattr(net, 'shape', 3)\nnet.shape",
+            "out = x.topk(2, dim=1)\nout.indices.view(8)",
+            "for a, b in DataLoader(data, 2):\n    a.view(-1)",
+            "def f(y):\n    if isinstance(y, nn.Module):\n        return y(x)\n    return y.view(32)\nf(x)",
+            "def f(y, how):\n    if how == 'net':\n        return y(x)\n    return y.view(32)\nf(x, 'x')",
+            "def f(y=None):\n    global m\n    m = y\nm = None\nf(x)\nm.view(32)",
+            "def f(*args, **kwargs):\n    return args\nf(1, 2, a=3)",
+            "layers = nn.ModuleDict({'a': fc})\nlayers.a(x)\nlayers['a'](x)",
+            "[a for a in nn.Sequential(fc, fc)]\nlen(nn.Sequential(fc))",
+            "y = nn.LayerNorm(x.shape)(x)\ny.view(32)",
+            "x = [x, x]\nx = torch.stack(x)\nx.view(64)",
+        ]:
+            with self.subTest(code):
+                self.assertEqual(self.after(code).errors, [])
+
+    def test_calls(self):
+        """A function is gone through for each call."""
+        train = (
+            "def train(m, y, how='a'):\n    if how == 'b':\n        y = m\n    return m(y).sum()"
+        )
+        for call, message in [
+            ("train(net, x)", None),
+            ("train(x, net)", "in train: `m` is an array, so it can't be called"),
+            ("train(net, x, 'b')", "`forward` takes an array for `x`, and `y` is a `Net`"),
+            ("train(net, x).parameters()", "is an array, which has no `parameters`"),
+        ]:
+            with self.subTest(call):
+                r = self.after(train + "\n" + call)
+                self.assertEqual(len(r.errors), 0 if message is None else 1, r.errors)
+                if message is not None:
+                    self.assertIn(message, r.errors[0])
+        # one that returns nothing
+        r = self.after("def show(y):\n    print(y.shape)\nz = show(x)\nz.view(32)")
+        self.assertIn("`z` is None, which has no `view`", r.errors[0])
+        # what isn't an error for every subclass isn't one
+        r = self.after("""
+            class Base(nn.Module):
+                def run(self, x):
+                    return self.step(x).view(3)
+
+                def step(self, x):
+                    pass
+        """)
+        self.assertEqual(r.errors, [])
 
 
 class ConditionsOfArrays(Checks):
@@ -6038,6 +6181,7 @@ class TopLevel(Checks):
             (step, "step(net, torch.randn(4, 8)).view(5, 3)", "the top level", "view"),
             (step, "step(net, torch.randn(4, 8))\nstep(net, torch.randn(4, 9))", "step", "got 9"),
             (both, "a, b = both(torch.randn(4, 8))\nnet(b)", "the top level", "got 4"),
+            ("def f(x):\n    return x", "f(net, 3)", "the top level", "too many positional"),
             (fit, data.format(7) + "fit(net, DataLoader(data, 4))", "fit", "got 7"),
             ("def f(x):\n    return net(y)", "f(torch.randn(4, 8))", "f", "`y` isn't defined"),
             ("def f(x):\n    z = z + x", "f(torch.randn(4, 8))", "f", "`z` isn't defined"),
@@ -6054,7 +6198,6 @@ class TopLevel(Checks):
             ("def f(x):\n    yield x", "f(net)", "it's a generator"),
             ("def f(x):\n    return f(x)", "f(net)", "it calls itself"),
             ("def f(*x):\n    return x", "f(net)", "`*` or `**` arguments"),
-            ("def f(x):\n    return x", "f(net, 3)", "other arguments"),
             ("def f(m: nn.Module, x):\n    m(x)", "net(torch.ones(1, 8))", "doesn't call it"),
         ]:
             with self.subTest(define):
