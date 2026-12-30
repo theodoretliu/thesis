@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import ir
+from . import ir, toplevel
 from .signatures import FrontendError
 from .translate import Stubs, load_stubs, translate
 
@@ -30,6 +30,7 @@ class Report:
     checked: int  # functions whose bodies went to the checker
     passed: list[str]  # functions whose bodies checked without errors, in every variant and case
     inferred: dict[str, list[str]]  # preconditions the checker added, e.g. n >= 0
+    top_level: bool  # whether any code at the top level of the file was checked
 
 
 def checker_path(explicit: str | None = None) -> Path:
@@ -50,7 +51,17 @@ def run_checker(program: ir.Json, checker: Path) -> list[dict]:
 
 
 # the checker reports a statement as "in f, line 7, `z = x @ w`: ..."
-LOCATED = re.compile(r"in (\S+), line (\d+), (.*)", re.S)
+LOCATED = re.compile(r"in (the top level|\S+), line (\d+), (.*)", re.S)
+
+
+# what the checker says of a statement at the top level that it can't follow, and
+# that may well be right
+LIMITS = re.compile(
+    "only an array can be in a list|can't unpack|given tuple|isn't supported|is only supported|"
+    # a tuple of arrays, and an annotation that's a name like ArrayLike
+    r"expected an int in a shape, got array|^`[^`]*`: annotation of \S+ \(array\[\*_"
+)
+MAX_RERUNS = 20
 
 
 def alike(messages: list[tuple[int, str]], specialised: dict[str, str]) -> list[tuple[int, str]]:
@@ -94,6 +105,33 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     # a function with Optional parameters is several checker functions
     lines = {v: t.functions[name].node.lineno for v, name in t.owners.items()}
     results = run_checker(program, checker) if program["functions"] else []
+    # the checker stops at the first error in a function. a script's is reported, and
+    # then the rest is checked without that statement
+    found: dict[int, str | None] = {}
+    top = next((r for r in results if r["name"] == toplevel.NAME), None)
+    while top is not None and len(found) < MAX_RERUNS:
+        m = LOCATED.match(top["error"] or top["fails"] or "")
+        line = int(m.group(2)) if m else None
+        if line is None or line in found:
+            break
+        limit = LIMITS.search(m.group(3))
+        found[line] = m.group(3) if limit else None
+        if not limit:
+            errors.append((line, f"in {m.group(1)}, {m.group(3)}"))
+        again, t2 = translate(source, stubs, str(path), found)
+        for f in again["functions"]:
+            if f["name"] != toplevel.NAME:
+                f["body"] = None
+        t.notes = [n for n in t2.notes]
+        t.top_level = t2.top_level
+        errors += [
+            (e.line, f"in {e.function}: {e.message}")
+            for e in t2.errors
+            if e.function == toplevel.NAME and e not in t.errors
+        ]
+        t.errors = t2.errors
+        rerun = [r for r in run_checker(again, checker) if r["name"] == toplevel.NAME]
+        top.update(rerun[0] if rerun else {"error": None, "fails": None})
     # an assert that can't hold in one case is what rules the case out. it's an error
     # if there's one in all of them
     bodies = {f["name"] for f in program["functions"] if f["body"] is not None}
@@ -164,7 +202,11 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     ok = {
         f["name"]: f["body"] is not None and f["name"] not in failed for f in program["functions"]
     }
-    origins = {n: [n] for n in t.functions if n.rpartition(".")[0] not in t.specialised}
+    origins = {
+        n: [n]
+        for n in t.functions
+        if n.rpartition(".")[0] not in t.specialised and n != toplevel.NAME
+    }
     origins |= t.origins
 
     def each(names: list[str], test) -> list[bool]:
@@ -185,6 +227,7 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
         errors=[f"{path}:{line}: {msg}" for line, msg in errors],
         notes=[f"{path}:{line}: note: {msg}" for line, msg in notes],
         checked=checked,
+        top_level=t.top_level,
         passed=passed,
         inferred=inferred,
     )
@@ -222,7 +265,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 failed = True
             else:
                 n = report.checked
-                print(f"{path}: ok ({n} function{'' if n == 1 else 's'} checked)")
+                top = " and the top level" if report.top_level else ""
+                print(f"{path}: ok ({n} function{'' if n == 1 else 's'}{top} checked)")
         return 1 if failed else 0
     except FrontendError as e:
         print(f"shapecheck: {e.message}", file=sys.stderr)

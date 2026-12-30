@@ -50,12 +50,14 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Union
 
-from . import comprehensions, conditions, ir, patterns, training
+from . import comprehensions, conditions, ir, patterns, toplevel, training
 from .configs import OR_STR, Building, PostInit, Unmodeled, dataclass_fields, moved, number_or_str
 from .dtypes import BOOLS, INTS, NUMBER, Dtypes, Every, Kind, clash, of_annotation
 from .ir import Json
@@ -64,6 +66,7 @@ from .signatures import (
     NONE,
     OPAQUE,
     FrontendError,
+    Mistake,
     Overload,
     Param,
     attribute_signatures,
@@ -243,6 +246,10 @@ class State:
     one_branch: set[str]
     permuted: dict[str, Permuted]
     drawn: dict[str, tuple[str, str]]
+
+
+# where a statement starts: its index, how much IR comes before it, and the state
+Reached = tuple[int, int, State]
 
 
 @dataclass
@@ -753,6 +760,23 @@ class CycleError(FrontendError):
     pass
 
 
+class Lost(FrontendError):
+    """A local that a loop changes isn't known after its body."""
+
+    def __init__(self, name: str, node: ast.AST):
+        super().__init__(f"`{name}` must keep its shape in the loop", node)
+        self.name = name
+
+
+# what bind says if a call can't work, for a function in the file
+MISTAKEN = re.compile("too many|unexpected keyword|is given twice|missing argument|can't be None")
+
+
+def not_bound(what: str, err: BindError, e: ast.AST) -> FrontendError:
+    kind = Mistake if MISTAKEN.search(str(err)) else FrontendError
+    return kind(f"`{what}` doesn't take these arguments: {err}", e)
+
+
 class Unstated(Exception):
     """Part of an assert the checker can't state, so it's dropped."""
 
@@ -811,6 +835,14 @@ class Translator(Dtypes):
         self.growing: set[str] = set()  # the names that the body appends to
         # locals from torch.randint, with the names of its low and high
         self.drawn: dict[str, tuple[str, str]] = {}
+        # at the top level of a file: the statements that were skipped, by line, with
+        # why, and the lines of those that make a name unknown
+        # the statements after the one translated, in its block and those around it
+        self.following: list[list[ast.stmt]] = []
+        self.skipped: dict[tuple[int, int], tuple[ast.stmt, str]] | None = None
+        self.unknown: dict[str, int] = {}
+        self.without: dict[int, str | None] = {}  # see translate
+        self.top_level = False  # whether any of it is checked
         self.after_loop: set[str] = set()  # names bound only inside a loop's body
         # the breaks and continues of the innermost loop: the names to fill in,
         # and what's known there
@@ -885,6 +917,15 @@ class Translator(Dtypes):
             if isinstance(node, ast.ClassDef) and self.is_dataclass(node):
                 self.config_def(node)
         self.made_too_early(tree)
+        counts = Counter(b.name for b in bindings(tree.body))
+        tree = toplevel.inlined(tree, toplevel.constants(tree, counts))
+        script = toplevel.function(tree)
+        for n in toplevel.undefined(tree):
+            message = f"`{n.id}` isn't defined before this"
+            self.errors.append(Error(n.lineno, toplevel.NAME, message))
+        if script is not None:
+            tree = copy.copy(tree)
+            tree.body = [*tree.body, script]
         tree = self.hoisted(self.branched(tree))
         for node in self.specialise(tree):
             if isinstance(node, ast.FunctionDef):
@@ -1155,6 +1196,8 @@ class Translator(Dtypes):
         out: list[ast.stmt | Generic] = []
 
         def rewritten(fn: ast.FunctionDef, name: str) -> ast.FunctionDef:
+            if fn.name == toplevel.NAME:
+                return top(fn)
             try:
                 return sp.rewrite(fn)
             except Raises as r:
@@ -1163,6 +1206,23 @@ class Translator(Dtypes):
             except FrontendError as err:
                 self.errors.append(Error(err.line or fn.lineno, name, err.message))
             self.broken.add(name)
+            return fn
+
+        def top(fn: ast.FunctionDef) -> ast.FunctionDef:
+            """The top level, without the statements that can't be rewritten."""
+            fn = copy.copy(fn)
+            fn.body = list(fn.body)
+            for i, s in enumerate(fn.body):
+                one = copy.copy(fn)
+                one.body = [s]
+                try:
+                    fn.body[i] = sp.rewrite(one, fn).body[0]
+                except Raises as r:
+                    message = f"this always raises {r.what} (on line {r.stmt.lineno})"
+                    self.errors.append(Error(s.lineno, toplevel.NAME, message))
+                    fn.body[i] = toplevel.skipped(s, message)
+                except FrontendError as err:
+                    fn.body[i] = toplevel.skipped(s, err.message)
             return fn
 
         for node in tree.body:
@@ -2469,9 +2529,7 @@ class Translator(Dtypes):
             try:
                 terms = self.bind(params, args, keywords)
             except BindError as err:
-                raise FrontendError(
-                    f"`{cls.name}` doesn't take these arguments: {err}", e
-                ) from None
+                raise not_bound(cls.name, err, e) from None
             by_name = {p.name: t for p, t in zip(params, terms)}
             for name, f in given.items():
                 self.check_function(cls, name, f, by_name, e)
@@ -2656,7 +2714,7 @@ class Translator(Dtypes):
         try:
             terms = self.bind(params, args, keywords)
         except BindError as err:
-            raise FrontendError(f"`{key}` doesn't take these arguments: {err}", e) from None
+            raise not_bound(key, err, e) from None
         nones = frozenset(p.name for p, t in zip(params, terms) if t is NONE)
         variant = f.variant(nones)
         if variant is None:
@@ -2723,14 +2781,45 @@ class Translator(Dtypes):
         if stmts and is_docstring(stmts[0]):
             stmts.pop(0)
         facts = self.config_facts(f) + self.tuples(f, present)
-        out, returned = self.block(stmts)
-        if not self.in_init:
-            self.sig["ensures"] += self.asserted(stmts)
+        if f.node.name == toplevel.NAME:
+            self.skipped, self.unknown = {}, {}
+            try:
+                out, returned = self.block(stmts)
+                self.note_skipped()
+                self.top_level = bool(out)
+            finally:
+                self.skipped = None
+        else:
+            out, returned = self.block(stmts)
+            if not self.in_init:
+                self.sig["ensures"] += self.asserted(stmts)
         out = self.case_conditions(f, case) + self.case_facts(f, case) + facts + out
         # falling off the end returns None
         if self.returns_none and not returned:
             out.append(ir.Return(ir.Tuple([])))
         return out
+
+    def note_skipped(self) -> None:
+        """A note of the lines that weren't checked, and why the first wasn't.
+        What only calls other libraries, like a logger, isn't worth one."""
+
+        def other_library(s: ast.stmt) -> bool:
+            f = s.value.func if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) else None
+            while isinstance(f, ast.Attribute):
+                f = f.value
+            root = self.aliases.get(f.id, "torch") if isinstance(f, ast.Name) else "torch"
+            return root.split(".")[0] not in ("torch", "einops")
+
+        found = {k: why for k, (s, why) in sorted(self.skipped.items()) if not other_library(s)}
+        reasons = {}
+        for (line, _), why in found.items():
+            if "isn't known, from line" not in why:
+                reasons.setdefault(why, line)
+        if found:
+            why = "; ".join(f"{why} (line {n})" for why, n in list(reasons.items())[:4])
+            why = why or next(iter(found.values()))
+            why += "; ..." if len(reasons) > 4 else ""
+            self.note_once(min(found)[0], f"{toplevel.lines(found)} not checked: {why}")
 
     def tuples(self, f: Function, params: list[Param]) -> list[Json]:
         """The parameters that are tuples of ints, from the ints."""
@@ -2799,9 +2888,89 @@ class Translator(Dtypes):
             return out, True
 
     def statements(self, stmts: list[ast.stmt], out: list[Json]) -> bool:
-        """block, adding to out."""
+        """block, adding to out. At the top level of a file, without the
+        statements that aren't supported."""
+        if self.skipped is None:
+            return self.each_statement(stmts, out)
+        while True:
+            jumps, n_jumps, before = self.jumps, len(self.jumps), self.before
+            branches, splits = self.branches, self.splits
+            reached: list[Reached] = []
+            try:
+                return self.each_statement(stmts, out, reached)
+            except FrontendError as err:
+                i, n, state = reached[-1]
+                del out[n:]
+                self.restore(state)
+                self.jumps, self.before = jumps, before
+                del jumps[n_jumps:]
+                self.branches, self.splits = branches, splits
+                if isinstance(err, Lost) and err.name in self.locals:
+                    # it isn't known in the loop either, then
+                    self.forget(err.name)
+                    self.unknown[err.name] = err.line
+                    stmts = stmts[i:]
+                    continue
+                self.skip(stmts[i], err)
+                stmts = stmts[i + 1 :]
+
+    def skip(self, s: ast.stmt, err: FrontendError, noted: bool = True) -> None:
+        """Go on after a statement of the top level that isn't supported,
+        without what it may change."""
+        if toplevel.leaves_loop(s):
+            raise err  # the loop is skipped
+        if isinstance(err, Mistake):
+            found = Error(err.line or s.lineno, toplevel.NAME, err.message)
+            if found not in self.errors:
+                self.errors.append(found)
+        elif noted:
+            self.skipped.setdefault((s.lineno, s.end_lineno or s.lineno), (s, err.message))
+        lost = toplevel.stored(s)
+        exposed = toplevel.exposed(s)
+        modules = {i.cls.name for n, i in self.module_locals.items() if n in exposed}
+        lost |= {n for n, i in self.module_locals.items() if i.cls.name in modules}
+        lost |= exposed & (self.config_locals.keys() | self.lists)
+        if toplevel.sets_part(s):
+            # an attribute of something that may have several names
+            lost |= self.module_locals.keys() | self.config_locals.keys() | self.lists
+        if toplevel.may_stop(s):
+            lost |= toplevel.names(s)
+        if toplevel.dynamic(s):
+            lost |= {*self.locals, *self.module_locals, *self.config_locals, *self.nones}
+            lost |= self.value_locals.keys()
+        for name in lost:
+            self.forget(name)
+            self.unknown[name] = s.lineno
+
+    def each_statement(
+        self, stmts: list[ast.stmt], out: list[Json], reached: list[Reached] | None = None
+    ) -> bool:
+        following = self.following
+        try:
+            return self.in_turn(stmts, out, reached, following)
+        finally:
+            self.following = following
+
+    def in_turn(
+        self,
+        stmts: list[ast.stmt],
+        out: list[Json],
+        reached: list[Reached] | None,
+        following: list[list[ast.stmt]],
+    ) -> bool:
         for i, s in enumerate(stmts):
-            if isinstance(s, ast.Raise):
+            self.following = [stmts[i + 1 :], *following]
+            if reached is not None:
+                reached.append((i, len(out), self.state()))
+                if s.lineno in self.without and not hasattr(s, "skipped"):
+                    why = self.without[s.lineno]
+                    message = f"an error is on line {s.lineno}" if why is None else why
+                    self.skip(s, FrontendError(message, s), noted=why is not None)
+                    continue
+                if hasattr(s, "skipped"):
+                    self.skip(s.skipped[0], FrontendError(s.skipped[1], s))
+                    continue
+            if isinstance(s, ast.Raise) or self.exits(s):
                 out.append(ir.At(s.lineno, self.text(s), ir.Raise()))
                 return True
             if isinstance(s, (ast.Break, ast.Continue)):
@@ -3133,6 +3302,11 @@ class Translator(Dtypes):
             raise FrontendError("`for ... else` isn't supported", s)
         if not all(isinstance(t, ast.Name) for t in targets):
             raise FrontendError("the loop variable must be a name", s.target)
+        # one that each iteration assigns before it reads it, and that nothing
+        # reads later, may have any shape
+        for name in assigned_names(s.body) & self.locals.keys() - self.lists:
+            if not read_first(s.body, name) and not self.read_later(name):
+                self.forget(name)
         locals_before = dict(self.locals)
         modules_before = dict(self.module_locals)
         configs_before = dict(self.config_locals)
@@ -3193,6 +3367,7 @@ class Translator(Dtypes):
                 first.append(ir.Let(self.assign(targets[0].id), ir.Var(index)))
             var = index
         outer, self.jumps = self.jumps, []
+        self.following = [[s], *self.following]  # the next iteration
         body, returned = self.block(s.body)
         jumps, self.jumps = self.jumps, outer
         body = first + body
@@ -3205,11 +3380,11 @@ class Translator(Dtypes):
         for node, names, state in jumps:
             for name in carried:
                 if name not in state.locals:
-                    raise FrontendError(f"`{name}` must keep its shape in the loop", node)
+                    raise Lost(name, node)
                 names.append(state.locals[name])
         for name in carried:
             if name not in self.locals:
-                raise FrontendError(f"`{name}` must keep its shape in the loop", s)
+                raise Lost(name, s)
         pairs = [[locals_before[name], self.locals[name]] for name in carried]
         # afterwards, a local the body reassigns has its shape from before the
         # loop. one the body binds, and the loop variable, may be unbound or
@@ -3233,6 +3408,27 @@ class Translator(Dtypes):
         if bounds is not None:
             return ir.For(var, *bounds, pairs, body)
         return ir.Loop(pairs, body)
+
+    def exits(self, s: ast.stmt) -> bool:
+        """sys.exit(...) or exit(), which end the path like a `raise`."""
+        if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)):
+            return False
+        f = s.value.func
+        return self.qualname(f) in ("sys.exit", "os._exit") or any(
+            self.is_builtin(f, name) for name in ("exit", "quit")
+        )
+
+    def read_later(self, name: str) -> bool:
+        """Whether what a local is now may be read after this statement."""
+        for block in self.following:
+            if read_first(block, name):
+                return True
+            for s in block:
+                if isinstance(s, ast.Assign) and name in assigned_names([s]):
+                    return False
+                if toplevel.leaves_loop(s):
+                    break
+        return False
 
     def kept_after(self, s: ast.For, after: list[ast.stmt]) -> list[str]:
         """The locals that only the body of a loop over a range assigns, and
@@ -4059,6 +4255,11 @@ class Translator(Dtypes):
                 raise FrontendError(
                     f"`{ast.unparse(s.value)}` is an array of {k}, not of {declared}", s
                 )
+            if inner is not None and self.may_be_none(t):
+                raise FrontendError(
+                    f"`{s.target.id}` may be None here, which can't be annotated: `{self.text(s)}`",
+                    s,
+                )
             name = self.assign(s.target.id)
             self.dtypes[s.target.id] = declared or k
             if p is not None:
@@ -4494,12 +4695,14 @@ class Translator(Dtypes):
                 )
             if e.id in self.functions or e.id in self.aliases or e.id in self.classes:
                 raise FrontendError(f"`{e.id}` is used as a value; only calls are supported", e)
+            if self.skipped is not None and e.id in self.unknown:
+                raise FrontendError(f"`{e.id}` isn't known, from line {self.unknown[e.id]}", e)
             raise FrontendError(
                 f"`{e.id}` isn't a local variable (module-level values aren't supported)", e
             )
         if isinstance(e, ast.Constant):
             if isinstance(e.value, (bool, int)):
-                return ir.Lit(int(e.value))
+                return whole(e)
             if isinstance(e.value, float):
                 return ir.Scalar()
             if e.value is None:
@@ -4510,7 +4713,7 @@ class Translator(Dtypes):
                 return self.term(e.operand)
             if isinstance(e.op, ast.USub):
                 if isinstance(e.operand, ast.Constant) and type(e.operand.value) is int:
-                    return ir.Lit(-e.operand.value)
+                    return ir.Lit(-whole(e.operand)[1])
                 if isinstance(e.operand, ast.Constant) and isinstance(e.operand.value, float):
                     return ir.Scalar()
                 return self.operator("neg", [e.operand], e)
@@ -5133,6 +5336,10 @@ class Translator(Dtypes):
             return training.STRING
         if self.lists_parameters(e):
             return training.PARAMETERS
+        if isinstance(e, ast.IfExp) and ast.unparse(e.test).endswith(".is_available()"):
+            # "cuda" if torch.cuda.is_available() else "cpu"
+            kinds = {self.value_kind(e.body), self.value_kind(e.orelse)}
+            return kinds.pop() if len(kinds) == 1 else None
         if isinstance(e, ast.Call):
             return training.CONSTRUCTORS.get(self.qualname(e.func) or "", (None, []))[0]
         if not isinstance(e, ast.Attribute):
@@ -5213,7 +5420,7 @@ class Translator(Dtypes):
     def training_arguments(self, what: str, names: list[str], e: ast.Call) -> None:
         given, problem = training.arguments(names, e)
         if problem:
-            raise FrontendError(f"`{what}` doesn't take these arguments: {problem}", e)
+            raise Mistake(f"`{what}` doesn't take these arguments: {problem}", e)
         for n, x in given.items():
             if n == "params":
                 self.parameters(what, x)
@@ -5556,7 +5763,7 @@ class Translator(Dtypes):
         if p is not None and p.whole and isinstance(a, ast.Constant) and type(a.value) is float:
             if not a.value.is_integer():
                 raise BindError(f"`{p.name}` must be a whole number, not {a.value}")
-            return ir.Lit(int(a.value))
+            return whole(a)
         if p is not None and p.strings is not None:
             if isinstance(a, ast.Constant) and a.value in p.strings:
                 return OPAQUE
@@ -5965,6 +6172,13 @@ def buffer_of(e: ast.expr, self_name: str) -> tuple[str, ast.expr] | None:
     return None
 
 
+def whole(e: ast.Constant) -> Json:
+    """A number that's written out, which the checker reads as 63 bits."""
+    if abs(int(e.value)) >= 2**62:
+        raise FrontendError(f"`{e.value}` is too large", e)
+    return ir.Lit(int(e.value))
+
+
 def rest_of_range(s: ast.For) -> ast.For:
     """A loop over a range without its first iteration."""
     call = copy.copy(s.iter)
@@ -6235,9 +6449,17 @@ def is_docstring(s: ast.stmt) -> bool:
     )
 
 
-def translate(source: str, stubs: Stubs, filename: str = "<string>") -> tuple[Json, Translator]:
-    """The program for a module, and the translator with its errors."""
+def translate(
+    source: str,
+    stubs: Stubs,
+    filename: str = "<string>",
+    without: dict[int, str | None] | None = None,
+) -> tuple[Json, Translator]:
+    """The program for a module, and the translator with its errors. without has
+    the lines of the top level's statements to skip, with why, or None for those
+    with an error that's reported."""
     t = Translator(stubs, source)
+    t.without = without or {}
     try:
         tree = ast.parse(source, filename)
     except SyntaxError as e:

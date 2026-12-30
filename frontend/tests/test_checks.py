@@ -3983,7 +3983,7 @@ class Unsound(Checks):
                             y = torch.zeros(a - 1)
                     return torch.zeros(a - 1)
                 """,
-                ["n >= 1"],
+                ["a >= 1"],
             ),
             # the first iteration always breaks
             (
@@ -5318,3 +5318,184 @@ class ModuleInit(Checks):
         """
         self.accepts(net.format(first="super().__init__()"), {"Net.__init__": ["d >= 0"]})
         self.rejects(net.format(first="self.d = d"), "only be assigned after `super().__init__()`")
+
+
+class TopLevel(Checks):
+    """Code at the top level of a file."""
+
+    HEAD = """
+        class Net(nn.Module):
+            def __init__(self, d: int, out: int):
+                super().__init__()
+                self.layer = nn.Linear(d, out)
+
+            def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n out"]:
+                assert x.size(0) > 0
+                return self.layer(x)
+    """
+    INIT = {"Net.__init__": ["d >= 0", "out >= 0"]}
+
+    def report(self, code):
+        return report(textwrap.dedent(self.HEAD) + textwrap.dedent(code))
+
+    def runs(self, code, skipped=None):
+        """Whether code checks, but for the lines that a note says are skipped."""
+        r = self.report(code)
+        self.assertEqual(r.errors, [])
+        self.assertTrue(r.top_level)
+        notes = [n for n in r.notes if "not checked" in n]
+        self.assertEqual(len(notes), 0 if skipped is None else 1, notes)
+        for text in skipped or []:
+            self.assertIn(text, notes[0])
+
+    def fails(self, code, *messages):
+        r = self.report(code)
+        self.assertEqual(len(r.errors), 1, r.errors)
+        for m in ["in the top level", *messages]:
+            self.assertIn(m, r.errors[0])
+
+    def test_scripts(self):
+        self.runs("""
+            net = Net(8, 3)
+            opt = torch.optim.SGD(net.parameters(), lr=0.1)
+            for step in range(100):
+                x = torch.randn(4, 8)
+                loss = F.cross_entropy(net(x), torch.randint(0, 3, (4,)))
+                opt.zero_grad(); loss.backward(); opt.step()
+            if __name__ == "__main__":
+                assert net(torch.randn(2, 8)).shape == (2, 3)
+        """)
+        for wrong in [
+            "net(torch.randn(4, 9))", "net(torch.randn(8))", "y = net(torch.randn(4, 8)).view(5, 3)",
+            "if __name__ == '__main__':\n    print(net(torch.randn(4, 9)))",
+            "for i in range(3):\n    x = torch.randn(4, 8 + i)\n    x = net(x)",
+            "with torch.no_grad():\n    x = net(torch.randn(4, 9))",
+        ]:  # fmt: skip
+            with self.subTest(wrong):
+                self.fails("net = Net(8, 3)\n" + wrong)
+
+    def test_what_is_skipped(self):
+        reason = "no stub for `unknown.thing`"
+        self.runs(
+            "import unknown\nx = unknown.thing()\ny = x + 1\nz = 2 * y\nk = 3",
+            [reason, "lines 20-22"],
+        )
+        # an error in the rest is one all the same
+        for before in ["x = unknown.thing()", "for a in unknown.thing():\n    b = a", "while True:\n    break",
+                       "try:\n    a = 1\nexcept ValueError:\n    a = 2"]:  # fmt: skip
+            with self.subTest(before):
+                self.fails(f"import unknown\n{before}\nn = Net(8, 3)(torch.randn(4, 9))", "got 9")
+        # what only the core finds that it can't follow
+        self.runs("xs = [a for a in range(3)]\nk = 3", ["only an array can be in a list"])
+        self.runs("import sys\nn = 12\nif n % 5:\n    sys.exit()\nx = torch.zeros(n).view(5, -1)")
+        # within a loop, and an `if`
+        self.fails(
+            """
+            import unknown
+            net = Net(8, 3)
+            total = 0.0
+            for i in range(3):
+                total += unknown.thing()
+                if i > 1:
+                    unknown.log(total)
+                    net(torch.randn(i, 9))
+            """,
+            "got 9",
+        )
+
+    def test_what_is_not_known_then(self):
+        for code in [
+            # a new value, or what may have changed
+            "net = Net(8, 3)\nnet = unknown.thing(net)\nnet(torch.randn(4, 9))",
+            "net = Net(8, 3)\nunknown.thing(net)\nnet(torch.randn(4, 9))",
+            "net = Net(8, 3)\nnet.layer = nn.Linear(9, 3)\nnet(torch.randn(4, 9))",
+            "net = Net(8, 3)\nm = net\nm.layer = nn.Linear(9, 3)\nnet(torch.randn(4, 9))",
+            "n = 8\nif unknown.thing():\n    n = unknown.thing()\nNet(8, 3)(torch.randn(4, n))",
+            "n = 8\nexec('n = 9')\nNet(9, 3)(torch.randn(4, n))",
+            "n = 8\nfor i in range(3):\n    n = unknown.thing()\nNet(9, 3)(torch.randn(4, n))",
+            # how often the loop runs isn't known
+            "x = torch.zeros(1, 3)\nfor i in range(3):\n    if unknown.thing():\n        break\n"
+            "    x = torch.cat([x, x[:1]])\nx.view(2, 3)",
+        ]:
+            with self.subTest(code):
+                self.runs("import unknown\n" + code, ["not checked"])
+
+    def test_several_errors(self):
+        r = self.report("""
+            net = Net(8, 3)
+            x = net(torch.randn(4, 9))
+            y = x + 1
+            z = net(torch.randn(4, 8))
+            z = z.view(5, 3)
+            assert net.layer.in_features == 9
+            w = z + later
+        """)
+        lines = [e.split("snippet.py:")[1].split(" in the top level")[0] for e in r.errors]
+        self.assertEqual(len(r.errors), 4, lines)
+
+    def test_mistakes(self):
+        for code, message in [
+            ("net = Net(8)", "missing argument `out`"),
+            ("net = Net(8, 3, 4)", "too many positional arguments"),
+            ("net = Net(8, 3)\nopt = torch.optim.SGD(net.parameters(), rate=1)", "`rate`"),
+            ("x = y + 1\ny = 2", "`y` isn't defined before this"),
+            ("import unknown\nx = unknown.thing(z)", "`z` isn't defined before this"),
+            ("total += 1", "`total` isn't defined before this"),
+            ("print(max(a for a in range(3)))\nprint(a)", "`a` isn't defined before this"),
+        ]:
+            with self.subTest(code):
+                self.fails(code, message)
+
+    def test_defined(self):
+        for code in [
+            "xs = [a for a in range(3)]", "f = lambda a: a + later\nlater = 2", "print(__file__)",
+            "for i in range(3):\n    k = i\nprint(k)", "import os.path\nos.getcwd()",
+            "from math import *\nx = floor(3.5)", "import unknown as u\nu.thing()",
+            "with open('x') as f:\n    f.read()", "try:\n    import a\nexcept E as e:\n    print(e)",
+            "global q\nq = 1", "a, (b, c) = 1, (2, 3)\nprint(a, b, c)", "(n := 3)\nprint(n)",
+            "x = a.b if (a := Net) else 1", "x: Later = 1\nLater = int", "x = -9223372036854775808", "x = 12575618088224702339", "VALUES = 1, 2\nx = torch.tensor(VALUES)",
+        ]:  # fmt: skip
+            with self.subTest(code):
+                self.assertEqual(self.report(code).errors, [])
+
+    def test_constants(self):
+        f = """
+            {constant}
+
+            def f(x: Float[Tensor, "n 8"]) -> Float[Tensor, "n 4"]:
+                {line}
+                return x[:, :width]
+        """
+        for constant in ["width = 4", "d = 8\nwidth = d // 2", "width: int = 2 + 2"]:
+            with self.subTest(constant):
+                self.accepts(f.format(constant=constant.replace("\n", "\n" + " " * 12), line=""))
+        for constant, line in [
+            ("width = 5", ""), ("width = 4; width = 5", ""), ("width = 4", "width = 5"),
+            ("if f:\n                width = 4", ""), ("width = 4; exec('width = 5')", ""),
+            ("width = 4\n            def g():\n                global width\n                width = 5", ""),
+        ]:  # fmt: skip
+            with self.subTest(constant, line=line):
+                self.rejects(f.format(constant=constant, line=line), "in f")
+
+    def test_reused_names(self):
+        """A name that each iteration assigns first, and nothing reads later."""
+        f = """
+            def f(x: Float[Tensor, "n 3"], k: int) -> Float[Tensor, "n 3"]:
+                y = x.sum(0)
+                for i in range(k):
+                    {body}
+                {after}
+                return x
+        """
+        for body, after in [
+            ("y = x.T", ""), ("y = x.T; z = y @ x", ""), ("y = x.T", "y = x"),
+            ("for j in range(2): y = x.T", "y = x"),
+        ]:  # fmt: skip
+            with self.subTest(body, after=after):
+                self.accepts(f.format(body=body, after=after))
+        for body, after in [
+            ("y = x.T", "z = y"), ("z = y; y = x.T", ""), ("y = y @ x.T", ""),
+            ("for j in range(2): y = x.T", "y = y + 1"),
+        ]:  # fmt: skip
+            with self.subTest(body, after=after):
+                self.rejects(f.format(body=body, after=after), "in f")

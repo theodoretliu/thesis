@@ -810,11 +810,14 @@ class Specialiser:
             failed.body = [at(ast.Raise(None, None), fn.body[0])]
             return failed
 
-    def rewrite(self, fn: ast.FunctionDef) -> ast.FunctionDef:
-        """fn, with its calls to generic classes as calls to specialisations."""
+    def rewrite(
+        self, fn: ast.FunctionDef, within: ast.FunctionDef | None = None
+    ) -> ast.FunctionDef:
+        """fn, with its calls to generic classes as calls to specialisations. It
+        may be a part of another function."""
         from .translate import all_args, assigned_names
 
-        params = {a.arg for a in all_args(fn)} | assigned_names(fn.body)
+        params = {a.arg for a in all_args(fn)} | assigned_names((within or fn).body)
         outside = Outside(self, params)
         found = [False]
 

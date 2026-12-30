@@ -180,7 +180,10 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
 - `min` and `max` of two ints, and `@torch.no_grad()` and `@torch.inference_mode()` on a method.
 
 Anything else gets an explicit error, and the rest of the file is still checked. That covers `while` and
-`return` in a loop, lambdas, and module-level values.
+`return` in a loop, lambdas, and module-level values other than numbers and strings.
+
+Code at the top level of a file is checked too. What isn't supported there is skipped, and a note says so.
+See [docs/54](../docs/54-top-level-code.md).
 
 ## Optional parameters
 

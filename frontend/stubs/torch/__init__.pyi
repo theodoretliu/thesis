@@ -667,3 +667,7 @@ def chunk(input: Shaped[Tensor, "*A"], chunks: Literal[3], dim: int = 0) -> tupl
 @overload
 def chunk(input: Shaped[Tensor, "*A"], chunks: Literal[4], dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"]]:
     assert 4 * (A[dim] // 4) == A[dim]
+
+
+# only for its effect
+def manual_seed(seed: int) -> None: ...

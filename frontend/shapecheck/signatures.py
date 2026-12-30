@@ -58,6 +58,11 @@ class FrontendError(Exception):
         self.line = getattr(node, "lineno", None)
 
 
+class Mistake(FrontendError):
+    """An error in the program, and not just something that isn't supported. At
+    the top level of a file, where the rest is skipped, only these are errors."""
+
+
 # a None argument, or an Optional parameter's None default. it selects a
 # signature rather than being passed, so it's never in the IR
 NONE: Json = ["None"]

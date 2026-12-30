@@ -85,6 +85,7 @@ methods check.
 | scripts | A function may make a module and call it, as tests do | done | [51-modules-made-in-functions.md](51-modules-made-in-functions.md) |
 | scripts | A function may make a config, and asserts pass through lists of layers | done | [52-configs-made-in-functions.md](52-configs-made-in-functions.md) |
 | scripts | Training steps: optimizers, losses, random batches, and locals used after a loop | done | [53-training-steps.md](53-training-steps.md) |
+| scripts | Code at the top level of a file, without the statements that aren't supported | done | [54-top-level-code.md](54-top-level-code.md) |
 
 ## Scorecard after steps 0–9
 
