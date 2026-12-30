@@ -420,6 +420,9 @@ An `ok` means that no shape error can happen, for any sizes, as long as:
   only in a branch, if the call is known to go there. See
   [docs/46-asserts-through-calls.md](../docs/46-asserts-through-calls.md)
 
+An assert that's always reached and can't hold, given the ones before it, is an error too. See
+[docs/50-asserts-that-fail.md](../docs/50-asserts-that-fail.md).
+
 A function that only returns one of the file's modules, like `def small() -> Net: return
 Net(224, 16, 7)`, is checked to make one that can run: `forward` is called with those
 settings, on an input of the shape it declares. See

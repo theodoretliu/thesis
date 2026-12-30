@@ -2819,6 +2819,20 @@ let keep_inferred (saved : constr list) : unit =
 let inferred_so_far () : constr list =
   match !inference with Some inf -> inf.inferred | None -> []
 
+(* a fact inferred for the parameters, e.g. n >= 0 *)
+let string_of_inferred = function
+  | Le ((Int _ as k), x) -> string_of_entry x ^ " >= " ^ string_of_entry k
+  | Lt ((Int _ as k), x) -> string_of_entry x ^ " > " ^ string_of_entry k
+  | Le (x, y) -> string_of_entry x ^ " <= " ^ string_of_entry y
+  | Lt (x, y) -> string_of_entry x ^ " < " ^ string_of_entry y
+  | Eq (Mul (b, Div (a, b')), a') when a = a' && b = b' ->
+      let atom = function
+        | (Id _ | Int _) as e -> string_of_entry e
+        | e -> "(" ^ string_of_entry e ^ ")"
+      in
+      atom a ^ " % " ^ atom b ^ " == 0"
+  | c -> show_constr c
+
 (* what a condition with this result says, as tests of names that a constr can
    state, and whether that's all that it says *)
 let rec tests_of (c : cond) (holds : bool) : (constr * bool) list * bool =
@@ -4020,8 +4034,14 @@ let look_up (env : (string * callee) list) (f : string) : callee option =
   Hashtbl.replace looked_up f callee;
   callee
 
+(* for each function checked last with one, the assert that's always reached and
+   that can't hold. it isn't a type error: the function never returns, so it
+   never gets a shape wrong. it may be a case that a caller can't choose *)
+let failing : (string, string) Hashtbl.t = Hashtbl.create 16
+
 let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     constr list * constr list * entry option list =
+  Hashtbl.remove failing fd.name;
   let in_fn what f =
     try f () with
     | TypeError m -> raise (TypeError ("in " ^ fd.name ^ what ^ ": " ^ m))
@@ -4337,6 +4357,32 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     | None -> raise (TypeError ("unbound variable " ^ x))
   in
   let splits = ref 0 and max_splits = 4 in
+  (* whether this is in a branch or a loop, and whether there was a return *)
+  let nested = ref false and left = ref false in
+  let within_block f =
+    let saved = !nested in
+    nested := true;
+    Fun.protect f ~finally:(fun () -> nested := saved)
+  in
+  (* note an assert that's always reached, and that can't hold, given what is
+     known. what's inferred may be more than running it needs, so that's said *)
+  let can_hold (label : string) (e : Z3.Expr.expr) : unit =
+    if
+      (not !nested) && (not !left)
+      && (not (Hashtbl.mem failing fd.name))
+      && Z3utils.within Z3utils.quick_ms (fun () -> Z3utils.check [ e ])
+         = Z3.Solver.UNSATISFIABLE
+      && satisfiable ()
+    then
+      let given = fd.sg.inferred @ List.rev (inferred_so_far ()) in
+      Hashtbl.replace failing fd.name
+        ("in " ^ fd.name ^ label ^ ": this assert always fails"
+        ^
+        if given = [] then ""
+        else
+          ", given that the function requires "
+          ^ String.concat ", " (List.map string_of_inferred given))
+  in
   (* what the enclosing loop does with its carried locals at a break, and at a
      continue *)
   let on_break = ref (fun (_ : arg list) -> ()) in
@@ -4346,7 +4392,9 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     let path = Option.map (fun inf -> inf.path) !naming in
     on_break := break;
     on_continue := continue;
-    Fun.protect f ~finally:(fun () ->
+    Fun.protect
+      (fun () -> within_block f)
+      ~finally:(fun () ->
         (* a test that one iteration passed says nothing after the loop *)
         Option.iter
           (fun inf -> inf.path <- Option.value ~default:[] path)
@@ -4425,6 +4473,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                                ("Postcondition not provable: "
                               ^ string_of_constr c mapping))))
                   fd.sg.ensures);
+            left := true;
             returns ();
             returned_ints fd.sg.ret !result;
             None
@@ -4449,6 +4498,7 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             let branch e stmts =
               Derivation.branch @@ fun () ->
               on_path locals test (e == c) e @@ fun () ->
+              within_block @@ fun () ->
               given
                 ~expand:(Option.map (StringMap.map expand_arg))
                 e
@@ -4579,14 +4629,16 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
             (if statable then
                match constr_expr ~positive c mapping' with
                | Ok e ->
+                   can_hold label e;
                    learn e;
                    (* the signature has those that always run *)
                    if not (List.mem c fd.sg.ensures) then pass c mapping'
                | Error _ -> ());
             walk ~loop locals kinds mapping rest
         | Assert c ->
-            let c = here (fun () -> condition locals c) in
-            Z3utils.add [ c ];
+            let e = here (fun () -> condition locals c) in
+            can_hold label e;
+            Z3utils.add [ e ];
             walk ~loop locals kinds mapping rest
         | Loop (carried, body) ->
             (* checking the body once, from the locals before it, covers

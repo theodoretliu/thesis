@@ -60,8 +60,9 @@ It took two things: checking what `small` makes, and passing on what only one ca
 
 ## Limitations
 
-- Only a function whose body is asserts and one `return` of a constructor is looked at. `net = Net(...)` and then `return net` isn't, and
-  neither is a network that's made at the top level of a file.
+- Only a function whose body is asserts and one `return` of a constructor is looked at. (`net = Net(...)` and then `return net` is the same since
+  [docs/50](50-asserts-that-fail.md). It was an error.) A network that's made at the top level of a file isn't.
 - `if a or b:` gives no condition, and neither does a test of a float, a string or a tensor.
-- Two asserts that contradict each other make a function that never returns, and that isn't reported.
+- Two asserts that contradict each other make a function that never returns, and that wasn't reported. It is since
+  [docs/50](50-asserts-that-fail.md).
 - For a wrong program, Lean can be left with a step that it can't prove in functions that the checker accepts. In one of the edits to `sam.py`, there are four.

@@ -4748,3 +4748,76 @@ class CasesThatFail(Checks):
             good=["5, 3, 0", "7, 4, 0"],
             bad=[],
         )
+
+    def test_made_networks_with_a_name(self):
+        src = self.NET.replace(
+            "return Net(14, 8, 7)", "net = Net(14, 8, 7)\n            return net"
+        )
+        self.assertIn("return net", src)
+        self.runs(src)
+        self.rejects(src.replace("8, 7)", "8, 5)"), "in make: what this makes can't run")
+
+
+class AssertsThatFail(Checks):
+    """An assert that can't hold wherever the function is called from."""
+
+    def body(self, *lines: str) -> str:
+        body = "".join(f"    {s}\n" for s in lines)
+        return f'def f(x: Float[Tensor, "b n"], k: int) -> Float[Tensor, "b n"]:\n{body}'
+
+    def test_contradictions(self):
+        for lines in [
+            ("assert k > 3", "assert k < 2", "return x"),
+            ("assert k > 3 and k < 2", "return x"),
+            ("assert x.shape[1] % 4 == 0", "assert x.shape[1] % 4 == 2", "return x"),
+            ("assert x.shape[1] < 0", "return x"),
+            ("assert k == 3", "m = 2 * k", "assert m != 6", "return x"),
+            ("if k > 3:", "    x = x + 1", "assert k > 4 and k < 4", "return x"),
+            ("assert k > 3", "assert k < 2", "return x.view(7)"),
+        ]:
+            with self.subTest(lines):
+                self.rejects(self.body(*lines), "in f, `assert", "this assert always fails")
+
+    def test_what_may_hold(self):
+        for lines in [
+            ("assert k > 3", "assert k > 2", "return x"),
+            ("if k > 3:", "    return x", "assert k > 5", "return x"),
+            ("if k > 3:", '    assert k < 2, "unreachable"', "return x"),
+            ("for i in range(k):", "    assert i > k", "return x"),
+            ('assert False, "not written yet"',),
+            ("if k > 3:", "    return x", "assert False"),
+        ]:
+            with self.subTest(lines):
+                self.accepts(self.body(*lines))
+
+    def test_in_one_case(self):
+        """A setting that can't have some value is fine, if it may have another."""
+        src = """
+            class A(nn.Module):
+                def __init__(self, k: int, wide: bool):
+                    super().__init__()
+                    self.k = k
+                    self.wide = wide
+
+                def forward(self, x: Float[Tensor, "b n"]) -> Float[Tensor, "b n"]:
+                    k = 1 if self.wide else 4
+                    assert k > 3
+                    if self.wide:
+                        x = x + 1
+                    return x
+        """
+        self.accepts(src)
+        self.rejects(src.replace("else 4", "else 2"), "in A.forward", "this assert always fails")
+
+    def test_what_is_inferred(self):
+        """The slice doesn't need t <= n to run, so the message says it's inferred."""
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "b n"], t: int) -> Float[Tensor, "b t"]:
+                y = x[:, :t] + torch.zeros(x.size(0), t)
+                assert t > x.size(1)
+                return y
+            """,
+            "this assert always fails, given that the function requires",
+            "t <= n",
+        )

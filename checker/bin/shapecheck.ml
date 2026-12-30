@@ -1,9 +1,11 @@
 (* shapecheck [--derivation] [FILE]: check a program in the JSON IR (from FILE, or stdin) and
    print one result per function as JSON:
      {"results": [{"name": "f", "error": null | "message",
-                   "inferred": ["n >= 0", ...], "assumed": [...]}, ...]}
+                   "inferred": ["n >= 0", ...], "assumed": [...],
+                   "fails": null | "message"}, ...]}
    inferred lists the preconditions the checker added to f's signature, and
-   assumed what it assumed of ints whose values it doesn't model. the
+   assumed what it assumed of ints whose values it doesn't model. fails says
+   which assert always stops the function, which isn't an error by itself. the
    exit code is 0 when everything checks, 1 when something doesn't, and 2 when
    the input isn't valid IR.
    with --derivation, the output also has the choices made in checking each
@@ -35,20 +37,6 @@ let rec is_assumption (c : constr) : bool =
   | Eq (a, b) | Le (a, b) | Lt (a, b) -> entry a || entry b
   | When (c, c') -> is_assumption c || is_assumption c'
   | BroadcastsTo _ -> false
-
-(* a fact inferred for the parameters, e.g. n >= 0 *)
-let string_of_inferred = function
-  | Le ((Int _ as k), x) -> string_of_entry x ^ " >= " ^ string_of_entry k
-  | Lt ((Int _ as k), x) -> string_of_entry x ^ " > " ^ string_of_entry k
-  | Le (x, y) -> string_of_entry x ^ " <= " ^ string_of_entry y
-  | Lt (x, y) -> string_of_entry x ^ " < " ^ string_of_entry y
-  | Eq (Mul (b, Div (a, b')), a') when a = a' && b = b' ->
-      let atom = function
-        | (Id _ | Int _) as e -> string_of_entry e
-        | e -> "(" ^ string_of_entry e ^ ")"
-      in
-      atom a ^ " % " ^ atom b ^ " == 0"
-  | c -> show_constr c
 
 (* bodies may infer preconditions, which callers' bodies then have to prove,
    and may infer in turn. what the calls in a body assert is so for its callers
@@ -472,6 +460,10 @@ let () =
                             | None -> `Null );
                           ("inferred", facts inferred);
                           ("assumed", facts assumed);
+                          ( "fails",
+                            match Hashtbl.find_opt failing name with
+                            | Some m -> `String m
+                            | None -> `Null );
                         ])
                     results) );
            ]

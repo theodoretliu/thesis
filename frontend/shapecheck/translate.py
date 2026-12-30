@@ -1032,6 +1032,8 @@ class Translator(Dtypes):
                     else m
                     for m in node.body
                 ]
+            elif isinstance(node, ast.FunctionDef) and node.name in makers:
+                node = returning_call(node)
             new.body.append(node)
         return new
 
@@ -3378,6 +3380,8 @@ class Translator(Dtypes):
         caller that gives None it's better to say where that matters."""
         if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
             return any(self.never(v) for v in test.values)
+        if isinstance(test, ast.Constant):
+            return not test.value  # `assert False, "not written yet"` is like raise
         if any(isinstance(n, ast.Name) and n.id in self.nones for n in ast.walk(test)):
             return False
         try:
@@ -5405,6 +5409,25 @@ def all_args(fn: ast.FunctionDef) -> list[ast.arg]:
     a = fn.args
     args = a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg]
     return [x for x in args if x is not None]
+
+
+def returning_call(fn: ast.FunctionDef) -> ast.FunctionDef:
+    """fn, where `net = Net(...)` and then `return net` is `return Net(...)`."""
+    if len(fn.body) < 2:
+        return fn
+    *before, a, r = fn.body
+    if (
+        isinstance(a, ast.Assign)
+        and len(a.targets) == 1
+        and isinstance(a.targets[0], ast.Name)
+        and isinstance(a.value, ast.Call)
+        and isinstance(r, ast.Return)
+        and isinstance(r.value, ast.Name)
+        and r.value.id == a.targets[0].id
+    ):
+        fn = copy.copy(fn)
+        fn.body = [*before, ast.copy_location(ast.Return(a.value), a)]
+    return fn
 
 
 def returned_module(fn: ast.FunctionDef) -> ast.expr:

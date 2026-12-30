@@ -9,6 +9,7 @@ and functions that make them. Python runs the calls, and forward of what's made,
 error in one that runs is a false alarm. No torch is needed, since only ints matter here.
 """
 
+import itertools
 import pathlib
 import random
 import re
@@ -144,6 +145,26 @@ def compare(seed: int) -> Counter[str]:
             str(e) for e in check_file(path, load_stubs([DEFAULT_STUBS]), checker_path()).errors
         )
     n: Counter[str] = Counter()
+    # a function that's said to always stop at an assert never returns
+    for name in set(re.findall(r"in (f\d|[AB]\.forward), .*: this assert always fails", errors)):
+        n["always fails"] += 1
+        for q in itertools.product(range(-1, 9), range(-1, 9), (True, False)):
+            made = [space[name]] if name[0] == "f" else []
+            if not made:
+                made = [
+                    space[name[0]](k, j, go)
+                    for k, j, go in itertools.product(range(5), range(5), (True, False))
+                ]
+            for f in made:
+                try:
+                    f(0) if name[0] == "B" else f(0, *q)
+                except AssertionError:
+                    continue
+                print(f"seed {seed}, {name}{q}: a false alarm\n{src}\n{errors}\n")
+                n["runs, an error"] += 1
+                return n
+            if name[0] == "B":
+                break
     for name in [f"{kind}{i}" for kind in ("main", "make") for i in range(calls)]:
         said = re.search(f"in {name}[,:]", errors) is not None
         try:

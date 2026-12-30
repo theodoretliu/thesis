@@ -1,7 +1,19 @@
 {
   "results": [
-    { "name": "steps", "error": null, "inferred": [], "assumed": [] },
-    { "name": "until", "error": null, "inferred": [], "assumed": [] }
+    {
+      "name": "steps",
+      "error": null,
+      "inferred": [],
+      "assumed": [],
+      "fails": null
+    },
+    {
+      "name": "until",
+      "error": null,
+      "inferred": [],
+      "assumed": [],
+      "fails": null
+    }
   ],
   "derivation": [
     {

@@ -94,13 +94,25 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     # a function with Optional parameters is several checker functions
     lines = {v: t.functions[name].node.lineno for v, name in t.owners.items()}
     results = run_checker(program, checker) if program["functions"] else []
+    # an assert that can't hold in one case is what rules the case out. it's an error
+    # if there's one in all of them
+    bodies = {f["name"] for f in program["functions"] if f["body"] is not None}
+    works = {
+        t.owners.get(r["name"], r["name"])
+        for r in results
+        if r["name"] in bodies and r["fails"] is None
+    }
+    for r in results:
+        if r["fails"] is not None and t.owners.get(r["name"], r["name"]) not in works:
+            r["error"] = r["fails"]
+    failing = {t.owners.get(r["name"]) for r in results if r["error"] is not None}
     # a network that a function makes can't run if no way to call it works
     networks: dict[str, list[str | None]] = {}
     for r in results:
         if r["name"] in t.made_by:
             networks.setdefault(t.made_by[r["name"]], []).append(r["error"])
     results = [r for r in results if r["name"] not in t.made_by]
-    unable = {name for name, es in networks.items() if None not in es}
+    unable = {name for name, es in networks.items() if None not in es} - failing
     for name in sorted(unable):
         m = LOCATED.match(networks[name][0])
         line, message = (int(m.group(2)), m.group(3)) if m else (lines[name], networks[name][0])
