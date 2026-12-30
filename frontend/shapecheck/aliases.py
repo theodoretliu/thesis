@@ -93,6 +93,11 @@ class Renaming(ast.NodeTransformer):
         if not isinstance(f, ast.Attribute):
             return e
         q = self.qualname(f)
+        if q == "torch.accelerator.current_accelerator" and self.imports.get("torch") == "torch":
+            made = ast.parse('torch.device("cuda")', mode="eval").body
+            for n in ast.walk(made):
+                ast.copy_location(n, e)
+            return made
         if q == "torch.nn.functional.interpolate":
             return smaller(e)
         if q is not None and q != f"torch.{f.attr}" or q is None and f.attr in self.own:

@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import calls, gather, ir, toplevel, values
+from . import calls, gather, ir, toplevel, values, vision
 from .signatures import FrontendError
 from .translate import Stubs, load_stubs, translate
 
@@ -162,6 +162,7 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
         errors.append((line, f"in {name}: what this makes can't run: {message}"))
     seen = set()
     impossible = []
+    unsure = set()  # constructors that may only work for some sizes
     for r in results:
         if r["error"] is None:
             continue
@@ -174,6 +175,17 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
             # a case of a class that can't work, and that nothing makes
             impossible.append((int(m.group(2)), f"{m.group(1)} can't run: {m.group(3)}"))
             r["error"] = None
+            continue
+        cls, _, method = t.owners.get(r["name"], r["name"]).rpartition(".")
+        if (
+            m
+            and method == "__init__"
+            and t.specialised.get(cls, cls) in t.hinted
+            and ALWAYS_FAILS not in m.group(3)
+        ):
+            why = f"`{m.group(1)}` isn't checked: it may not work for every size: {m.group(3)}"
+            impossible.append((int(m.group(2)), why))
+            unsure.add(t.owners.get(r["name"], r["name"]))
             continue
         if m:
             # the same error in several cases of a function is reported once
@@ -210,7 +222,9 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     origins = {
         n: [n]
         for n in t.functions
-        if n.rpartition(".")[0] not in t.specialised and n != toplevel.NAME
+        if n.rpartition(".")[0] not in t.specialised
+        and n != toplevel.NAME
+        and not n.startswith(vision.PREFIX)
     }
     origins |= t.origins
 
@@ -224,7 +238,10 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
             for c in (v.cases if v else [None])
         ]
 
-    checked = sum(any(each(ns, lambda c: c.body is not None)) for ns in origins.values())
+    checked = sum(
+        any(each(ns, lambda c: c.body is not None)) and not unsure.intersection(ns)
+        for ns in origins.values()
+    )
     passed = [n for n, ns in origins.items() if (xs := each(ns, lambda c: ok[c.name])) and all(xs)]
     # what can't work whatever the shapes are is said once, and not also as something
     # that isn't supported
@@ -242,7 +259,7 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
                 message = message.replace(f"in {toplevel.NAME}", f"in {name}", 1)
         if line in t.gathered_lines:
             message = gather.said(message)
-        return line, values.said(calls.unmarked(message))
+        return line, vision.said(values.said(calls.unmarked(message)))
 
     errors, notes = [place(*e) for e in errors], [place(*n) for n in notes]
     errors.sort(key=lambda e: e[0])

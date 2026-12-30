@@ -76,6 +76,11 @@ inductive Cmd
   | brk
   | cont
 
+/-- a and then b, with b after the last command of a: (x; y); b is x; (y; b). -/
+def Cmd.andThen : Cmd → Cmd → Cmd
+  | .seq x y, b => .seq x (y.andThen b)
+  | a, b => .seq a b
+
 /-- A primitive: the arguments it accepts, and what it may return for them. It
 always returns something for arguments it accepts. -/
 structure Prim where

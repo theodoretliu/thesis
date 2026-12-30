@@ -5,7 +5,7 @@
 Each program is checked by the rules in calculus.py and, if it's there, by the
 real checker. Whatever either accepts is run on the arguments that its signature
 allows, in the box. A shape error, or a result of another shape, is reported with
-the program, and the exit code is 1. With --confirm, proofs/'s checker is given the
+the program, and the exit code is 1, as it is if the checker crashes. With --confirm, proofs/'s checker is given the
 real one's derivations, and only what it says yes to counts: it has to reject what a
 broken checker accepts.
 """
@@ -26,6 +26,7 @@ from library import INT, LIBRARY, PRIMS, SIGS, A, sig
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "checker/_build/default/bin/shapecheck.exe"
 MAX_WORLDS = 3000
+CRASHED = []  # the programs that the checker crashed on, which aren't tested
 
 PARAMS = [
     [("x", A("a"))],
@@ -519,6 +520,8 @@ def real(checker, programs, confirm=None):
 
     def rename(j, i):
         if isinstance(j, list):
+            if j == ["Unknown", []]:
+                return ["Truth", ["Scalar"]]
             if j and j[0] == "Call" and j[1] in ("f0", "f1"):
                 return ["Call", f"{j[1]}_{i}", rename(j[2], i)]
             return [rename(x, i) for x in j]
@@ -540,6 +543,7 @@ def real(checker, programs, confirm=None):
     if not p.stdout:  # find which one it is
         if len(programs) == 1:
             print("CRASH", p.stderr.strip(), json.dumps(programs[0]), flush=True)
+            CRASHED.append(programs[0])
             why = "crash: " + p.stderr.strip()
             failed = {"error": why, "inferred": [], "assumed": []}
             return [{f: failed for f in programs[0]}]
@@ -552,6 +556,7 @@ def real(checker, programs, confirm=None):
         if "the checker itself failed" in (r["error"] or ""):
             i = int(r["name"].split("_")[1])
             print("CRASH", r["error"], json.dumps(programs[i]), flush=True)
+            CRASHED.append(programs[i])
     return [{f: out[f"{f}_{i}"] for f in fns} for i, fns in enumerate(programs)]
 
 
@@ -713,7 +718,8 @@ def main():
     for k, v in why.most_common(16):
         print(f"{v:8} {k}")
     print(f"{bad} counterexamples")
-    sys.exit(bad > 0)
+    print(f"{len(CRASHED)} programs that the checker crashed on")
+    sys.exit(bad > 0 or bool(CRASHED))
 
 
 def reason(m):

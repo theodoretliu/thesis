@@ -221,6 +221,15 @@ theorem Safe.of_step {P R k c} (hf : ¬ c.final)
   have hp := (progress P c).resolve_left hf
   cases c <;> first | exact ⟨hp, h⟩ | exact absurd trivial hf
 
+theorem Safe.pred {P R} : ∀ {k c}, Safe P R (k + 1) c → Safe P R k c
+  | 0, _, _ => trivial
+  | _ + 1, .err, h => h.elim
+  | _ + 1, .halt, _ => trivial
+  | _ + 1, .fin _, h => h
+  | _ + 1, .run .., h => ⟨h.1, fun _ hs => Safe.pred (h.2 _ hs)⟩
+  | _ + 1, .iter .., h => ⟨h.1, fun _ hs => Safe.pred (h.2 _ hs)⟩
+  | _ + 1, .retv .., h => ⟨h.1, fun _ hs => Safe.pred (h.2 _ hs)⟩
+
 /-- The locals η are ones the exit describes, for some values of its own
 variables: those in scope outside keep ρ's. -/
 def Exit.sat (X : Exit) (ρ : Valn) (η : Env) : Prop :=
@@ -432,9 +441,107 @@ theorem unfold_sat {S : State} {ρ η s d l t} (hw : S.wf) (hs : S.sat ρ η)
 
 /-! ## The main lemma -/
 
+/-- The same work left to do, where the first has b.andThen c and the second has
+b, and then c. -/
+inductive Later : Stack → Stack → Prop
+  | here {b c K} : Later (.seq (b.andThen c) K) (.seq b (.seq c K))
+  | seq {c K K'} : Later K K' → Later (.seq c K) (.seq c K')
+  | loop {x c i hi K K'} : Later K K' → Later (.loop x c i hi K) (.loop x c i hi K')
+  | call {x η K K'} : Later K K' → Later (.call x η K) (.call x η K')
+
+inductive LaterC : Cfg → Cfg → Prop
+  | cmd {b c η K} : LaterC (.run (b.andThen c) η K) (.run b η (.seq c K))
+  | run {c η K K'} : Later K K' → LaterC (.run c η K) (.run c η K')
+  | iter {x c i hi η K K'} : Later K K' → LaterC (.iter x c i hi η K) (.iter x c i hi η K')
+  | retv {v K K'} : Later K K' → LaterC (.retv v K) (.retv v K')
+
+/-- The first is at most one step behind the second. -/
+theorem LaterC.safe {P R} : ∀ {j C C'}, LaterC C C' → Safe P R (j + 1) C → Safe P R j C'
+  | 0, _, _, _, _ => trivial
+  | j + 1, _, _, .cmd (b := b), h => by
+    cases b
+    case seq x y =>
+      refine Safe.of_step (by simp [Cfg.final]) fun c' hstep => ?_
+      cases hstep
+      exact LaterC.safe (.run .here) (h.2 _ .seq)
+    all_goals exact h.2 _ .seq
+  | j + 1, _, _, .iter hK, h => by
+    refine Safe.of_step (by simp [Cfg.final]) fun c' hstep => ?_
+    cases hstep with
+    | iterMore hi => exact LaterC.safe (.run (.loop hK)) (h.2 _ (.iterMore hi))
+    | iterDone hi => exact LaterC.safe (.run hK) (h.2 _ (.iterDone hi))
+  | j + 1, _, _, .retv hK, h => by
+    refine Safe.of_step (by simp [Cfg.final]) fun c' hstep => ?_
+    cases hK with
+    | here =>
+      cases hstep
+      cases j with
+      | zero => trivial
+      | succ j =>
+        refine Safe.of_step (by simp [Cfg.final]) fun c' hstep => ?_
+        cases hstep
+        exact (h.2 _ .retSeq |> Safe.pred |> Safe.pred)
+    | seq hK => cases hstep; exact LaterC.safe (.retv hK) (h.2 _ .retSeq)
+    | loop hK => cases hstep; exact LaterC.safe (.retv hK) (h.2 _ .retLoop)
+    | call hK => cases hstep; exact LaterC.safe (.run hK) (h.2 _ .retCall)
+  | j + 1, _, _, .run hK, h => by
+    refine Safe.of_step (by simp [Cfg.final]) fun c' hstep => ?_
+    cases hstep with
+    | seq => exact LaterC.safe (.run (.seq hK)) (h.2 _ .seq)
+    | skipSeq =>
+      cases hK with
+      | here => exact LaterC.safe .cmd (h.2 _ .skipSeq)
+      | seq hK => exact LaterC.safe (.run hK) (h.2 _ .skipSeq)
+    | skipLoop => cases hK with | loop hK => exact LaterC.safe (.iter hK) (h.2 _ .skipLoop)
+    | skipNil => cases hK
+    | skipCall => cases hK with | call hK => exact (h.2 _ .skipCall).elim
+    | set hv => exact LaterC.safe (.run hK) (h.2 _ (.set hv))
+    | setErr hv => exact (h.2 _ (.setErr hv)).elim
+    | callFn ha hf => exact LaterC.safe (.run (.call hK)) (h.2 _ (.callFn ha hf))
+    | callPrim ha hf hd ho => exact LaterC.safe (.run hK) (h.2 _ (.callPrim ha hf hd ho))
+    | callErr ha hf hd => exact (h.2 _ (.callErr ha hf hd)).elim
+    | callArgs ha => exact (h.2 _ (.callArgs ha)).elim
+    | ret hv => exact LaterC.safe (.retv hK) (h.2 _ (.ret hv))
+    | retErr hv => exact (h.2 _ (.retErr hv)).elim
+    | raise => cases j <;> trivial
+    | assertT hb => exact LaterC.safe (.run hK) (h.2 _ (.assertT hb))
+    | assertF hb => cases j <;> trivial
+    | assertErr hb => exact (h.2 _ (.assertErr hb)).elim
+    | iteT hb => exact LaterC.safe (.run hK) (h.2 _ (.iteT hb))
+    | iteF hb => exact LaterC.safe (.run hK) (h.2 _ (.iteF hb))
+    | iteErr hb => exact (h.2 _ (.iteErr hb)).elim
+    | loop hy hz => exact LaterC.safe (.iter hK) (h.2 _ (.loop hy hz))
+    | loopErr hn => exact (h.2 _ (.loopErr hn)).elim
+    | brkSeq =>
+      cases hK with
+      | here =>
+        cases j with
+        | zero => trivial
+        | succ j =>
+          refine Safe.of_step (by simp [Cfg.final]) fun c' hstep => ?_
+          cases hstep
+          exact (h.2 _ .brkSeq |> Safe.pred |> Safe.pred)
+      | seq hK => exact LaterC.safe (.run hK) (h.2 _ .brkSeq)
+    | brkLoop => cases hK with | loop hK => exact LaterC.safe (.run hK) (h.2 _ .brkLoop)
+    | brkNil => cases hK
+    | brkCall => cases hK with | call hK => exact (h.2 _ .brkCall).elim
+    | contSeq =>
+      cases hK with
+      | here =>
+        cases j with
+        | zero => trivial
+        | succ j =>
+          refine Safe.of_step (by simp [Cfg.final]) fun c' hstep => ?_
+          cases hstep
+          exact (h.2 _ .contSeq |> Safe.pred |> Safe.pred)
+      | seq hK => exact LaterC.safe (.run hK) (h.2 _ .contSeq)
+    | contLoop => cases hK with | loop hK => exact LaterC.safe (.iter hK) (h.2 _ .contLoop)
+    | contNil => cases hK
+    | contCall => cases hK with | call hK => exact (h.2 _ .contCall).elim
+
 /-- Running c after either branch is running it in both. -/
 theorem split_safe {P R b c₁ c₂ c η K} : ∀ {j},
-    Safe P R j (.run (.ite b (.seq c₁ c) (.seq c₂ c)) η K) →
+    Safe P R j (.run (.ite b (c₁.andThen c) (c₂.andThen c)) η K) →
     Safe P R j (.run (.seq (.ite b c₁ c₂) c) η K)
   | 0, _ => trivial
   | 1, _ => Safe.of_step (by simp [Cfg.final]) fun _ _ => trivial
@@ -443,8 +550,8 @@ theorem split_safe {P R b c₁ c₂ c η K} : ∀ {j},
     cases hstep
     refine Safe.of_step (by simp [Cfg.final]) fun c' hstep => ?_
     cases hstep with
-    | iteT hb => exact (h.2 _ (.iteT hb)).2 _ .seq
-    | iteF hb => exact (h.2 _ (.iteF hb)).2 _ .seq
+    | iteT hb => exact LaterC.safe .cmd (h.2 _ (.iteT hb))
+    | iteF hb => exact LaterC.safe .cmd (h.2 _ (.iteF hb))
     | iteErr hb => exact (h.2 _ (.iteErr hb)).elim
 
 theorem typed_safe {O G P R} {k : Nat} (hfun : ∀ j, j < k → FunsSafe P G R j)

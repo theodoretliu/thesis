@@ -65,12 +65,14 @@ from . import (
     conditions,
     datasets,
     gather,
+    hints,
     ir,
     kinds,
     patterns,
     plain,
     toplevel,
     training,
+    vision,
 )
 from .aliases import without_aliases
 from .batches import Batches, Data, unpacked
@@ -870,6 +872,7 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
         self.functions: dict[str, Function] = {}
         self.unannotated: set[str] = set()
         self.start_methods()
+        self.hinted: set[str] = set()  # the classes whose constructor's hints are inferred
         self.env: dict[str, list[Json]] = {}  # the stub callees used
         self.errors: list[Error] = []
         self.shapeless = False  # whether the file says no shapes: see plain.py
@@ -3421,6 +3424,18 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
                 self.condition(a)
         return True
 
+    def formatted(self, e: ast.expr) -> list[ast.expr] | None:
+        """What "{} of {}".format(i, n) puts in the string, if e is that."""
+        if not (isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute)):
+            return None
+        if e.func.attr != "format" or any(isinstance(a, ast.Starred) for a in e.args):
+            return None
+        if any(k.arg is None for k in e.keywords):
+            return None
+        if self.value_kind(e.func.value) != training.STRING:
+            return None
+        return [*e.args, *(k.value for k in e.keywords)]
+
     def is_print(self, e: ast.expr) -> bool:
         return isinstance(e, ast.Call) and self.is_builtin(e.func, "print")
 
@@ -3448,7 +3463,9 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
             values = [a]
             if isinstance(a, ast.JoinedStr):
                 values = [v.value for v in a.values if isinstance(v, ast.FormattedValue)]
-            out += [self.term(v) for v in values if self.value_kind(v) != training.STRING]
+            elif self.formatted(a) is not None:
+                values = self.formatted(a)
+            out += [self.term(v) for v in values if self.value_kind(v) is None]
         return out
 
     def loop(self, s: ast.For, kept: list[str], replaced: list[str]) -> Looped:
@@ -3580,7 +3597,7 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
                 first.append(ir.Let(self.assign(targets[0].id), count))
                 self.dtypes[targets[0].id] = NUMBER
             if loaded is not None:
-                first += self.batch(loaded, batch, over)
+                first += self.batch(loaded, batch, over, ir.Var(index) if counted else None)
             for name, always in gathers.items():
                 # a list of what's made of each batch, see gather.py
                 if loaded is not None:
@@ -4587,6 +4604,9 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
                 # device = idx.device: not a shape, so it's only bound
                 if kind == training.PARAMETERS:
                     self.parameters("a list", s.value)
+                elif kind == training.STRING and isinstance(s.value, ast.Call):
+                    for x in self.formatted(s.value) or ():
+                        self.option(x)
                 elif isinstance(s.value, ast.Call):
                     self.training_made(s.value)
                 elif isinstance(s.value, ast.JoinedStr):
@@ -4790,6 +4810,8 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
         if isinstance(e, ast.Attribute):
             if e.attr in PERMUTES and self.instance(e.value) is None:
                 return Permuted(self.text(e), False)
+            if e.attr == "data" and self.instance(e.value) is None:
+                return self.permutation(e.value)
             return None
         if not isinstance(e, ast.Call):
             return None
@@ -5120,6 +5142,11 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
                 return self.operator("neg", [e.operand], e)
             if isinstance(e.op, ast.Invert):
                 return self.operator("invert", [e.operand], e)
+        if self.is_truth(e):
+            test = self.condition(e)
+            if isinstance(test, bool):
+                return ir.Lit(int(test))
+            return ir.If(test, ir.Lit(1), ir.Lit(0))
         if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add):
             parts = self.joined_shapes(e)
             if parts is not None:
@@ -5159,6 +5186,24 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
         if isinstance(e, (ast.ListComp, ast.GeneratorExp)):
             return self.comprehension(e)
         raise FrontendError(f"unsupported expression `{ast.unparse(e)}`", e)
+
+    def is_truth(self, e: ast.expr) -> bool:
+        """Whether e is written to be True or False: `not x`, or and/or of some."""
+        if isinstance(e, ast.UnaryOp):
+            return isinstance(e.op, ast.Not)
+        if isinstance(e, ast.BoolOp):
+            return all(
+                self.is_truth(v)
+                or (isinstance(v, ast.Constant) and isinstance(v.value, bool))
+                or self.is_available(v)
+                for v in e.values
+            )
+        return False
+
+    def is_available(self, e: ast.expr) -> bool:
+        """torch.cuda.is_available() and the like."""
+        q = self.qualname(e.func) if isinstance(e, ast.Call) else None
+        return q is not None and q.startswith("torch.") and q.endswith(".is_available")
 
     def joined_shapes(self, e: ast.expr) -> list[ast.expr] | None:
         """The items of x.shape[:-1] + (n, d), if it's one. Each part must be known to
@@ -5844,10 +5889,14 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
             return training.STRING
         if self.lists_parameters(e):
             return training.PARAMETERS
-        if isinstance(e, ast.IfExp) and ast.unparse(e.test).endswith(".is_available()"):
+        if isinstance(e, ast.IfExp) and (
+            self.is_available(e.test) or isinstance(e.test, ast.Name) or self.is_truth(e.test)
+        ):
             # "cuda" if torch.cuda.is_available() else "cpu"
             kinds = {self.value_kind(e.body), self.value_kind(e.orelse)}
             return kinds.pop() if len(kinds) == 1 else None
+        if self.formatted(e) is not None:
+            return training.STRING
         if isinstance(e, ast.Call):
             return training.CONSTRUCTORS.get(self.qualname(e.func) or "", (None, []))[0]
         if not isinstance(e, ast.Attribute):
@@ -7025,11 +7074,14 @@ def translate(
     except SyntaxError as e:
         t.errors.append(Error(e.lineno or 1, None, f"syntax error: {e.msg}"))
         return {"env": [], "functions": []}, t
+    t.shapeless = plain.is_shapeless(tree)
+    for e, wrong in vision.with_datasets(tree):
+        t.errors.append(Error(e.lineno, toplevel.NAME, wrong))
     misuses, t.probabilities = kinds.find(tree, stubs)  # translating changes the tree
     t.misuses = {m.line: m for m in misuses}
     without_aliases(tree)
     without_tries(tree)
-    t.shapeless = plain.is_shapeless(tree)
     if t.shapeless:
         plain.without_hints(tree)
+        t.hinted = hints.infer(tree)
     return t.translate(tree), t

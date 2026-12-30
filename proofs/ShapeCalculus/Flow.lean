@@ -613,8 +613,8 @@ def flow (p : Setup κ) : Nat → CS → Cmd → List Hint → Except String (Ou
         match hs with
         | .ite true h₁ h₂ :: _ => do
           let φ ← need (b.fact (look c.env)) "a test of what isn't an int"
-          let (o₁, _) ← flow p fuel (c.assume φ) (.seq c₁ rest) h₁
-          let (o₂, _) ← flow p fuel (c.assume (.not φ)) (.seq c₂ rest) h₂
+          let (o₁, _) ← flow p fuel (c.assume φ) (c₁.andThen rest) h₁
+          let (o₂, _) ← flow p fuel (c.assume (.not φ)) (c₂.andThen rest) h₂
           return (⟨o₁.obls ++ o₂.obls, o₁.norm ++ o₂.norm, o₁.brk ++ o₂.brk, o₁.cont ++ o₂.cont⟩, [])
         | hs => flowSeq p fuel c (.ite b c₁ c₂) rest hs
       | .seq a rest => flowSeq p fuel c a rest hs

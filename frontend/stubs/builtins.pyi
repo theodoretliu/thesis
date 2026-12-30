@@ -97,6 +97,14 @@ def data_batch(x: Shaped[Tensor, "n *A"], size: int) -> Shaped[Tensor, "size *A"
 def data_batch(x: Shaped[Tensor, "n *A"], size: int) -> Shaped[Tensor, "k *A"]:
     assert size >= 1
     assert 1 <= k and k <= size and k <= n
+# the one at an index, in a loop that counts them: only the last can be smaller
+@overload
+def data_batch_at(x: Shaped[Tensor, "n *A"], size: int, i: int) -> Shaped[Tensor, "size *A"]:
+    assert size >= 1 and n == size * (n // size)
+@overload
+def data_batch_at(x: Shaped[Tensor, "n *A"], size: int, i: int) -> Shaped[Tensor, "k *A"]:
+    assert size >= 1
+    assert 1 <= k and k <= size and k <= n and k == min(size, n - i * size)
 def data_full_batch(x: Shaped[Tensor, "n *A"], size: int) -> Shaped[Tensor, "size *A"]:
     assert size >= 1
 def data_like(first: Shaped[Tensor, "k *A"], x: Shaped[Tensor, "n *B"]) -> Shaped[Tensor, "k *B"]: ...

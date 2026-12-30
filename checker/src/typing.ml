@@ -4553,14 +4553,18 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               incr splits;
               Fun.protect ~finally:(fun () -> decr splits) @@ fun () ->
               (* what the branch asserted, when it was checked by itself, may
-                 leave nothing after it that can run *)
-              let branch c stmts first =
-                match branch c stmts with
-                | None, steps -> (None, first @ steps)
-                | r -> r
+                 leave nothing after it that can run. and nothing is after one
+                 that returned *)
+              let branch c stmts (ended, first) =
+                match ended with
+                | Some (Some _) -> (
+                    match branch c (stmts @ rest) with
+                    | None, steps -> (None, first @ steps)
+                    | r -> r)
+                | _ -> (ended, first)
               in
-              let a, on_a = branch c (body @ rest) on_a in
-              let b, on_b = branch not_c (orelse @ rest) on_b in
+              let a, on_a = branch c body (a, on_a) in
+              let b, on_b = branch not_c orelse (b, on_b) in
               Derivation.note (If (true, on_a, on_b));
               match (a, b) with
               | Some (Some a), Some (Some b) ->
@@ -4590,6 +4594,22 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
               Derivation.note (If (false, on_a, on_b));
               walk ~loop l kinds mapping rest
             in
+            let can_split () =
+              (* with nothing after it here, what's after an `if` that it's in
+                 may still need them. a loop does, next time *)
+              not ((rest = [] && loop) || !splits >= max_splits)
+            in
+            (* past a branch that ends, the other one ran, and may itself have
+               left values that couldn't be joined *)
+            let only l e taken =
+              match attempt (fun () -> after l) with
+              | locals ->
+                  Z3utils.add [ e ];
+                  went locals test taken;
+                  continue locals
+              | exception (TypeError _ as err) ->
+                  if can_split () then split c not_c body orelse else raise err
+            in
             match (a, b) with
             | Some (Some la), Some (Some lb) -> (
                 let join () =
@@ -4604,22 +4624,15 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
                 match attempt join with
                 | locals -> continue locals
                 | exception (TypeError why as err) -> (
-                    if rest = [] || !splits >= max_splits then raise err;
+                    if not (can_split ()) then raise err;
                     try split c not_c body orelse
                     with TypeError m ->
                       raise
                         (TypeError
                            (m ^ "\n  checked after each branch, because " ^ why))
                     ))
-            (* past a branch that returns, the other one ran *)
-            | Some (Some l), _ ->
-                Z3utils.add [ c ];
-                went locals test true;
-                continue (after l)
-            | _, Some (Some l) ->
-                Z3utils.add [ not_c ];
-                went locals test false;
-                continue (after l)
+            | Some (Some l), _ -> only l c true
+            | _, Some (Some l) -> only l not_c false
             | Some None, Some None when rest <> [] && satisfiable () ->
                 here (fun () -> raise (TypeError "statements after return"))
             | _ ->

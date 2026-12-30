@@ -27,7 +27,7 @@ def without_hints(tree: ast.Module) -> None:
     isn't a shape, so that each is checked where it's called with some. A constructor
     keeps its own: they say which of its parameters are numbers."""
     for f in ast.walk(tree):
-        if isinstance(f, ast.FunctionDef) and f.name != "__init__":
+        if isinstance(f, ast.FunctionDef) and f.name != "__init__" and not hasattr(f, "added"):
             f.returns = None
             a = f.args
             for x in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]:

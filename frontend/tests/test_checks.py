@@ -33,6 +33,24 @@ def report(src: str) -> Report:
 
 
 class Checks(unittest.TestCase):
+    def test_a_branch_that_ends_in_an_if(self):
+        # y may have either number of dimensions after it
+        for test in ("x.shape[0] > k", "x.shape[0] > 2"):  # the second always holds
+            code = f"""
+                def f(x: Float[Tensor, "5 8"], k: int) -> None:
+                    if {test}:
+                        if k > 1:
+                            y = x.sum()
+                        else:
+                            y = x
+                    else:
+                        y = x
+                    print(y * 2)
+                """
+            with self.subTest(test):
+                self.accepts(code)
+                self.rejects(code.replace("y * 2", "y @ x.T"), "y @ x.T")
+
     def accepts(self, src: str, inferred: "dict[str, list[str]] | None" = None):
         r = report(src)
         self.assertEqual(r.errors, [])

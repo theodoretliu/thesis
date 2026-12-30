@@ -213,6 +213,8 @@ In a file without jaxtyping, what isn't supported is a note and not an error (`p
 [docs/69-plain-scripts.md](../docs/69-plain-scripts.md).
 `methods.py` follows a call to a method without annotations, such as a network's `forward`: see
 [docs/70-followed-networks.md](../docs/70-followed-networks.md).
+`hints.py` infers the type hints of constructors, and `vision.py` knows torchvision's datasets: see
+[docs/71-known-inputs.md](../docs/71-known-inputs.md).
 
 ## Optional parameters
 

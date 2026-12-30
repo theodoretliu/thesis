@@ -47,6 +47,7 @@ SHOWN = {
     "cross_entropy_floats": " (with a target of floats, the probability of each class)",
     "cross_entropy_each": " (with a target of floats and no reduction)",
     "data_batch": " (whose last batch may be smaller)",
+    "data_batch_at": " (in which only the last batch may be smaller)",
     "data_batches": " of a DataLoader",
     "data_full_batches": " of a DataLoader with drop_last",
     "data_lengths": " (the lengths)",
@@ -359,8 +360,11 @@ class Batches:
         helper = "data_full_batches" if data.full else "data_batches"
         return self.helper(helper, "len", [first, ir.Var(data.size)], e)
 
-    def batch(self, data: Data, targets: list[ast.expr], e: ast.AST) -> list[Json]:
-        """The statements that give targets one of a loader's batches."""
+    def batch(
+        self, data: Data, targets: list[ast.expr], e: ast.AST, at: Json | None = None
+    ) -> list[Json]:
+        """The statements that give targets one of a loader's batches, which is the one at
+        an index if that's known."""
         count = len(data.arrays)
         if data.alone != (len(targets) == 1 and not isinstance(targets[0], ast.Tuple)):
             what = "an array" if data.alone else "a list of arrays"
@@ -376,7 +380,10 @@ class Batches:
         for t, a in zip(targets, data.arrays):
             if first is None:
                 helper = "data_full_batch" if data.full else "data_batch"
-                value = self.helper(helper, "the DataLoader", [ir.Var(a), ir.Var(data.size)], e)
+                args = [ir.Var(a), ir.Var(data.size)]
+                if at is not None and not data.full:
+                    helper, args = "data_batch_at", [*args, at]
+                value = self.helper(helper, "the DataLoader", args, e)
                 first = "(the batch)"
                 out.append(ir.At(e.lineno, self.text(e), ir.Let(first, value)))
                 value = ir.Var(first)
