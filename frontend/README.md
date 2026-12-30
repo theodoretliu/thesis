@@ -209,6 +209,8 @@ through attributes, datasets and calls: see [docs/66-followed-dtypes.md](../docs
 `weights.py` keeps the dtype of each network's weights, which `model.half()` changes: see
 [docs/67-converted-networks.md](../docs/67-converted-networks.md).
 `tries.py` rewrites each `try` into an `if`, or into its statements: see [docs/68-tries.md](../docs/68-tries.md).
+In a file without jaxtyping, what isn't supported is a note and not an error (`plain.py`): see
+[docs/69-plain-scripts.md](../docs/69-plain-scripts.md).
 
 ## Optional parameters
 

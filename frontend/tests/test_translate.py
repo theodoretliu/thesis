@@ -10,7 +10,8 @@ STUBS = load_stubs([DEFAULT_STUBS])
 
 
 def program(src, stubs=STUBS):
-    prog, t = translate(textwrap.dedent(src), stubs)
+    # what isn't supported is only an error in a file with shapes: see plain.py
+    prog, t = translate(textwrap.dedent(src) + "\nimport jaxtyping\n", stubs)
     return prog, [e.message for e in t.errors]
 
 

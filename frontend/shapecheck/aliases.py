@@ -25,6 +25,7 @@ class Renaming(ast.NodeTransformer):
     def __init__(self, tree: ast.Module) -> None:
         self.imports: dict[str, str] = {}
         self.own: set[str] = set()  # methods that classes in the file have
+        self.cls: ast.ClassDef | None = None  # the one that it's in
         for n in ast.walk(tree):
             if isinstance(n, ast.Import):
                 for a in n.names:
@@ -44,6 +45,24 @@ class Renaming(ast.NodeTransformer):
             base = self.qualname(e.value)
             return base and f"{base}.{e.attr}"
         return None
+
+    def visit_ClassDef(self, c: ast.ClassDef) -> ast.ClassDef:
+        outer, self.cls = self.cls, c
+        self.generic_visit(c)
+        self.cls = outer
+        return c
+
+    def inherited(self, e: ast.Call) -> ast.Call:
+        """super(Net, self) as super(), and nn.Module.__init__(self) as super().__init__()."""
+        f, args = e.func, [a.id if isinstance(a, ast.Name) else None for a in e.args]
+        if isinstance(f, ast.Name) and f.id == "super" and args == [self.cls.name, "self"]:
+            e.args = []
+        elif isinstance(f, ast.Attribute) and f.attr == "__init__" and args[:1] == ["self"]:
+            if [ast.dump(b) for b in self.cls.bases] == [ast.dump(f.value)]:
+                f.value = ast.copy_location(ast.Call(ast.Name("super", ast.Load()), [], []), e)
+                ast.fix_missing_locations(f.value)
+                e.args = e.args[1:]
+        return e
 
     def visit_BinOp(self, e: ast.BinOp) -> ast.expr:
         """(x,) * 2 is (x, x)."""
@@ -68,6 +87,8 @@ class Renaming(ast.NodeTransformer):
 
     def visit_Call(self, e: ast.Call) -> ast.expr:
         self.generic_visit(e)
+        if self.cls is not None:
+            e = self.inherited(e)
         f = e.func
         if not isinstance(f, ast.Attribute):
             return e

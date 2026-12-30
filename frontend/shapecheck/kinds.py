@@ -63,6 +63,7 @@ RETURNS_SELF = {"to", "cuda", "cpu", "train", "eval", "float", "double", "half",
 RETURNS_SELF |= {"requires_grad_", "to_empty", "apply"}
 COLLATED = {NUMBER, STRING, SHAPE, TUPLE, LIST, NONE}  # what's something else in a batch
 IS_MAIN = "__name__ == '__main__'"
+SUBCLASSED = ("torch.fx", "torch.distributed.tensor", "torch.distributed.fsdp")
 LOOSE = {"batch", "item", "parts", "result"}  # names of tuples whose size isn't said here
 LISTS_OF_NETWORKS = ("torch.nn.ModuleList", "torch.nn.Sequential")
 PLACES = elements.WITH_PLACES | elements.PLACES  # give .values and .indices
@@ -235,6 +236,12 @@ class Flow(elements.Dtypes, Weights):
             isinstance(n, ast.Attribute) and n.attr == "__version__" for n in nodes
         )
         self.attributes: dict[Any, Kind | None] = {}
+        # whether arrays may be of a subclass, like a Proxy or a DTensor
+        self.subclasses = any(
+            isinstance(n, ast.ImportFrom) and (n.module or "").startswith(SUBCLASSED)
+            or isinstance(n, ast.Import) and any(a.name.startswith(SUBCLASSED) for a in n.names)
+            for n in nodes
+        )  # fmt: skip
         self.start_weights(
             nodes,
             [n for n in nodes if isinstance(n, ast.ClassDef)],
@@ -1002,6 +1009,8 @@ class Flow(elements.Dtypes, Weights):
             return None
         if of.tag == ARRAY:
             if x not in self.names.array:
+                if self.subclasses:
+                    return None
                 self.wrong(e, f"{show(e.value)} is an array, which has no `{x}`")
                 return None
             if x in self.names.methods:

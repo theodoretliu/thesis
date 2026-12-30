@@ -68,6 +68,7 @@ from . import (
     ir,
     kinds,
     patterns,
+    plain,
     toplevel,
     training,
 )
@@ -869,6 +870,7 @@ class Translator(Dtypes, Batches, Values, Masks):
         self.unannotated: set[str] = set()
         self.env: dict[str, list[Json]] = {}  # the stub callees used
         self.errors: list[Error] = []
+        self.shapeless = False  # whether the file says no shapes: see plain.py
         # functions that make a module wrongly, which is said, and what follows from it isn't
         self.broken: set[str] = set()
         self.notes: list[Error] = []
@@ -1316,7 +1318,7 @@ class Translator(Dtypes, Batches, Values, Masks):
                 message = f"this always raises {r.what} (on line {r.stmt.lineno})"
                 self.errors.append(Error(fn.lineno, name, message))
             except FrontendError as err:
-                self.errors.append(Error(err.line or fn.lineno, name, err.message))
+                self.limit(err.line or fn.lineno, name, err)
             self.broken.add(name)
             return fn
 
@@ -1361,7 +1363,7 @@ class Translator(Dtypes, Batches, Values, Masks):
             sp.run(g, g.node)
         except FrontendError as err:
             name = f"{g.node.name}.__init__"
-            self.errors.append(Error(err.line or g.init.lineno, name, err.message))
+            self.limit(err.line or g.init.lineno, name, err)
 
     def specialisations(self, sp: Specialiser, g: Generic) -> list[ast.stmt]:
         name = g.node.name
@@ -1377,7 +1379,7 @@ class Translator(Dtypes, Batches, Values, Masks):
                 f"what this makes depends on {names}, so it's checked for the values that "
                 f"`{name}(...)` is given in this file, and there are none"
             )
-            self.errors.append(Error(g.init.lineno, f"{name}.__init__", message))
+            self.limit(g.init.lineno, f"{name}.__init__", FrontendError(message))
             return []
         if not g.leaves:
             message = "this always raises an exception"
@@ -1404,7 +1406,7 @@ class Translator(Dtypes, Batches, Values, Masks):
 
     def report_unrolled(self, g: Generic) -> None:
         for name, err in self.unroll_errors:
-            self.errors.append(Error(err.line or g.init.lineno, name, err.message))
+            self.limit(err.line or g.init.lineno, name, err)
         self.unroll_errors = []
 
     def cases(self, f: Function, v: Variant, reported: set[tuple[int, str]]) -> list[Case]:
@@ -1456,8 +1458,13 @@ class Translator(Dtypes, Batches, Values, Masks):
     def problem(self, f: Function, name: str, e: FrontendError) -> None:
         """An error in f, or if it's a dataset's method and what's wrong is only
         that something isn't supported, a note: most read files."""
-        line = e.line or f.node.lineno
-        if f.cls is not None and f.cls.name in self.datasets and not isinstance(e, Mistake):
+        dataset = f.cls is not None and f.cls.name in self.datasets
+        self.limit(e.line or f.node.lineno, name, e, noted=dataset)
+
+    def limit(self, line: int, name: str, e: FrontendError, noted: bool = False) -> None:
+        """An error in a function that's to be checked, or a note if what's wrong is
+        only that something isn't supported, and the file says no shapes."""
+        if (noted or self.shapeless) and not isinstance(e, Mistake):
             self.notes.append(Error(line, None, f"`{name}` isn't checked: {e.message}"))
         else:
             self.errors.append(Error(line, name, e.message))
@@ -1933,14 +1940,11 @@ class Translator(Dtypes, Batches, Values, Masks):
             return
         kind = "class" if isinstance(defs[-1].node, ast.ClassDef) else "def"
         line = getattr(bs[-1].node, "lineno", 0)
-        self.errors.append(
-            Error(
-                line,
-                key,
-                f"`{name}` is bound again here, so it may not be the `{kind}` on line "
-                f"{defs[-1].node.lineno}, which is what the checker reads it as",
-            )
+        message = (
+            f"`{name}` is bound again here, so it may not be the `{kind}` on line "
+            f"{defs[-1].node.lineno}, which is what the checker reads it as"
         )
+        self.limit(line, key, FrontendError(message))
 
     def replaced_methods(self, node: ast.ClassDef, tree: ast.Module) -> None:
         """An error for each method of a module class that isn't what a call
@@ -1952,27 +1956,19 @@ class Translator(Dtypes, Batches, Values, Masks):
             self.check_last(name, bs, f"{node.name}.{name}")
         methods = {n for n, bs in bound.items() if isinstance(bs[-1].node, ast.FunctionDef)}
         for name in sorted(methods & HOOKS):
-            self.errors.append(
-                Error(
-                    bound[name][-1].node.lineno,
-                    f"{node.name}.{name}",
-                    f"a module that defines `{name}` isn't supported",
-                )
-            )
+            message = f"a module that defines `{name}` isn't supported"
+            self.limit(bound[name][-1].node.lineno, f"{node.name}.{name}", FrontendError(message))
         for n in ast.walk(tree):
             if (
                 isinstance(n, ast.Attribute)
                 and not isinstance(n.ctx, ast.Load)
                 and n.attr in methods
             ):
-                self.errors.append(
-                    Error(
-                        n.lineno,
-                        f"{node.name}.{n.attr}",
-                        f"`{ast.unparse(n)}` is assigned here, so a call to the method "
-                        f"`{n.attr}` may not run its `def`",
-                    )
+                message = (
+                    f"`{ast.unparse(n)}` is assigned here, so a call to the method "
+                    f"`{n.attr}` may not run its `def`"
                 )
+                self.limit(n.lineno, f"{node.name}.{n.attr}", FrontendError(message))
 
     def is_module_def(self, node: ast.ClassDef) -> bool:
         """Whether a class's instances are modules, or datasets, which are
@@ -1982,9 +1978,8 @@ class Translator(Dtypes, Batches, Values, Masks):
         return [self.qualname(b) for b in node.bases] == ["torch.nn.Module"] and not node.keywords
 
     def unsupported_decorator(self, fn: ast.FunctionDef, name: str, d: ast.expr) -> None:
-        self.errors.append(
-            Error(fn.lineno, name, f"the decorator `@{ast.unparse(d)}` isn't supported yet")
-        )
+        message = f"the decorator `@{ast.unparse(d)}` isn't supported yet"
+        self.limit(fn.lineno, name, FrontendError(message))
 
     def class_def(self, node: ast.ClassDef) -> None:
         """An nn.Module subclass: its annotated methods are checked, and its
@@ -2015,7 +2010,8 @@ class Translator(Dtypes, Batches, Values, Masks):
             for s in node.body
             if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name)
         }
-        self.errors += [Error(e.line or node.lineno, node.name, e.message) for e in errors]
+        for e in errors:
+            self.limit(e.line or node.lineno, node.name, e)
         self.classes[node.name] = cls
         for m in methods:
             key = f"{node.name}.{m.name}"
@@ -7027,4 +7023,7 @@ def translate(
     t.misuses = {m.line: m for m in misuses}
     without_aliases(tree)
     without_tries(tree)
+    t.shapeless = plain.is_shapeless(tree)
+    if t.shapeless:
+        plain.without_hints(tree)
     return t.translate(tree), t
