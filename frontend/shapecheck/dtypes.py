@@ -99,6 +99,48 @@ def joined(a: Kind, b: Kind) -> Kind:
 class Dtypes:
     """Mixed into the Translator, whose dtypes are those of its locals."""
 
+    def kept_dtypes(self, loop: ast.For, assigned: set[str]) -> dict[str, Kind]:
+        """The dtypes that names have in each iteration: those the body doesn't assign,
+        and the arrays of ints or bools that each assignment leaves one of the same."""
+        nodes = [n for s in loop.body for n in ast.walk(s)]
+        values: dict[str, list[ast.expr | None]] = {}  # None is something else
+        plain: set[int] = set()  # the targets of plain assignments
+        for n in nodes:
+            target = value = None
+            if isinstance(n, ast.Assign) and len(n.targets) == 1:
+                target, value = n.targets[0], n.value
+            elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name):
+                target = n.target
+                old = ast.copy_location(ast.Name(target.id, ast.Load()), target)
+                value = ast.copy_location(ast.BinOp(old, n.op, n.value), n)
+            if isinstance(target, ast.Name):
+                plain.add(id(target))
+                values.setdefault(target.id, []).append(value)
+        for n in nodes:
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and id(n) not in plain:
+                values.setdefault(n.id, []).append(None)
+        targets = {n.id for n in ast.walk(loop.target) if isinstance(n, ast.Name)}
+        before = self.dtypes
+        kept = {
+            n: k
+            for n, k in before.items()
+            if n not in targets and (n not in assigned or k in (INTS, BOOLS))
+        }
+        try:
+            while True:
+                self.dtypes = kept
+                lost = {
+                    n
+                    for n in assigned & kept.keys()
+                    if any(v is None or self.dtype(v) != kept[n] for v in values.get(n, [None]))
+                }
+                if not lost:
+                    break
+                kept = {n: k for n, k in kept.items() if n not in lost}
+        finally:
+            self.dtypes = before
+        return {n: k for n, k in before.items() if n in kept or n in targets - assigned}
+
     def dtype(self, e: ast.AST | None) -> Kind:
         if isinstance(e, ast.Constant):
             return NUMBER if type(e.value) is int else None
@@ -151,6 +193,16 @@ class Dtypes:
             n = i.value if isinstance(i, ast.Constant) and type(i.value) is int else None
         return k[n] if n is not None and -len(k) <= n < len(k) else None
 
+    def part(self, e: ast.Attribute) -> ast.Subscript | None:
+        """x.max(dim=1).values as x.max(dim=1)[0], and .indices as [1]."""
+        if e.attr not in ("values", "indices") or not isinstance(e.value, (ast.Call, ast.Name)):
+            return None
+        k = self.dtype(e.value)
+        if not isinstance(k, tuple) or isinstance(k, Every) or len(k) != 2:
+            return None
+        i = ast.Constant(int(e.attr == "indices"))
+        return ast.copy_location(ast.Subscript(e.value, ast.copy_location(i, e), ast.Load()), e)
+
     def _attribute_dtype(self, e: ast.Attribute) -> Kind:
         cfg = self.config_value(e.value)
         if cfg is not None:
@@ -178,6 +230,9 @@ class Dtypes:
             return None
         if e.attr == "shape":
             return Every([NUMBER])
+        part = self.part(e)
+        if part is not None:
+            return self.dtype(part)
         if e.attr == "ndim":
             return NUMBER
         return self.dtype(e.value) if e.attr in ("T", "mT") else None

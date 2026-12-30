@@ -160,3 +160,10 @@ def cross_entropy_floats(input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor,
     assert c >= 1
 def cross_entropy_each(input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor, "n c *D"]) -> Shaped[Tensor, "n *D"]:
     assert c >= 1
+
+# x[mask], given the positions where the mask is true (see masks.py)
+def mask_places(mask: Shaped[Tensor, "*A"]) -> Int[Tensor, "how_many"]:
+    assert how_many <= prod(A)
+def masked_rows(mask: Shaped[Tensor, "*A"], x: Shaped[Tensor, "*A *R"], places: Int[Tensor, "how_many"]) -> Shaped[Tensor, "how_many *R"]: ...
+def masked_second(mask: Shaped[Tensor, "*A"], x: Shaped[Tensor, "n *A *R"], places: Int[Tensor, "how_many"]) -> Shaped[Tensor, "n how_many *R"]: ...
+def masked_last(mask: Shaped[Tensor, "*A"], x: Shaped[Tensor, "*R *A"], places: Int[Tensor, "how_many"]) -> Shaped[Tensor, "*R how_many"]: ...

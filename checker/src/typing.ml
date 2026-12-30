@@ -2534,7 +2534,10 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
         let var_mapping =
           List.fold_left
             (fun m x ->
-              StringMap.add x (Z3utils.mk_int (Z3utils.fresh_dim ())) m)
+              (* the frontend's own names, like "count of mask", aren't
+                 anything that a user may have *)
+              let label = if String.contains x ' ' then x else "" in
+              StringMap.add x (Z3utils.mk_int (Z3utils.fresh_dim ~label ())) m)
             var_mapping sg.exists
         in
         let mapping = (var_mapping, spread_mapping, param_mapping) in

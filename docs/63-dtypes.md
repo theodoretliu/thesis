@@ -41,4 +41,4 @@ The core, the IR and the proofs are the same.
 - Of the changed scripts that still get through, many have a dtype that isn't followed: through what a method of `self` gives, an attribute, or an item of a dataset.
 - `nn.LayerNorm` with an array of float64 isn't an error, since PyTorch refuses that only on a CPU.
 - The dtypes were measured on a CPU, so what only a GPU refuses isn't found.
-- `x[mask]` and `y[mask]` have the same number of rows, but the checker doesn't know that, and rejects `x[mask] == y[mask]`. That's a gap in shapes, found while writing the examples.
+- `x[mask]` and `y[mask]` have the same number of rows, but the checker doesn't know that, and rejects `x[mask] == y[mask]`. That's a gap in shapes, found while writing the examples, and closed in [64-same-masks.md](64-same-masks.md).

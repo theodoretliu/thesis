@@ -178,6 +178,9 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
 - `torch.tensor` of nested lists of numbers, `[v] * n` or `[0 for _ in range(n)]`.
 - `x[mask] = v` sets `x` where a boolean array is true. The mask must be known to be one, as
   in an index, and its dims must be `x`'s leading ones.
+- `x[mask]` has as many rows as the mask has true ones, which isn't known, but `y[mask]` has the same, as long as the
+  mask hasn't changed. `x[mask] = y[mask]` checks for the same reason. See
+  [docs/64-same-masks.md](../docs/64-same-masks.md).
 - `min` and `max` of two ints, and `@torch.no_grad()` and `@torch.inference_mode()` on a method.
 
 Anything else gets an explicit error, and the rest of the file is still checked. That covers `while` and

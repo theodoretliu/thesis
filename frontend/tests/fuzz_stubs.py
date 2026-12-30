@@ -209,6 +209,7 @@ def several_dims() -> Call:
         dims = [abs(d) if dims[0] >= 0 else -abs(d) for d in dims]
     dims = pick([str(tuple(dims)), str(dims)])
     calls = """a.mean(D K) | a.sum(dim=D K) | torch.mean(a, D K) | torch.sum(a, dim=D K)
+        | a.norm(dim=D K) | a.norm(2, D) | torch.linalg.norm(a, dim=D K)
         | a.amax(D K) | a.std(D K) | a.var(dim=D K) | a.logsumexp(D K) | a.flip(D)
         | torch.flip(a, D) | a.flip(dims=D)"""
     call = pick(calls.split("|")).strip()

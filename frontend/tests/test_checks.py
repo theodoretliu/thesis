@@ -5431,6 +5431,103 @@ class Kinds(Checks):
         self.assertEqual(r.errors, [])
 
 
+class SameMasks(Checks):
+    """x[mask] and y[mask] have as many rows, while the mask is the same (see masks.py)."""
+
+    F = """
+        def flip(a: Bool[Tensor, "k"]) -> None:
+            a[0] = ~a[0]
+
+        def flips(a: Bool[Tensor, "k"]) -> None:
+            flip(a)
+
+        def look(a: Bool[Tensor, "k"]) -> Int[Tensor, ""]:
+            return a.sum()
+
+        def f(x: Float[Tensor, "n d"], y: Float[Tensor, "n d"], i: Int[Tensor, "n"],
+              m: Bool[Tensor, "n"], k: Bool[Tensor, "n"]) -> Float[Tensor, ""]:
+            {}
+            return s
+    """
+
+    def body(self, code: str) -> str:
+        return textwrap.dedent(self.F).replace("{}", "\n    ".join(code.split("; ")))
+
+    def passes(self, source: str) -> None:
+        self.assertEqual(report(source).errors, [])  # whatever it requires
+
+    # each of these was run in PyTorch, with random sizes and masks
+    def test_right(self):
+        for code in [
+            "s = (x[m] - y[m]).sum()", "a = x[m]; s = (a - y[m]).sum()",
+            "s = (x[i != 0] - y[i != 0]).sum()", "s = (x[~m] - y[~m]).sum()",
+            "s = (x.T[:, m] - y.T[..., m]).sum()", "s = (x[m, :] - y[m]).sum()",
+            "s = (y[m, None] - x[m, None]).sum()", "s = x[m, i[m] % 1].sum()",
+            "y = y.clone(); y[m] = x[m]; y[m] = x[m] * 2; y[~m] = 0.0; y[m] = x[0]; s = y.sum()",
+            "y = y.clone(); y[y > 0] = y[y > 0] * 2; s = y.sum()",
+            "a = x[m]; y = y.clone(); y[0] = 0; s = (a - y[m]).sum()",
+            "a = x[m]; look(m); s = (a - y[m]).sum()",
+            "a = x[m]\n    if x.sum() > 0:\n        a = a - y[m]\n    s = a.sum()",
+            "s = x.sum()\n    for j in range(3):\n        m = m & (x[:, 0] > j)\n"
+            "        s = s + (x[m] - y[m]).sum()",
+        ]:  # fmt: skip
+            with self.subTest(code):
+                self.passes(self.body(code))
+
+    def test_changed(self):
+        for change in [
+            "m = ~m", "m[0] = True", "m &= k", "m.logical_not_()", "flip(m)", "flips(m)",
+            "v = m.view(-1); v[0] = True", "m, a = k, a * 2", "torch.logical_not(k, out=m)",
+            "if x.sum() > 0:\n        m[0] = True", "for j in range(3):\n        m = y[:, 0] > j",
+        ]:  # fmt: skip
+            with self.subTest(change):
+                self.rejects(self.body(f"a = x[m]; {change}; s = (a - y[m]).sum()"), "in f")
+        for code in [
+            "s = (x[m] - y[k]).sum()", "s = (x[m] - y[~m]).sum() + x[~m].sum() + y[m].sum()",
+            "a = y[x[:, 0] > 0]; x[0] = 1.0; s = (a - y[x[:, 0] > 0]).sum()",
+            "s = (x[torch.rand(x.shape[0]) > 0.5] - y[torch.rand(x.shape[0]) > 0.5]).sum()",
+            "a = x[m]; s = a.sum()\n    for j in range(3):\n        s = s + (a - y[m]).sum()\n"
+            "        m[j] = ~m[j]",
+            "y[m] = x; s = y.sum()", "y[m] = x[k]; s = y.sum()",
+        ]:  # fmt: skip
+            with self.subTest(code):
+                self.rejects(self.body(code), "in f")
+
+    def test_dtypes_in_loops(self):
+        """A mask or positions that a loop assigns are still that, if each one is."""
+        f = "s = x.sum()\n    for j in range(3):\n        s = s + x[i % 1].sum()\n        {}"
+        self.passes(self.body(f.format("i = i + 1")))
+        self.passes(self.body(f.format("i += 1")))
+        self.rejects(self.body(f.format("i = i / 2")), "known to hold ints")
+        self.rejects(self.body(f.format("i, k = k, i")), "known to hold ints")
+
+    def test_values_and_indices(self):
+        f = """
+            def f(x: Float[Tensor, "n 5"]) -> Float[Tensor, "{}"]:
+                best = x.topk(2)
+                return {}
+        """
+        self.accepts(f.format("n", "x.max(dim=1).values"))
+        self.accepts(f.format("n 5", "x[x.max(dim=1).indices % 1]"))
+        self.accepts(f.format("n 2", "best.values + x.gather(1, best.indices)"))
+        self.rejects(f.format("n", "x.max(dim=0).values"), "expected n, got 5")
+
+    def test_norm(self):
+        f = """
+            def f(x: Float[Tensor, "n d 5"]) -> Float[Tensor, "{}"]:
+                return {}
+        """
+        for shape, value in [
+            ("n d", "x.norm(dim=-1)"), ("n d", "x.norm(2, -1)"), ("", "x.norm()"), ("", "x.norm(1)"),
+            ("n d 1", "torch.norm(x, 2, -1, True)"), ("n", "x.norm(dim=(1, 2))"),
+            ("n 1 1", "x.norm(2, (1, 2), keepdim=True)"), ("n d", "torch.linalg.norm(x, dim=-1)"),
+            ("n", "torch.linalg.vector_norm(x, dim=(1, 2), ord=1)"), ("", "torch.linalg.norm(x)"),
+        ]:  # fmt: skip
+            with self.subTest(value):
+                self.accepts(f.format(shape, value))
+                self.rejects(f.format("5 " + shape, value), "return value")
+
+
 class ArrayDtypes(Checks):
     """What an array's elements are, and what PyTorch refuses (see elements.py)."""
 

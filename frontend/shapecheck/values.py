@@ -32,7 +32,7 @@ from typing import Optional
 from . import ir
 from .dtypes import INTS, NUMBER, of_annotation
 from .ir import Json
-from .signatures import Overload, ghost
+from .signatures import Overload, ghost, last_name
 
 UNKNOWN = ir.Lit(-1)
 MARK = "MaxOf"
@@ -100,9 +100,27 @@ def variables(t: Json) -> Iterator[str]:
                 yield from variables(x)
 
 
-def written(body: Iterable[ast.stmt], modules: Iterable[str]) -> set[str]:
+def targets_of(s: ast.stmt) -> list[ast.expr]:
+    """What s assigns, one by one."""
+    out = list(s.targets) if isinstance(s, ast.Assign) else []
+    return [x for t in out for x in (t.elts if isinstance(t, (ast.Tuple, ast.List)) else [t])]
+
+
+def is_torch(f: ast.expr) -> bool:
+    return isinstance(root(f), ast.Name) and root(f).id in ("torch", "F", "nn", "np")
+
+
+def written(
+    body: Iterable[ast.stmt],
+    modules: Iterable[str],
+    within: Iterable[ast.AST] | None = None,
+    writers: Iterable[str] = (),
+) -> set[str]:
     """The names whose arrays the statements may write into, or test the values of, and
-    those that may be of the same arrays. A module's name, like torch, isn't one."""
+    those that may be of the same arrays. A module's name, like torch, isn't one.
+
+    Given within, only what those of them write into, and not what's tested. writers are
+    the functions that write into what they're given."""
     links: dict[str, set[str]] = {}
     seeds: set[str] = set()
 
@@ -119,31 +137,38 @@ def written(body: Iterable[ast.stmt], modules: Iterable[str]) -> set[str]:
                 links.setdefault(a.id, set()).add(b.id)
                 links.setdefault(b.id, set()).add(a.id)
 
+    def seed(e: ast.expr) -> None:
+        if isinstance(root(e), ast.Name):
+            seeds.add(root(e).id)
+
     for n in here(body):
-        changed = None
-        if isinstance(n, ast.AugAssign):
-            changed = n.target
-        elif isinstance(n, ast.Assign):
+        if isinstance(n, ast.Assign):
             for t in n.targets:
                 link(t, n.value)
-                for x in ast.walk(t):
-                    if isinstance(x, ast.Subscript) and isinstance(root(x), ast.Name):
-                        seeds.add(root(x).id)
         elif isinstance(n, ast.AnnAssign) and n.value is not None:
             link(n.target, n.value)
         elif isinstance(n, (ast.For, ast.comprehension)):
             link(n.target, n.iter)
+    for n in here(body if within is None else within):
+        if isinstance(n, ast.AugAssign):
+            seed(n.target)
+        elif isinstance(n, ast.Assign):
+            for t in n.targets:
+                for x in ast.walk(t):
+                    if isinstance(x, ast.Subscript):
+                        seed(x)
         elif isinstance(n, ast.Call):
             f = n.func
             if isinstance(f, ast.Attribute) and f.attr.endswith("_") and not f.attr.endswith("__"):
-                changed = f.value
+                seed(f.value)
             for k in n.keywords:
-                if k.arg == "out" and isinstance(root(k.value), ast.Name):
-                    seeds.add(root(k.value).id)
-        elif isinstance(n, (ast.If, ast.While, ast.Assert, ast.IfExp)):
+                if k.arg == "out":
+                    seed(k.value)
+            if last_name(f) in writers or "forward" in writers and not is_torch(f):
+                for x in [*n.args, *(k.value for k in n.keywords)]:
+                    seed(x)
+        elif within is None and isinstance(n, (ast.If, ast.While, ast.Assert, ast.IfExp)):
             seeds.update(tested(n.test))
-        if changed is not None and isinstance(root(changed), ast.Name):
-            seeds.add(root(changed).id)
     out, todo = set(modules), list(seeds)
     while todo:
         name = todo.pop()

@@ -76,6 +76,7 @@ from .configs import OR_STR, Building, PostInit, Unmodeled, dataclass_fields, mo
 from .dtypes import BOOLS, INTS, NUMBER, Dtypes, Every, Kind, clash, of_annotation
 from .gather import Gathered
 from .ir import Json
+from .masks import Masks
 from .shapes import Scope, ShapeError
 from .signatures import (
     NONE,
@@ -274,6 +275,7 @@ class State:
     drawn: dict[str, tuple[str, str]]
     data: dict[str, Data]
     largest_of: dict[str, Bounds]
+    masks: dict[str, tuple[frozenset[str], str]]
 
 
 # where a statement starts: its index, how much IR comes before it, and the state
@@ -630,7 +632,7 @@ LIST_FUNCTIONS = {
 CATS = {"torch.cat", "torch.concat"}
 
 # functions that take a dim, or a tuple of them to do the same for each
-OVER_DIMS = {"mean", "sum", "amax", "amin", "std", "var", "logsumexp", "flip"}
+OVER_DIMS = {"mean", "sum", "amax", "amin", "std", "var", "logsumexp", "flip", "norm"}
 
 # functions from a number to an int, like int itself (see to_int)
 TO_INT = {"math.floor": "floor", "math.ceil": "ceil"}
@@ -846,7 +848,7 @@ class NeedFlag(Exception):
 Arg = Union[ast.expr, tuple[str, Json]]
 
 
-class Translator(Dtypes, Batches, Values):
+class Translator(Dtypes, Batches, Values, Masks):
     def __init__(self, stubs: Stubs, source: str):
         self.stubs = stubs
         self.source = source
@@ -886,6 +888,9 @@ class Translator(Dtypes, Batches, Values):
         # the largest value in locals that are arrays of ints (see values.py), and the
         # names of arrays that something writes into
         self.largest_of: dict[str, Bounds] = {}
+        self.masks: dict[str, tuple[frozenset[str], str]] = {}  # see masks.py
+        self.writers: set[str] | None = None
+        self.statement: tuple[ast.stmt, list[Json]] | None = None
         self.written: set[str] = set()
         self.gathered: dict[str, Gathered] = {}  # lists of what's made of batches
         self.gathered_lines: set[int] = set()  # where something's appended to one
@@ -2867,6 +2872,7 @@ class Translator(Dtypes, Batches, Values):
         self.gathered = {}
         self.empty = gather.always_empty(f.node, lambda e: self.qualname(e) in LIST_FUNCTIONS)
         self.parameter_values(f.node, all_args(f.node))
+        self.masks_in(f.node)
         self.growing = appended_names(f.node.body)
         self.own_names = {x for s in f.node.body for x in toplevel.stored(s)}
         self.after_loop, self.not_none = set(), set()
@@ -3053,6 +3059,7 @@ class Translator(Dtypes, Batches, Values):
             if unknown and not hasattr(s, "body"):
                 why = f"`{unknown[0]}` isn't known, from line {self.unknown[unknown[0]]}"
             self.skipped.setdefault((s.lineno, s.end_lineno or s.lineno), (s, why))
+        self.changed([s], assigned_names([s]))
         lost = toplevel.stored(s)
         exposed = toplevel.exposed(s)
         modules = {i.cls.name for n, i in self.module_locals.items() if n in exposed}
@@ -3087,6 +3094,7 @@ class Translator(Dtypes, Batches, Values):
         following: list[list[ast.stmt]],
     ) -> bool:
         for i, s in enumerate(stmts):
+            self.changed(stmts[max(i - 1, 0) : i])
             self.following = [stmts[i + 1 :], *following]
             if reached is not None:
                 reached.append((i, len(out), self.state()))
@@ -3129,6 +3137,7 @@ class Translator(Dtypes, Batches, Values):
                     out.append(ir.At(x.lineno, self.text(x), ir.Let("(option)", self.term(x))))
                 continue
             if isinstance(s, ast.For):
+                self.changed([s], assigned_names([s]))
                 kept, before = self.kept_after(s), self.state()
                 replaced = [] if self.skipped is None else self.replaced(s)
                 try:
@@ -3139,6 +3148,7 @@ class Translator(Dtypes, Batches, Values):
                 out += stated[0]
                 if stated[1]:
                     return True
+                self.masks = before.masks
                 continue
             if isinstance(s, ast.With) and all(self.is_context(x) for x in s.items):
                 inner, returned = self.block(s.body)
@@ -3179,6 +3189,7 @@ class Translator(Dtypes, Batches, Values):
                 continue
             if isinstance(s, ast.Expr) and self.is_print(s.value):
                 outer, self.before = self.before, []
+                self.statement = s, self.before
                 try:
                     terms = self.printed(s.value)
                     out += self.before
@@ -3189,6 +3200,7 @@ class Translator(Dtypes, Batches, Values):
                     out.append(ir.At(s.lineno, self.text(s), ir.Let("(print)", ir.Tuple(terms))))
                 continue
             outer, self.before = self.before, []
+            self.statement = s, self.before
             try:
                 stmt = self.stmt(s)
                 out += self.before
@@ -3198,6 +3210,7 @@ class Translator(Dtypes, Batches, Values):
                 out.append(ir.At(s.lineno, self.text(s), stmt))
             if isinstance(s, ast.Return):
                 return True
+        self.changed(stmts[-1:])
         return False
 
     def branch(self, s: ast.If, test: Json, rest: list[ast.stmt]) -> tuple[list[Json], bool, bool]:
@@ -3302,6 +3315,7 @@ class Translator(Dtypes, Batches, Values):
             dict(self.drawn),
             dict(self.data),
             dict(self.largest_of),
+            dict(self.masks),
         )
 
     def restore(self, s: State) -> None:
@@ -3310,7 +3324,7 @@ class Translator(Dtypes, Batches, Values):
         self.value_locals, self.dtypes = dict(s.value_locals), dict(s.dtypes)
         self.lists, self.permuted = set(s.lists), dict(s.permuted)
         self.drawn, self.data = dict(s.drawn), dict(s.data)
-        self.largest_of = dict(s.largest_of)
+        self.largest_of, self.masks = dict(s.largest_of), dict(s.masks)
         self.after_loop, self.one_branch = set(s.after_loop), set(s.one_branch)
         # a term may depend on what was known, e.g. on whether a local is None
         self.terms = {}
@@ -3352,11 +3366,13 @@ class Translator(Dtypes, Batches, Values):
         self.drawn = {n: d for n, d in a.drawn.items() if b.drawn.get(n) == d}
         self.data = {n: d for n, d in a.data.items() if b.data.get(n) == d}
         self.largest_of = {n: t for n, t in a.largest_of.items() if b.largest_of.get(n) == t}
+        self.masks = {k: m for k, m in a.masks.items() if b.masks.get(k) == m}
         self.one_branch |= b.one_branch
         self.after_loop |= b.after_loop
         return names
 
     def forget(self, name: str) -> None:
+        self.lose({name})
         self.locals.pop(name, None)
         self.module_locals.pop(name, None)
         self.config_locals.pop(name, None)
@@ -3496,7 +3512,9 @@ class Translator(Dtypes, Batches, Values):
             raise FrontendError(f"the loop can't reassign the module `{modules[0]}`", s)
         target = targets[-1].id
         # an array the body reassigns may be of another type from the second iteration
-        self.dtypes = {n: k for n, k in self.dtypes.items() if n not in assigned}
+        # unless every assignment gives the same kind, as in `mask = mask & (x > i)`
+        self.dtypes = self.kept_dtypes(s, assigned)
+        kept_kinds = assigned & self.dtypes.keys()
         self.drawn = {n: d for n, d in self.drawn.items() if n not in assigned}
         drawn_before = dict(self.drawn)
         self.data = {n: d for n, d in self.data.items() if n not in assigned}
@@ -3625,7 +3643,9 @@ class Translator(Dtypes, Batches, Values):
         # hold anything, so they're dropped
         self.locals, self.module_locals, self.nones = locals_before, modules_before, nones_before
         self.config_locals, self.value_locals = configs_before, values_before
-        self.dtypes = {n: k for n, k in dtypes_before.items() if n not in assigned}
+        self.dtypes = {
+            n: k for n, k in dtypes_before.items() if n not in assigned or n in kept_kinds
+        }
         for _, _, state in jumps:
             permuted_before.update(state.permuted)
         self.permuted = {
@@ -4808,6 +4828,7 @@ class Translator(Dtypes, Batches, Values):
         self.dtypes.pop(name, None)
         self.lists.discard(name)
         self.gathered.pop(name, None)
+        self.lose({name})
         self.permuted.pop(name, None)
         self.drawn.pop(name, None)
         self.data.pop(name, None)
@@ -5089,7 +5110,8 @@ class Translator(Dtypes, Batches, Values):
         if isinstance(e, ast.Call):
             return self.call(e)
         if isinstance(e, ast.Attribute):
-            return self.attribute(e)
+            part = self.part(e)
+            return self.attribute(e) if part is None else self.term(part)
         if isinstance(e, ast.BoolOp) and isinstance(e.op, ast.Or) and len(e.values) == 2:
             # n or m, for a setting or a local that may be None
             a, b = e.values
@@ -5145,6 +5167,9 @@ class Translator(Dtypes, Batches, Values):
             raise FrontendError("a comprehension's variables must be names", gen.target)
         over = self.term(source)
         saved = (dict(self.locals), set(self.nones), dict(self.dtypes))
+        masks, statement = self.masks, self.statement
+        self.lose({t.id for t in targets})
+        self.statement = None  # a mask that's made for each item isn't one
         names = [f"{t.id} (item)" for t in targets]
         for t, name in zip(targets, names):
             self.nones.discard(t.id)
@@ -5154,6 +5179,7 @@ class Translator(Dtypes, Batches, Values):
             item = self.term(e.elt)
         finally:
             self.locals, self.nones, self.dtypes = saved
+            self.masks, self.statement = masks, statement
         return ir.Each(names[0] if len(names) == 2 else None, names[-1], over, item)
 
     def subscript(self, e: ast.Subscript) -> Json:
@@ -5206,6 +5232,9 @@ class Translator(Dtypes, Batches, Values):
                     # an int; the checker rejects anything else
                     out.append(ir.IndexItem(self.term(item)))
         xs = self.list_local(e.value)
+        rows = None if xs is not None else self.masked(e, items, out)
+        if rows is not None:
+            return rows
         if xs is not None and [x[0] for x in out] != ["Index"]:
             raise FrontendError(f"a list only takes an int as its index: `{self.text(e)}`", e)
         return ir.Slice(xs or self.term(e.value), out)
@@ -5221,6 +5250,9 @@ class Translator(Dtypes, Batches, Values):
                 "only slices of local variables and of `self`'s attributes can be assigned", target
             )
         if self.dtype(target.slice) == BOOLS:
+            t = self.set_masked(target, value)
+            if t is not None:
+                return ir.Let(f"({self.text(target)})", t)
             callee = self.stubs.functions.get("operator.setmask")
             if callee is None:
                 raise FrontendError("no stub for mask assignment (operator.setmask)", s)
@@ -5459,7 +5491,11 @@ class Translator(Dtypes, Batches, Values):
         whichever of OVER_DIMS e calls. None if it's over one dim."""
         f, q = e.func, self.qualname(e.func)
         name = f.attr if isinstance(f, ast.Attribute) else None
-        if name not in OVER_DIMS or q not in (None, f"torch.{name}"):
+        if q in ("torch.linalg.norm", "torch.linalg.vector_norm"):
+            # a matrix's norm, without ord, is that of all of its entries
+            if q.endswith(".norm") and (len(e.args) > 1 or keywords_of(e).keys() & {"ord"}):
+                return None
+        elif name not in OVER_DIMS or q not in (None, f"torch.{name}"):
             return None
         if q is None and self.instance(f.value) is not None:
             return None
@@ -5467,6 +5503,8 @@ class Translator(Dtypes, Batches, Values):
         first = [] if q is None else args[:1]
         args = args[len(first) :]
         names = ("dims",) if name == "flip" else ("dim", "axis")
+        kind_of = args[:1] if name in ("norm", "vector_norm") else []  # which norm
+        args = args[len(kind_of) :]
         given = [k for k in e.keywords if k.arg in names]
         dims = args[0] if args else given[0].value if given else None
         if not isinstance(dims, (ast.Tuple, ast.List)):
@@ -5494,6 +5532,12 @@ class Translator(Dtypes, Batches, Values):
         # counted from the last
         for v in sorted(values, reverse=values[0] >= 0):
             d = ast.copy_location(ast.Constant(v), dims)
+            if name in ("norm", "vector_norm"):
+                over = [ast.keyword("dim", d), *(ast.keyword("keepdim", x) for x in args[1:])]
+                method = ast.copy_location(ast.Attribute(out, "norm", ast.Load()), f)
+                others = [k for k in rest if k.arg != "ord"]
+                out = ast.copy_location(ast.Call(method, kind_of, [*over, *others]), e)
+                continue
             method = ast.copy_location(ast.Attribute(out, name, ast.Load()), f)
             out = ast.copy_location(ast.Call(method, [d, *args[1:]], rest), e)
         return out

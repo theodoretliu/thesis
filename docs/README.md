@@ -95,6 +95,7 @@ methods check.
 | scripts | Batches taken with `range(0, n, batch_size)`, and lists of what's made of them | done | [61-batches-by-hand.md](61-batches-by-hand.md) |
 | scripts | Uses that can't work for what a name holds, and names that PyTorch doesn't have | done | [62-kinds.md](62-kinds.md) |
 | scripts | Dtypes that PyTorch refuses, such as `mean` of bools | done | [63-dtypes.md](63-dtypes.md) |
+| scripts | `x[mask]` and `y[mask]` have as many rows | done | [64-same-masks.md](64-same-masks.md) |
 
 ## Scorecard after steps 0–9
 
