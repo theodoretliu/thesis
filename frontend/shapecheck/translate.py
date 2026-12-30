@@ -57,7 +57,17 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Union
 
-from . import arguments, comprehensions, conditions, datasets, ir, patterns, toplevel, training
+from . import (
+    arguments,
+    calls,
+    comprehensions,
+    conditions,
+    datasets,
+    ir,
+    patterns,
+    toplevel,
+    training,
+)
 from .batches import Batches, Data, unpacked
 from .configs import OR_STR, Building, PostInit, Unmodeled, dataclass_fields, moved, number_or_str
 from .dtypes import BOOLS, INTS, NUMBER, Dtypes, Every, Kind, clash, of_annotation
@@ -897,6 +907,7 @@ class Translator(Dtypes, Batches):
         self.assigned_attributes: set[str] = set()
         self.unroll_errors: list[tuple[str, FrontendError]] = []  # by method
         self.datasets: dict[str, datasets.Dataset] = {}  # the file's classes of them
+        self.followed = calls.Followed()
         self.own_names: set[str] = set()  # those that the function translated assigns
         self.defined: set[str] | None = None  # the names that anything in the file defines
 
@@ -927,10 +938,22 @@ class Translator(Dtypes, Batches):
         self.made_too_early(tree)
         counts = Counter(b.name for b in bindings(tree.body))
         constants = toplevel.constants(tree, counts)
+        visible = toplevel.visible(tree)
         tree, local = arguments.main_inlined(toplevel.inlined(tree, constants))
         for n in toplevel.undefined(tree):
             message = f"`{n.id}` isn't defined before this"
             self.errors.append(Error(n.lineno, toplevel.NAME, message))
+        tree, self.followed = calls.followed(tree, self.is_transparent, local, visible, counts)
+        self.errors += [Error(*x) for x in self.followed.undefined]
+        for name, line in self.followed.unread():
+            self.notes.append(
+                Error(
+                    line,
+                    None,
+                    f"`{name}` isn't checked: its annotations don't give shapes, and "
+                    + self.followed.refused.get(name, "the top level doesn't call it"),
+                )
+            )
         tree, line, missing = arguments.resolved(tree, self.qualname, constants, local)
         for n in missing:
             self.errors.append(Error(n.lineno, toplevel.NAME, n.missing))
@@ -2947,6 +2970,8 @@ class Translator(Dtypes, Batches):
     def skip(self, s: ast.stmt, err: FrontendError, noted: bool = True) -> None:
         """Go on after a statement of the top level that isn't supported,
         without what it may change."""
+        if isinstance(s, ast.Expr) and isinstance(s.value, (ast.Name, ast.Constant)):
+            return  # it does nothing
         if toplevel.leaves_loop(s):
             raise err  # the loop is skipped
         if isinstance(err, Mistake):
@@ -5109,8 +5134,11 @@ class Translator(Dtypes, Batches):
             if f.id in self.after_loop:
                 self.term(f)  # the error for a name bound only in a loop
             if f.id in self.unannotated:
+                why = self.followed.refused.get(f.id)
                 raise FrontendError(
-                    f"`{f.id}` has no annotations, so calls to it can't be checked", e
+                    f"`{f.id}` has no annotations, so calls to it can't be checked"
+                    + (f" ({why})" if why else ""),
+                    e,
                 )
             raise FrontendError(f"unknown function `{f.id}`", e)
         if isinstance(f, ast.Attribute) and f.attr == "split":
@@ -5131,7 +5159,7 @@ class Translator(Dtypes, Batches):
                 return self.in_place(x, ("new", t), e)
             callee = self.member(self.stubs.methods, f, "method")
             x = self.term(f.value)
-            p = self.permutation(f.value) if f.attr == "view" else None
+            p = self.permutation(f.value) if f.attr in ("view", "view_as") else None
             if p is not None:
                 raise FrontendError(
                     f"`view` needs an array that's contiguous in memory, which `{p.why}` may not "

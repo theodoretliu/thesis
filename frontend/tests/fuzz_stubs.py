@@ -387,6 +387,7 @@ def optimizers() -> int:
     wrong = 0
     known = {q: names for q, (_, names) in training.CONSTRUCTORS.items()}
     known.update((q, n) for q, n in batches.CONSTRUCTORS.items() if not q.endswith("random_split"))
+    del known["torch.device"]  # its signature can't be read
     for q, names in known.items():
         module, _, name = q.rpartition(".")
         params = inspect.signature(getattr(eval(module), name).__init__).parameters

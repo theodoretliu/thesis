@@ -120,6 +120,13 @@ def stored(s: ast.AST) -> set[str]:
     return out
 
 
+def visible(tree: ast.Module) -> set[str]:
+    """The names that functions can read, of those that the file defines."""
+    defined = [s.name for s in tree.body if isinstance(s, DEFINITIONS[2:])]
+    rest = [s for s in tree.body if not isinstance(s, DEFINITIONS[2:])]
+    return {*defined, *(x for s in rest for x in stored(s))}
+
+
 def everything(tree: ast.Module) -> set[str] | None:
     """Every name that some code in the file gives a value, or None if it can't
     be read which."""
@@ -173,15 +180,17 @@ def lines(numbers: Iterable[tuple[int, int]]) -> str:
     return f"line{'' if len(all_lines) == 1 else 's'} {text}"
 
 
-def undefined(tree: ast.Module) -> list[ast.Name]:
+def undefined(tree: ast.Module, given: Iterable[str] = ()) -> list[ast.Name]:
     """The first use of each name that the top level uses before anything
-    could have defined it. That's an error whatever else is skipped."""
+    could have defined it. That's an error whatever else is skipped. Or the same for
+    a function's body, where the names in given are defined."""
     if dynamic(tree) or any(
         isinstance(n, ast.Global) or (isinstance(n, ast.alias) and n.name == "*")
         for n in ast.walk(tree)
     ):
         return []
     known = {*dir(builtins), "__file__", "__name__", "__doc__", "__spec__", "__annotations__"}
+    known.update(given)
     out: dict[str, ast.Name] = {}
 
     def bound(s: ast.AST) -> set[str]:
@@ -212,7 +221,9 @@ def undefined(tree: ast.Module) -> list[ast.Name]:
                 known.add(s.name)
                 continue
             if isinstance(s, (ast.For, ast.While, ast.With, ast.If)):
-                for name, x in ast.iter_fields(s):
+                # a loop's iterable is evaluated before its target is bound
+                fields = sorted(ast.iter_fields(s), key=lambda f: f[0] != "iter")
+                for name, x in fields:
                     if name not in ("body", "orelse"):
                         for e in x if isinstance(x, list) else [x]:
                             if isinstance(e, ast.AST):

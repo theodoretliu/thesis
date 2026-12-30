@@ -5735,3 +5735,83 @@ class TopLevel(Checks):
             def f(x: Float[Tensor, "2 3"]) -> Tuple[Int[Tensor, ""], Int[Tensor, "2"]]:
                 return x.argmax(), torch.argmax(x, 1)
         """)
+
+    def test_followed_calls(self):
+        """Functions without annotations are checked where they're called."""
+        f = """
+            from torch.utils.data import DataLoader, TensorDataset
+
+            {define}
+
+            net = Net(8, 3)
+            {call}
+            print("done")
+        """
+
+        def code(define, call):
+            pad = "\n" + " " * 12
+            return f.format(define=define.replace("\n", pad), call=call.replace("\n", pad))
+
+        step = "def step(net, x, y=None, *, k=1):\n    z = net(x)\n    return z.view(-1, 3 * k)"
+        both = "def both(x):\n    y = x.T\n    return x, y"
+        fit = (
+            "def fit(net: nn.Module, loader: DataLoader, epochs: int = 2) -> None:\n"
+            "    for _ in range(epochs):\n"
+            "        for x, y in loader:\n"
+            "            loss = F.cross_entropy(net(x), y)"
+        )
+        data = "data = TensorDataset(torch.randn(9, {}), torch.randint(0, 3, (9,)))\n"
+        for define, call in [
+            (step, "assert step(net, torch.randn(4, 8)).shape == (4, 3)"),
+            (step, "z = torch.randn(5)\nstep(net, torch.randn(4, 8), k=2)\nz.view(5, 1)"),
+            (step, "print(step(net, torch.randn(4, 8)).sum() / 2)"),
+            (step, "for i in range(3):\n    step(net, x=torch.randn(4, 8))"),
+            (both, "a, b = both(torch.randn(4, 8))\nnet(a)\nassert b.shape == (8, 4)"),
+            (both, "torch.matmul(*both(torch.randn(4, 8)))"),
+            (both, "a, b = both(torch.randn(4, 8))\nc, d = both(b)\nnet(a @ c @ d)"),
+            (step + "\ndef two(m, x):\n    return step(m, x) @ x", "two(net, torch.randn(3, 8))"),
+            (fit, data.format(8) + "fit(net, DataLoader(data, 4))"),
+            ("def f(x):\n    return net(x)", "f(torch.randn(4, 8))"),
+        ]:
+            with self.subTest(define, call=call):
+                self.runs(code(define, call))
+        for define, call, where, message in [
+            (step, "step(net, torch.randn(4, 9))", "step", "expected d = 8, got 9"),
+            (step, "step(net, torch.randn(4, 8), k=5)", "step", "view"),
+            (step, "step(net, torch.randn(4, 8)).view(5, 3)", "the top level", "view"),
+            (step, "step(net, torch.randn(4, 8))\nstep(net, torch.randn(4, 9))", "step", "got 9"),
+            (both, "a, b = both(torch.randn(4, 8))\nnet(b)", "the top level", "got 4"),
+            (fit, data.format(7) + "fit(net, DataLoader(data, 4))", "fit", "got 7"),
+            ("def f(x):\n    return net(y)", "f(torch.randn(4, 8))", "f", "`y` isn't defined"),
+            ("def f(x):\n    z = z + x", "f(torch.randn(4, 8))", "f", "`z` isn't defined"),
+        ]:
+            with self.subTest(define, call=call):
+                r = self.report(code(define, call))
+                self.assertEqual(len(r.errors), 1, r.errors)
+                self.assertIn(f"in {where}", r.errors[0])
+                self.assertIn(message, r.errors[0])
+                self.assertNotIn("@@", str(r.errors + r.notes))
+        # these aren't followed, and what they give isn't known
+        for define, call, message in [
+            ("def f(x):\n    if x:\n        return 1\n    return x", "f(net)", "may return before"),
+            ("def f(x):\n    yield x", "f(net)", "it's a generator"),
+            ("def f(x):\n    return f(x)", "f(net)", "it calls itself"),
+            ("def f(*x):\n    return x", "f(net)", "`*` or `**` arguments"),
+            ("def f(x):\n    return x", "f(net, 3)", "other arguments"),
+            ("def f(m: nn.Module, x):\n    m(x)", "net(torch.ones(1, 8))", "doesn't call it"),
+        ]:
+            with self.subTest(define):
+                self.runs(code(define, call), [message] if "f(" in call else None)
+        # main's own names aren't the file's
+        r = self.report("""
+            def show(x):
+                print(x.view(n, 2))
+
+            def main():
+                n = 2
+                show(torch.randn(4))
+
+            main()
+        """)
+        self.assertEqual(len(r.errors), 1, r.errors)
+        self.assertIn("in show: `n` isn't defined before this: only `main` has it", r.errors[0])

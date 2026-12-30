@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import ir, toplevel
+from . import calls, ir, toplevel
 from .signatures import FrontendError
 from .translate import Stubs, load_stubs, translate
 
@@ -31,6 +31,7 @@ class Report:
     passed: list[str]  # functions whose bodies checked without errors, in every variant and case
     inferred: dict[str, list[str]]  # preconditions the checker added, e.g. n >= 0
     top_level: bool  # whether any code at the top level of the file was checked
+    followed: list[str]  # functions that were checked where the top level calls them
 
 
 def checker_path(explicit: str | None = None) -> Path:
@@ -222,12 +223,23 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     checked = sum(any(each(ns, lambda c: c.body is not None)) for ns in origins.values())
     passed = [n for n, ns in origins.items() if (xs := each(ns, lambda c: ok[c.name])) and all(xs)]
     errors, notes = alike(errors, t.specialised), alike(notes, t.specialised)
+    followed = t.followed.functions.values()
+
+    def place(line: int, message: str) -> tuple[int, str]:
+        """What a function that's followed is called, and its names."""
+        for fn in followed:
+            if fn.lineno <= line <= (fn.end_lineno or fn.lineno):
+                message = message.replace(f"in {toplevel.NAME}", f"in {fn.name}", 1)
+        return line, calls.unmarked(message)
+
+    errors, notes = [place(*e) for e in errors], [place(*n) for n in notes]
     errors.sort(key=lambda e: e[0])
     return Report(
         errors=[f"{path}:{line}: {msg}" for line, msg in errors],
         notes=[f"{path}:{line}: note: {msg}" for line, msg in notes],
         checked=checked,
         top_level=t.top_level,
+        followed=sorted(t.followed.functions),
         passed=passed,
         inferred=inferred,
     )
@@ -266,7 +278,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 n = report.checked
                 top = " and the top level" if report.top_level else ""
-                print(f"{path}: ok ({n} function{'' if n == 1 else 's'}{top} checked)")
+                calls = f", and calls to {', '.join(report.followed)}" if report.followed else ""
+                print(f"{path}: ok ({n} function{'' if n == 1 else 's'}{top} checked{calls})")
         return 1 if failed else 0
     except FrontendError as e:
         print(f"shapecheck: {e.message}", file=sys.stderr)

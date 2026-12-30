@@ -66,6 +66,8 @@ SCALE = "init_scale growth_factor backoff_factor growth_interval enabled"
 CONSTRUCTORS["torch.amp.GradScaler"] = (SCALER, ["device", *SCALE.split()])
 CONSTRUCTORS["torch.cuda.amp.GradScaler"] = (SCALER, SCALE.split())
 
+CONSTRUCTORS["torch.device"] = ("torch.device", ["type!", "index"])
+
 # the methods that are statements
 METHODS = {
     OPTIMIZER: {"step": [], "zero_grad": ["set_to_none"]},

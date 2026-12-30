@@ -105,7 +105,7 @@ class Signatures(unittest.TestCase):
 
     def test_signature_errors(self):
         for src, msg in [
-            ("def f(x) -> int: return x", "parameter x needs an annotation"),
+            ('def f(x, y: Int[Tensor, "n"]) -> int: return x', "parameter x needs an annotation"),
             ("def f(x: int, **kw) -> int: return x", r"\*\*kwargs"),
             ("def f(*xs: int) -> int: return 0", r"\*args is only supported in stubs"),
             ("def f(x: bytes) -> int: return 0", "unsupported annotation `bytes`"),

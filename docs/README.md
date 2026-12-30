@@ -88,6 +88,7 @@ methods check.
 | scripts | Code at the top level of a file, without the statements that aren't supported | done | [54-top-level-code.md](54-top-level-code.md) |
 | scripts | `main()`, the arguments of a script, and batches from a `DataLoader` | done | [55-arguments-and-loaders.md](55-arguments-and-loaders.md) |
 | scripts | Classes of datasets, and the batches of their items | done | [56-dataset-classes.md](56-dataset-classes.md) |
+| scripts | Functions without annotations, checked where the top level calls them | done | [57-followed-calls.md](57-followed-calls.md) |
 
 ## Scorecard after steps 0–9
 

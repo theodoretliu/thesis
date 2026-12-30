@@ -97,6 +97,16 @@ class Tensor:
     def sub(self: Shaped[Tensor, "*A"], other: Shaped[Tensor, "*B"]) -> Shaped[Tensor, "*broadcast(A,B)"]: ...
     def mul(self: Shaped[Tensor, "*A"], other: Shaped[Tensor, "*B"]) -> Shaped[Tensor, "*broadcast(A,B)"]: ...
     def div(self: Shaped[Tensor, "*A"], other: Shaped[Tensor, "*B"]) -> Shaped[Tensor, "*broadcast(A,B)"]: ...
+    def eq(self: Shaped[Tensor, "*A"], other: Shaped[Tensor, "*B"]) -> Shaped[Tensor, "*broadcast(A,B)"]: ...
+    def ne(self: Shaped[Tensor, "*A"], other: Shaped[Tensor, "*B"]) -> Shaped[Tensor, "*broadcast(A,B)"]: ...
+    def lt(self: Shaped[Tensor, "*A"], other: Shaped[Tensor, "*B"]) -> Shaped[Tensor, "*broadcast(A,B)"]: ...
+    def le(self: Shaped[Tensor, "*A"], other: Shaped[Tensor, "*B"]) -> Shaped[Tensor, "*broadcast(A,B)"]: ...
+    def gt(self: Shaped[Tensor, "*A"], other: Shaped[Tensor, "*B"]) -> Shaped[Tensor, "*broadcast(A,B)"]: ...
+    def ge(self: Shaped[Tensor, "*A"], other: Shaped[Tensor, "*B"]) -> Shaped[Tensor, "*broadcast(A,B)"]: ...
+    def view_as(self: Shaped[Tensor, "*A"], other: Shaped[Tensor, "*B"]) -> Shaped[Tensor, "*B"]:
+        assert prod(A) == prod(B)
+    def reshape_as(self: Shaped[Tensor, "*A"], other: Shaped[Tensor, "*B"]) -> Shaped[Tensor, "*B"]:
+        assert prod(A) == prod(B)
     def clamp(self: Shaped[Tensor, "*A"], min: Optional[float] = None, max: Optional[float] = None) -> Shaped[Tensor, "*A"]: ...
     def zero_(self: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
     def fill_(self: Shaped[Tensor, "*A"], value: float) -> Shaped[Tensor, "*A"]: ...
@@ -163,7 +173,10 @@ class Tensor:
     def amax(self: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[True]) -> Shaped[Tensor, "*setat(A,dim,1)"]:
         assert A[dim] >= 1
     @overload
-    def argmax(self: Shaped[Tensor, "*A"], dim: int) -> Shaped[Tensor, "*drop(A,dim)"]:
+    def argmax(self: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[False] = False) -> Shaped[Tensor, "*drop(A,dim)"]:
+        assert A[dim] >= 1
+    @overload
+    def argmax(self: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[True]) -> Shaped[Tensor, "*setat(A,dim,1)"]:
         assert A[dim] >= 1
     @overload
     def argmax(self: Shaped[Tensor, "*A"]) -> Shaped[Tensor, ""]:
@@ -353,7 +366,10 @@ class Tensor:
     def squeeze(self: Shaped[Tensor, "*A"], dim: int) -> Shaped[Tensor, "*drop(A,dim)"]:
         assert A[dim] == 1
     @overload
-    def argmin(self: Shaped[Tensor, "*A"], dim: int) -> Shaped[Tensor, "*drop(A,dim)"]:
+    def argmin(self: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[False] = False) -> Shaped[Tensor, "*drop(A,dim)"]:
+        assert A[dim] >= 1
+    @overload
+    def argmin(self: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[True]) -> Shaped[Tensor, "*setat(A,dim,1)"]:
         assert A[dim] >= 1
     @overload
     def argmin(self: Shaped[Tensor, "*A"]) -> Shaped[Tensor, ""]:
@@ -478,7 +494,10 @@ def mean(input: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[False] = False)
 @overload
 def mean(input: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[True]) -> Shaped[Tensor, "*setat(A,dim,1)"]: ...
 @overload
-def argmax(input: Shaped[Tensor, "*A"], dim: int) -> Shaped[Tensor, "*drop(A,dim)"]:
+def argmax(input: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[False] = False) -> Shaped[Tensor, "*drop(A,dim)"]:
+    assert A[dim] >= 1
+@overload
+def argmax(input: Shaped[Tensor, "*A"], dim: int, keepdim: Literal[True]) -> Shaped[Tensor, "*setat(A,dim,1)"]:
     assert A[dim] >= 1
 @overload
 def argmax(input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, ""]:
