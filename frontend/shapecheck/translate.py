@@ -60,6 +60,7 @@ from typing import Union
 
 from . import (
     arguments,
+    build,
     calls,
     comprehensions,
     conditions,
@@ -1044,6 +1045,8 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
         if line is not None:
             self.notes.append(Error(line, None, "checked with the default of each argument"))
         tree, self.datasets = datasets.program(tree, self.qualname)
+        if self.shapeless and self.aliases.setdefault("torch", "torch") == "torch":
+            tree = self.built_networks(tree)
         script = toplevel.function(tree)
         if script is not None:
             tree = copy.copy(tree)
@@ -1060,6 +1063,7 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
                 else:
                     self.functions.pop(node.name, None)
                     self.unannotated.add(node.name)
+                    self.open_methods[node.name] = node
             elif isinstance(node, ast.ClassDef) and node.name not in self.configs:
                 self.class_def(node)
             elif isinstance(node, ast.AsyncFunctionDef):
@@ -1126,6 +1130,19 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
             "env": [{"name": k, "overloads": v} for k, v in self.env.items()],
             "functions": functions,
         }
+
+    def built_networks(self, tree: ast.Module) -> ast.Module:
+        """The program with each network that it makes as a class of its own (see build.py)."""
+        tree, builder = build.networks(tree, self.qualname, self.stubs)
+        for label, wrong in builder.mistakes.values():
+            self.errors.append(Error(wrong.node.lineno, f"{label}.__init__", wrong.why))
+        self.specialised.update(builder.origin)
+        for new, name in builder.origin.items():
+            self.origins.setdefault(f"{name}.__init__", []).append(f"{new}.__init__")
+        self.hinted -= set(builder.origin.values()) - {
+            s.name for s in tree.body if isinstance(s, ast.ClassDef)
+        }
+        return tree
 
     def narrow(self, v: Variant) -> None:
         """Say in v's signature what it never returns None for: the loss that
@@ -3471,7 +3488,8 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
                 values = [v.value for v in a.values if isinstance(v, ast.FormattedValue)]
             elif self.formatted(a) is not None:
                 values = self.formatted(a)
-            out += [self.term(v) for v in values if self.value_kind(v) is None]
+            values = [v for v in values if self.value_kind(v) is None]
+            out += [self.term(v) for v in values if self.instance(v) is None]
         return out
 
     def loop(self, s: ast.For, kept: list[str], replaced: list[str]) -> Looped:
@@ -5507,6 +5525,8 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
         if isinstance(f, ast.Name):
             if f.id in self.after_loop:
                 self.term(f)  # the error for a name bound only in a loop
+            if f.id in self.unannotated and self.within:
+                return self.follow_method(f.id, None, args, keywords, e)  # in a method
             if f.id in self.unannotated:
                 why = self.followed.refused.get(f.id)
                 raise FrontendError(
@@ -6413,6 +6433,13 @@ def exact_quotient(e: ast.expr) -> ast.expr:
     if not (isinstance(e, ast.BinOp) and isinstance(e.op, ast.Mult)):
         return e
     for p, q in [(e.left, e.right), (e.right, e.left)]:
+        by = q.value if isinstance(q, ast.Constant) and type(q.value) is float else 0
+        if 0 < by < 1024 and by.as_integer_ratio()[1] <= 1024:  # n * 0.75, as n * 3 / 4
+            if any(isinstance(n, ast.Constant) and type(n.value) is float for n in ast.walk(p)):
+                continue
+            a, b = (ast.copy_location(ast.Constant(x), q) for x in by.as_integer_ratio())
+            n = ast.copy_location(ast.BinOp(p, ast.Mult(), a), e)
+            return ast.copy_location(ast.BinOp(n, ast.Div(), b), e)
         if not (isinstance(q, ast.BinOp) and isinstance(q.op, ast.Div)):
             continue
         k = q.right.value if isinstance(q.right, ast.Constant) else None

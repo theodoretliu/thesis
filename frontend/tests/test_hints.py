@@ -105,7 +105,8 @@ class Hints(unittest.TestCase):
     def test_one_that_only_works_for_some_sizes(self):
         wrong = "self.b = torch.eye(size) @ torch.zeros(2 * hidden, 3)\n        self.a ="
         code = NET.replace("self.a =", wrong)
-        r = report(code + "Net(16)")
+        self.assertEqual(report(code + "net = Net(16)").errors, [])  # it does for this one
+        r = report(code + "net = Net(len(open('words').read()))")
         self.assertEqual(r.errors, [])
         self.assertIn("it may not work for every size", str(r.notes))
 

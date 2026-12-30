@@ -217,6 +217,8 @@ In a file without jaxtyping, what isn't supported is a note and not an error (`p
 [docs/71-known-inputs.md](../docs/71-known-inputs.md).
 `nested.py` and `typenames.py` write out nested unpacking and named types: see
 [docs/72-recurrent-layers.md](../docs/72-recurrent-layers.md).
+`build.py` runs the constructors of networks without annotations on what the script gives them: see
+[docs/73-built-networks.md](../docs/73-built-networks.md).
 
 ## Optional parameters
 

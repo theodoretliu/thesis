@@ -104,6 +104,7 @@ methods check.
 | scripts | Networks whose methods say no shapes are followed | done | [70-followed-networks.md](70-followed-networks.md) |
 | scripts | torchvision's datasets, and constructors without type hints | done | [71-known-inputs.md](71-known-inputs.md) |
 | scripts | Recurrent layers, with tuples of arrays as arguments | done | [72-recurrent-layers.md](72-recurrent-layers.md) |
+| scripts | Networks whose constructors loop, call methods, and take classes and lists | done | [73-built-networks.md](73-built-networks.md) |
 
 ## Scorecard after steps 0–9
 
