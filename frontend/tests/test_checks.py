@@ -4821,3 +4821,136 @@ class AssertsThatFail(Checks):
             "this assert always fails, given that the function requires",
             "t <= n",
         )
+
+
+class ModulesMadeHere(Checks):
+    """A module that a function makes, and calls."""
+
+    NET = """
+        class Net(nn.Module):
+            def __init__(self, a: int, b: int):
+                super().__init__()
+                self.proj = nn.Linear(a, b)
+
+            def forward(self, x: Float[Tensor, "n a"]) -> Float[Tensor, "n b"]:
+                return self.proj(x)
+
+        def make(b: int) -> Net:
+            assert b >= 0
+            return Net(4, b).eval()
+    """
+
+    def body(self, *lines: str) -> str:
+        body = "".join(f"    {s}\n" for s in lines)
+        head = 'def f(x: Float[Tensor, "n 4"], k: int) -> Float[Tensor, "n 3"]:\n'
+        return textwrap.dedent(self.NET) + "\n" + head + body
+
+    def check(self, right: "tuple[str, ...]", *wrong: "tuple[str, str]") -> None:
+        """These lines are right, and wrong with each of these changes."""
+        with self.subTest(right):
+            self.assertEqual(report(self.body(*right)).errors, [])
+        for old, new in wrong:
+            with self.subTest(right, new=new):
+                self.assertIn(old, "\n".join(right))
+                self.rejects(self.body(*[s.replace(old, new) for s in right]), "in f")
+
+    def test_a_name(self):
+        self.check(("net = Net(4, 3)", "return net(x)"), ("4, 3", "5, 3"), ("4, 3", "4, 2"))
+        self.check(("net = make(3)", "return net(x)"), ("3", "2"))
+        self.check(("return Net(4, 3)(x)",), ("4, 3", "5, 3"))
+        self.check(("return make(3).to(x.device)(x)",), ("3", "2"))
+        self.check(("net = nn.Linear(4, 3).to(x.device)", "return net(x)"), ("4, 3", "3, 4"))
+        self.check(("a = Net(4, 3)", "b = a", "b.eval()", "return b(x)"), ("4, 3", "4, 2"))
+
+    def test_names_that_change(self):
+        self.check(
+            ("d = 5", "a = Net(4, d)", "d = 3", "b = Net(5, d)", "return b(a(x))"),
+            ("Net(5, d)", "Net(d, d)"),
+        )
+        self.check(
+            ("net = Net(4, 5)", "x = net(x)", "net = Net(5, 3)", "return net(x)"),
+            ("Net(5, 3)", "Net(4, 3)"),
+        )
+
+    def test_a_sequence(self):
+        self.check(
+            ("net = nn.Sequential(Net(4, 4), nn.ReLU(), make(3))", "return net(x)"),
+            ("4, 4", "4, 7"),
+            ("make(3)", "make(2)"),
+        )
+
+    def test_branches(self):
+        self.check(
+            ("if k > 2:", "    net = Net(4, 3)", "else:", "    net = nn.Linear(4, 3)")
+            + ("return net(x)",),
+            ("Net(4, 3)", "Net(4, 2)"),
+            ("Linear(4, 3)", "Linear(4, 2)"),
+        )
+        self.check(
+            (
+                "net = Net(4, 3)",
+                "if k > 2:",
+                "    net = Net(5, 3)",
+                "    x = x.new_zeros(len(x), 5)",
+            )
+            + ("return net(x)",),
+            ("Net(5, 3)", "Net(6, 3)"),
+            ("Net(4, 3)", "Net(6, 3)"),
+        )
+        self.check(
+            ("if k > 2:", "    return Net(4, 3)(x)", "net = Net(4, 5)", "if k > 1:")
+            + ("    return Net(5, 3)(net(x))", "return Net(4, 3)(x)"),
+            ("Net(5, 3)", "Net(4, 3)"),
+        )
+
+    def test_loops(self):
+        self.check(
+            ("for i in range(k):", "    net = Net(4, 4)", "    x = net(x)", "return make(3)(x)"),
+            ("4, 4", "4, 5"),
+        )
+        self.check(
+            ("net = Net(4, 4)", "for i in range(k):", "    x = net(x)", "return make(3)(x)"),
+            ("4, 4", "4, 5"),
+        )
+        for lines in [
+            ("net = Net(4, 3)", "for i in range(k):", "    net = Net(4, 5)", "return net(x)"),
+            ("for i in range(k):", "    net = Net(4, 3)", "return net(x)"),
+        ]:
+            with self.subTest(lines):
+                self.rejects(self.body(*lines), "in f")
+
+    def test_what_cannot_be_said(self):
+        for line, message in [
+            ("return x if k > 2 else Net(4, 4)(x)", "a part of an expression that may not run"),
+            ("return torch.relu(Net(4, 3))", "must be given a name, or called"),
+            (
+                "return nn.Sequential(*[Net(4, 4) for _ in range(k)])(x)",
+                "must be given new modules",
+            ),
+        ]:
+            with self.subTest(line):
+                self.rejects(self.body(line), "in f", message)
+
+
+class Lengths(Checks):
+    def test_len(self):
+        """len of an array is its first size, and of a shape its number of dims."""
+        f = 'def f(x: Float[Tensor, "n 4"], k: int) -> Float[Tensor, "{}"]:\n    {}\n'
+        for ret, body in [
+            ("n 5", "return x.new_zeros(len(x), 5)"),
+            ("n 5", "return torch.zeros(len(x + 1), 5)"),
+            ("2 4", "return torch.zeros(len(x.shape), len(x.T))"),
+            ("2", "s = x.shape\n    return torch.zeros(len(s))"),
+            ("3", "xs = [x, x]\n    xs.append(x)\n    return torch.zeros(len(xs))"),
+            ("n", "x = x + 1 if k > 2 else x\n    return torch.zeros(len(x))"),
+        ]:
+            with self.subTest(body):
+                self.accepts(f.format(ret, body))
+        for ret, body in [
+            ("4 5", "return torch.zeros(len(x), 5)"),
+            ("n", "return torch.zeros(len(x.shape))"),
+            ("2", "return torch.zeros(len(x))"),
+            ("k", "return torch.zeros(len(x.sum()))"),
+        ]:
+            with self.subTest(body):
+                self.rejects(f.format(ret, body), "in f")

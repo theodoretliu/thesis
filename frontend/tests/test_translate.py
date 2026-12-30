@@ -564,7 +564,8 @@ class C(nn.Module):
             ("return self.forward", "`self.forward` is a method; call it"),
             ("return self.twice(x)", "`self.twice` must be assigned once"),
             ("return self.k(x)", "`self.k` isn't a module"),
-            ("m = nn.Linear(d, d)\n        return x", "a module can only be created in `__init__`"),
+            ("m = nn.Linear(d, d)\n        return x", "`d` isn't a local variable"),
+            ("return torch.relu(nn.Linear(3, 3))", "must be given a name, or called"),
         ]:
             with self.subTest(body):
                 _, errors = program(

@@ -644,6 +644,8 @@ PERMUTES = {"transpose", "permute", "T", "mT", "expand"}
 # what gives an array that shares x's memory, or, for the second, a new one
 # laid out as x is: x.transpose(1, 2).relu() can't be viewed either. others, like
 # softmax or a matmul, give an array that can. each was run in torch
+# methods of a module that return it, and that change no shape
+SAME_MODULE = {"eval", "train", "to", "cuda", "cpu", "requires_grad_", "float"}
 SAME_MEMORY = {"detach", "unsqueeze", "split", "chunk", "to", "type_as"}
 SAME_LAYOUT = {
     "relu", "gelu", "silu", "softplus", "sigmoid", "tanh", "abs", "exp", "log", "sqrt", "rsqrt",
@@ -785,6 +787,7 @@ class Translator(Dtypes):
         self.module_locals: dict[str, Instance] = {}  # module parameters
         self.config_locals: dict[str, Config] = {}  # config parameters
         self.reserved: set[str] = set()  # IR names locals can't take
+        self.taken: set[str] = set()  # the names of the ints of modules made here
         self.config_fields: set[tuple[str, str]] = set()  # attributes config_value is in
         self.setting_fields: set[tuple[str, str]] = set()  # attributes setting is in
         self.configs: dict[str, ConfigClass] = {}  # user config classes
@@ -2001,6 +2004,86 @@ class Translator(Dtypes):
         used = any(isinstance(n, ast.Name) and n.id == i for n in ast.walk(element))
         return ListElement(element, i if used else None, gen.iter)
 
+    def constructor_ints(self, cls: ModuleClass, value: ast.Call) -> list[Json]:
+        """The instance dims of the module that value, a call of cls, makes."""
+        params = self.init_params(cls, value)
+        keywords = {k: v for k, v in keywords_of(value).items() if k not in cls.functions}
+        thunks = self.bind_thunks(params, list(value.args), keywords)
+        by_name = dict(zip((p.name for p in params), thunks))
+        pairs = {n: (p.name, i) for p in params if p.pair for i, n in enumerate(pair_names(p.name))}
+        out = []
+        for n in cls.ints:
+            if n in pairs:
+                param, i = pairs[n]
+                out.append(by_name[param]()[i])
+                continue
+            param, fld = cls.sources.get(n, (n, None))
+            t = by_name[param]()
+            out.append(t if fld is None else self.config_field(t, fld, value))
+        return out
+
+    def module_value(self, e: ast.expr, label: str) -> Instance | None:
+        """The module that e is, if it's one, in a function or a method. label
+        names one that's made here."""
+        if self.in_init:
+            return None
+        if (
+            isinstance(e, ast.Call)
+            and isinstance(e.func, ast.Attribute)
+            and e.func.attr in SAME_MODULE
+        ):
+            # Net(3).to(device)
+            inst = self.module_value(e.func.value, label)
+            if inst is not None and f"{inst.cls.name}.{e.func.attr}" not in self.functions:
+                return inst
+            return None
+        if self.is_new_module(e):
+            return self.made_here(e, label)
+        if isinstance(e, ast.Name) and e.id == self.self_name:
+            return None
+        return self.instance(e)
+
+    def made_here(self, e: ast.Call, label: str) -> Instance:
+        """The module that e makes in a function. Its instance dims get names of
+        their own, since the variables that e uses may change later."""
+        if self.before is None:
+            raise FrontendError(
+                f"a module can't be made in a part of an expression that may not run: "
+                f"`{ast.unparse(e)}`",
+                e,
+            )
+        value = self.made(e)
+        cls = self.class_named(value.func)
+        assert cls is not None
+        if cls.name == SEQUENTIAL:
+            parts = []
+            for i, a in enumerate(self.sequence(value)):
+                if isinstance(a, ListElement) or not self.is_new_module(a):
+                    raise FrontendError(
+                        "an nn.Sequential that's made in a function must be given new modules, "
+                        "e.g. `nn.Sequential(nn.Linear(3, 4), nn.ReLU())`",
+                        e,
+                    )
+                parts.append(Part(self.made_here(a, f"{label}[{i}]")))
+            return Instance(cls, [], parts=parts)
+        self.use_init(cls)
+
+        def let(name: str, t: Json) -> None:
+            self.before.append(ir.At(e.lineno, self.text(e), ir.Let(name, t)))
+
+        let(f"({label})", self.built(e, module=True))
+        ints = []
+        for n, t in zip(cls.ints, self.constructor_ints(cls, value)):
+            name = f"{label}.{n}"
+            while name in self.taken:
+                name += "'"
+            self.taken.add(name)
+            let(name, t)
+            # so that it's known wherever the locals are
+            self.locals[name] = name
+            ints.append(ir.Var(name))
+        return Instance(cls, ints)
+
     def built_instance(
         self, base: Instance, name: str, value: ast.Call, e: ast.AST, index: str | None = None
     ) -> Instance:
@@ -2014,23 +2097,7 @@ class Translator(Dtypes):
         def terms() -> list[Json]:
             if index is not None:
                 self.locals[index] = INDEX
-            params = self.init_params(cls, value)
-            keywords = {k: v for k, v in keywords_of(value).items() if k not in cls.functions}
-            thunks = self.bind_thunks(params, list(value.args), keywords)
-            by_name = dict(zip((p.name for p in params), thunks))
-            pairs = {
-                n: (p.name, i) for p in params if p.pair for i, n in enumerate(pair_names(p.name))
-            }
-            out = []
-            for n in cls.ints:
-                if n in pairs:
-                    param, i = pairs[n]
-                    out.append(by_name[param]()[i])
-                    continue
-                param, fld = cls.sources.get(n, (n, None))
-                t = by_name[param]()
-                out.append(t if fld is None else self.config_field(t, fld, value))
-            return out
+            return self.constructor_ints(cls, value)
 
         if cls.name == SEQUENTIAL:
             return Instance(cls, [], parts=self.parts(base, name, value, e))
@@ -2418,6 +2485,7 @@ class Translator(Dtypes):
         self.after_loop = set()
         self.one_branch = set()
         self.branches = self.splits = 0
+        self.taken = {n for p in present if p.module is not None for n in p.ints}
         self.sig = case.sig
         self.case = case.flags
         # fields may depend on the flags, so they're computed again per case
@@ -2658,8 +2726,8 @@ class Translator(Dtypes):
         """A run-time `if` with the statements after it in each branch."""
         if self.splits >= MAX_SPLITS:
             raise FrontendError(
-                f"more than {MAX_SPLITS} `if`s leave a variable None, or another kind of value, "
-                "in only one branch",
+                f"more than {MAX_SPLITS} `if`s leave a variable None, another kind of value, or "
+                "another module, in only one branch",
                 s,
             )
         self.splits += 1
@@ -2715,6 +2783,8 @@ class Translator(Dtypes):
         leave with different kinds of value can't be used afterwards."""
         a, b = body[1], orelse[1]
         self.restore(a)
+        for n in a.locals.keys() & self.taken - b.locals.keys():
+            del self.locals[n]  # of a module that only one branch makes
         names = []
         for n in sorted(assigned):
             if kind(a, n) != kind(b, n):
@@ -2759,13 +2829,14 @@ class Translator(Dtypes):
         reads self.training, the flag would no longer be what it was."""
         if not (isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute)):
             return False
-        inst = self.instance(e.func.value) if e.func.attr in ("eval", "train") else None
+        inst = self.instance(e.func.value) if e.func.attr in SAME_MODULE else None
         if inst is None or f"{inst.cls.name}.{e.func.attr}" in self.functions:
             return False
         if isinstance(e.func.value, ast.Name) and e.func.value.id == self.self_name:
             raise FrontendError(f"`{ast.unparse(e)}` isn't supported in the module's own method", e)
-        for a in [*e.args, *(k.value for k in e.keywords)]:
-            self.condition(a)
+        if e.func.attr in ("eval", "train"):
+            for a in [*e.args, *(k.value for k in e.keywords)]:
+                self.condition(a)
         return True
 
     def is_print(self, e: ast.expr) -> bool:
@@ -3633,6 +3704,12 @@ class Translator(Dtypes):
                 raise FrontendError(
                     "only assignments to a name, or unpacking into names, are supported", s
                 )
+            inst = self.module_value(s.value, target.id)
+            if inst is not None:
+                self.assign(target.id)
+                del self.locals[target.id]
+                self.module_locals[target.id] = inst
+                return None
             kind = self.value_kind(s.value)
             if kind is not None:
                 # device = idx.device: not a shape, so it's only bound
@@ -4266,16 +4343,29 @@ class Translator(Dtypes):
         keywords = keywords_of(e)
         args: list[Arg] = list(e.args)
         cls = self.class_named(f)
+        if cls is not None and not self.in_init:
+            raise FrontendError(
+                "a module that's made in a function must be given a name, or called: "
+                f"`net = {ast.unparse(e)}`",
+                e,
+            )
         if cls is not None:
             raise FrontendError(
                 "a module can only be created in `__init__`, as "
                 f"`self.name = {ast.unparse(f)}(...)`",
                 e,
             )
+        if self.is_builtin(f, "len") and len(args) == 1 and isinstance(args[0], ast.expr):
+            written = isinstance(args[0], (ast.Tuple, ast.List, ast.Starred))
+            if not written and self.list_local(args[0]) is None:
+                # the checker knows whether it's an array or a shape
+                args = [(self.text(args[0]), self.term(args[0]))]
         given = self.given_function(f)
         if given is not None:
             return self.call_function(*given, args, keywords, e)
         inst = self.instance(f)
+        if inst is None and isinstance(f, ast.Call):
+            inst = self.module_value(f, ast.unparse(f.func))  # nn.Linear(3, 4)(x)
         if inst is not None:
             return self.method_call(inst, "forward", args, keywords, e)
         inst = self.instance(f.value) if isinstance(f, ast.Attribute) else None
@@ -5324,6 +5414,12 @@ def read_first(stmts: Sequence[ast.stmt], name: str) -> bool:
     return bool(in_order(stmts))
 
 
+def described(inst: Instance) -> str:
+    """The same for two modules only if they're of the same class and sizes."""
+    parts = [(described(p.inst), p.bounds) for p in inst.parts or []]
+    return f"{inst.cls.name} {inst.ints} {parts}"
+
+
 def kind(s: State, name: str) -> str | None:
     """What kind of value a local holds in a state, or None if it's not
     known: locals of the same kind can be joined after an `if`."""
@@ -5331,7 +5427,9 @@ def kind(s: State, name: str) -> str | None:
         return "a list" if name in s.lists else "a shape"
     if name in s.nones:
         return "None"
-    if name in s.module_locals or name in s.config_locals:
+    if name in s.module_locals:
+        return f"a module, {described(s.module_locals[name])}"
+    if name in s.config_locals:
         return f"a module, {name}"
     return s.value_locals.get(name)
 
@@ -5412,22 +5510,54 @@ def all_args(fn: ast.FunctionDef) -> list[ast.arg]:
 
 
 def returning_call(fn: ast.FunctionDef) -> ast.FunctionDef:
-    """fn, where `net = Net(...)` and then `return net` is `return Net(...)`."""
-    if len(fn.body) < 2:
+    """fn, where `net = Net(...)`, perhaps `net.eval()`, and then `return net` is
+    `return Net(...)`."""
+    *before, r = fn.body
+    if isinstance(r, ast.Return) and moved_module(r.value) is not r.value:
+        # return Net(...).to(device)
+        fn = copy.copy(fn)
+        fn.body = [*before, ast.copy_location(ast.Return(moved_module(r.value)), r)]
+        return returning_call(fn)
+    if not (isinstance(r, ast.Return) and isinstance(r.value, ast.Name)):
         return fn
-    *before, a, r = fn.body
+    name = r.value.id
+    while before and same_module(before[-1], name):
+        before.pop()
+    a = before.pop() if before else None
     if (
         isinstance(a, ast.Assign)
         and len(a.targets) == 1
         and isinstance(a.targets[0], ast.Name)
+        and a.targets[0].id == name
         and isinstance(a.value, ast.Call)
-        and isinstance(r, ast.Return)
-        and isinstance(r.value, ast.Name)
-        and r.value.id == a.targets[0].id
     ):
         fn = copy.copy(fn)
-        fn.body = [*before, ast.copy_location(ast.Return(a.value), a)]
+        fn.body = [*before, ast.copy_location(ast.Return(moved_module(a.value)), a)]
     return fn
+
+
+def moved_module(e: ast.expr | None) -> ast.expr | None:
+    """net, for net.to(device) or net.eval()."""
+    while (
+        isinstance(e, ast.Call)
+        and isinstance(e.func, ast.Attribute)
+        and e.func.attr in SAME_MODULE
+        and isinstance(e.func.value, (ast.Name, ast.Call))
+    ):
+        e = e.func.value
+    return e
+
+
+def same_module(s: ast.stmt, name: str) -> bool:
+    """Whether s is like net.eval(), where net is called name."""
+    e = s.value if isinstance(s, ast.Expr) else None
+    return (
+        isinstance(e, ast.Call)
+        and isinstance(e.func, ast.Attribute)
+        and e.func.attr in SAME_MODULE
+        and isinstance(e.func.value, ast.Name)
+        and e.func.value.id == name
+    )
 
 
 def returned_module(fn: ast.FunctionDef) -> ast.expr:

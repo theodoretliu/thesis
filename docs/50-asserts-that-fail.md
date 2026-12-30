@@ -41,5 +41,5 @@ A function that makes a network may also name it now: `net = Net(...)` and then 
 ## Limitations
 
 - An assert that contradicts what a call before it made sure of is found too, but the message doesn't say which call.
-- `net = Net(...)`, then something else, like `net.eval()`, and then `return net` is still an error, and so is making a module in a function that
-  uses it.
+- `net = Net(...)`, then something else, like `net.eval()`, and then `return net` was still an error, and so was making a module in a function that
+  uses it. Neither is since [docs/51](51-modules-made-in-functions.md).

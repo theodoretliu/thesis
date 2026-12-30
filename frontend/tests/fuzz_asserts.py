@@ -4,9 +4,11 @@
 
 Each program is a chain of functions that assert facts about their ints, and call
 each other in branches, in loops and after a return, and some calls of the last one
-with numbers. Then there are modules whose settings decide which of them forward calls,
-and functions that make them. Python runs the calls, and forward of what's made, and an
-error in one that runs is a false alarm. No torch is needed, since only ints matter here.
+with numbers. Then there are modules whose settings decide which of them forward
+calls, functions that make them, and functions that make and call several, with names
+that change. Python runs the calls, and forward of what's made, and an error in one
+that runs for every size is a false alarm. No torch is needed, since only ints matter
+here.
 """
 
 import itertools
@@ -29,7 +31,17 @@ class nn:
     class Module:
         def __call__(self, *args):
             return self.forward(*args)
+        def eval(self):
+            return self
 """
+
+
+class Sizes(int):
+    """Stands for an array whose first dim is this."""
+
+    @property
+    def shape(self) -> "tuple[int]":
+        return (int(self),)
 
 
 def value(r: random.Random) -> str:
@@ -116,6 +128,42 @@ def modules(r: random.Random, callees: list[str], makers: int) -> list[str]:
     return lines
 
 
+def users(r: random.Random, count: int) -> list[str]:
+    """Functions that make modules and call them, with names that change."""
+
+    def made() -> str:
+        k = r.choice(["k", "j", "k - 1", str(r.randint(0, 4))])
+        return f"B({k}, {r.choice(['j', 'k', '3'])}, {r.random() < 0.5})"
+
+    lines = []
+    for i in range(count):
+        out = [f"k, j = {r.randint(0, 4)}, {r.randint(0, 4)}", f"net = {made()}", "other = net"]
+        for _ in range(r.randint(2, 6)):
+            kind = r.randrange(9)
+            test = r.choice(["k > 2", "k == j", "j < 1", "x.shape[0] > 2", "x.shape[0] > 9"])
+            if kind == 0:
+                out.append(r.choice(["k = k + 1", "k, j = j, k", "j = j - 1"]))
+            elif kind == 1:
+                out.append(f"net = {made()}")
+            elif kind == 2:
+                out.append(r.choice(["other = net", "net = other", "net.eval()"]))
+            elif kind == 3:
+                out += [f"if {test}:", f"    {r.choice(['net', 'other'])} = {made()}"]
+            elif kind == 4:
+                out += [f"if {test}:", f"    net = {made()}", "else:"]
+                out += [f"    {r.choice(['net = other', f'net = {made()}', 'k = 2'])}"]
+            elif kind == 5:
+                out += [f"if {test}:", "    return x"]
+            elif kind == 6:
+                call = r.choice(["x = net(x)", f"net2 = {made()}\n        x = net2(x)"])
+                out += [f"for _ in range({r.choice(['k', '2'])}):", f"    {call}"]
+            else:
+                out.append(r.choice(["x = net(x)", "x = other(x)", f"x = {made()}(x)"]))
+        lines += [f'def used{i}(x: Float[Tensor, "b"]) -> Float[Tensor, "b"]:']
+        lines += ["    " + s for s in [*out, "return net(x)"]] + [""]
+    return lines
+
+
 def program(seed: int) -> tuple[str, int]:
     r = random.Random(seed)
     lines = ["import torch.nn as nn", "from jaxtyping import Float"]
@@ -130,7 +178,7 @@ def program(seed: int) -> tuple[str, int]:
         n, m, go = r.randint(0, 9), r.randint(0, 9), r.random() < 0.5
         lines += [f'def main{i}(x: Float[Tensor, "b"]) -> Float[Tensor, "b"]:']
         lines += [f"    return {names[-1]}(x, {n}, {m}, {go})", ""]
-    return "\n".join(lines + modules(r, names, calls)), calls
+    return "\n".join(lines + modules(r, names, calls) + users(r, calls)), calls
 
 
 def compare(seed: int) -> Counter[str]:
@@ -165,14 +213,19 @@ def compare(seed: int) -> Counter[str]:
                 return n
             if name[0] == "B":
                 break
-    for name in [f"{kind}{i}" for kind in ("main", "make") for i in range(calls)]:
+    for name in [f"{kind}{i}" for kind in ("main", "make", "used") for i in range(calls)]:
         said = re.search(f"in {name}[,:]", errors) is not None
         try:
             made = space[name]
-            made(0) if name.startswith("main") else made()(0)
+            for size in (1, 5, 12):  # on each side of the sizes that users() tests
+                x = Sizes(size)
+                made()(x) if name.startswith("make") else made(x)
             ran = True
         except AssertionError:
             ran = False
+        if name.startswith("used") and re.search(f"in {name}: more than", errors):
+            n["used, too many branches"] += 1
+            continue
         n[f"{name[:4]} {'runs' if ran else 'fails'}, {'an error' if said else 'accepted'}"] += 1
         if ran and said:
             print(f"seed {seed}, {name}: a false alarm\n{src}\n{errors}\n")
