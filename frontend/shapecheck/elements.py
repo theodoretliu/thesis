@@ -6,6 +6,7 @@ give, is in stubs/names.json: scripts/names.py finds out by calling them."""
 
 from __future__ import annotations
 
+import ast
 from typing import Optional
 
 from .signatures import last_name as last
@@ -147,6 +148,14 @@ def joined(a: Elements, b: Elements) -> Elements:
     return frozenset().union(*(promoted(x, y) for x in a for y in b))
 
 
+def rounds(e: ast.Call) -> bool:
+    """Whether it's torch.div(a, b, rounding_mode="floor"), which keeps ints."""
+    return any(
+        k.arg == "rounding_mode" and not (isinstance(k.value, ast.Constant) and not k.value.value)
+        for k in e.keywords
+    )
+
+
 def divided(a: Elements) -> Elements:
     """What / gives, of what both sides are converted to."""
     return None if a is None else frozenset(x if rank(x) > 1 else "float32" for x in a)
@@ -282,7 +291,7 @@ class Dtypes:
             if name in ("sub", "subtract", "rsub") and self.subtracts_bools(e, exprs, kinds):
                 return None
             both = self.both(kinds[0], second)
-            return divided(both) if name in DIVIDES else both
+            return divided(both) if name in DIVIDES and not rounds(e) else both
         if name in ("mse_loss", "l1_loss", "smooth_l1_loss") and len(kinds) > 1:
             return self.loss(e, name, exprs, kinds)
         if name == "einsum":

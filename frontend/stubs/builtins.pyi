@@ -167,3 +167,15 @@ def mask_places(mask: Shaped[Tensor, "*A"]) -> Int[Tensor, "how_many"]:
 def masked_rows(mask: Shaped[Tensor, "*A"], x: Shaped[Tensor, "*A *R"], places: Int[Tensor, "how_many"]) -> Shaped[Tensor, "how_many *R"]: ...
 def masked_second(mask: Shaped[Tensor, "*A"], x: Shaped[Tensor, "n *A *R"], places: Int[Tensor, "how_many"]) -> Shaped[Tensor, "n how_many *R"]: ...
 def masked_last(mask: Shaped[Tensor, "*A"], x: Shaped[Tensor, "*R *A"], places: Int[Tensor, "how_many"]) -> Shaped[Tensor, "*R how_many"]: ...
+
+# F.pad(x, (l, r)), where a negative one crops
+@overload
+def pad_or_crop(input: Shaped[Tensor, "*A n"], l: int, r: int) -> Shaped[Tensor, "*A n+l+r"]:
+    assert 0 - min(l, 0) - min(r, 0) <= n
+@overload
+def pad_or_crop(input: Shaped[Tensor, "*A m n"], l: int, r: int, t: int, b: int) -> Shaped[Tensor, "*A m+t+b n+l+r"]:
+    assert 0 - min(l, 0) - min(r, 0) <= n and 0 - min(t, 0) - min(b, 0) <= m
+@overload
+def pad_or_crop(input: Shaped[Tensor, "*A k m n"], l: int, r: int, t: int, b: int, f: int, e: int) -> Shaped[Tensor, "*A k+f+e m+t+b n+l+r"]:
+    assert 0 - min(l, 0) - min(r, 0) <= n and 0 - min(t, 0) - min(b, 0) <= m
+    assert 0 - min(f, 0) - min(e, 0) <= k

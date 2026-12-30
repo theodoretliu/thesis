@@ -169,6 +169,8 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
 - torch's functions also take numpy's names `axis` and `keepdims`, where torch does.
 - `x += v` assigns an int, and writes into an array, which keeps its shape. So does `x.add_(v)`, or any other
   method of the stubs with a `_`. A call may be a statement.
+- other names for a function, such as `concat`, `swapaxes` and `x.t()`, and adding shapes together:
+  `x.view(x.shape[:-1] + (heads, -1))`. See [docs/65-more-calls.md](../docs/65-more-calls.md).
 - `ys = []` or `ys = [x]`, `ys.append(y)` and `ys += [y]`: a list of arrays, which must all have the same shape.
   It may be stacked, concatenated, indexed (`ys[-1]`), looped over (`for y in ys`) or passed to `len`. See
   [docs/32-lists-of-arrays.md](../docs/32-lists-of-arrays.md).
@@ -541,7 +543,8 @@ indices and for what `dtypes.py` says, and is run with a Python that has torch.
 `tests/fuzz_asserts.py` looks for false alarms about calls that break an assert, and `tests/fuzz_returns.py` for wrong answers
 about the ints that functions return. They need no torch.
 
-`tests/fuzz_stubs.py` compares the stubs with torch on random calls. Run it after
+`tests/calls.txt` lists calls that must check, each with its shape. `tests/fuzz_stubs.py`
+runs those in torch, and compares the stubs with torch on random calls. Run it after
 changing one (it needs torch, so `unittest` leaves it out):
 
 ```sh

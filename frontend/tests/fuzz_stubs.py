@@ -29,6 +29,7 @@ from einops import rearrange, reduce, repeat
 from shapecheck import batches, training
 from shapecheck.cli import DEFAULT_STUBS, check_file, checker_path
 from shapecheck.translate import load_stubs
+from tests import test_calls
 
 HEADER = """\
 import math
@@ -306,7 +307,96 @@ def attention() -> Call:
     return [q, k, [*k[:2], pick(SIZES)], mask], call
 
 
-CALLS = [
+def elementwise() -> Call:
+    calls = """torch.atan2(a, b) | torch.fmod(a, b) | a.remainder(b) | a.lerp(b, 0.5) | a.mul(2)
+        | torch.lerp(a, b, c) | torch.addcmul(a, b, c, value=2) | a.addcdiv(b, c) | torch.eq(a, 1)
+        | a.logaddexp(b) | torch.logical_and(a, b) | a.clamp(b, c) | torch.clamp(a, max=b)
+        | torch.pow(2.0, a) | a.pow(b) | torch.div(a, b) | torch.max(a, b) | a.min(b) | a.max(b)
+        | a.nan_to_num(0.0) | torch.clip(a, 0, 1) | a.clamp_min(0) | a.new_tensor(1.0)
+        | torch.floor_divide(a, 2) | torch.greater(a, b) | torch.div(a, b, rounding_mode="floor")
+        | a.where(b > 0.5, c) | a.masked_scatter(b > 2, c)"""
+    s = shape()
+    return [s, broadcastable(s), broadcastable(s)], pick(calls.split("|")).strip()
+
+
+def one_dim() -> Call:
+    calls = """a.any(D K) | torch.all(a, D K) | a.amin(D K) | a.median(D K)[0] | a.cummax(D)[1]
+        | torch.quantile(a, 0.5, D K) | a.mode(D K).values | a.kthvalue(N, D K)[0] | a.diff(dim=D)
+        | a.count_nonzero(D) | a.narrow(D, N, N) | a.std(D K) | a.var(D, True) | a.max(D, True)[0]
+        | torch.fft.fft(a, dim=D) | torch.fft.rfft(a, dim=D).abs() | torch.fft.irfft(a, dim=D)
+        | torch.fft.fftshift(a, dim=D) | F.gumbel_softmax(a, dim=D) | F.cosine_similarity(a, a, D)
+        | a.index_fill(D, torch.tensor([0]), 1.0) | a.sum(D K, dtype=torch.float64)
+        | a.max(D)[1] | F.softmax(a, D, dtype=torch.float64) | a.median()
+        | torch.count_nonzero(a)"""
+    call = pick(calls.split("|")).strip()
+    call = call.replace(" K", pick(["", ", keepdim=True", ", keepdim=False"]))
+    call = re.sub(r"\bD\b", lambda _: str(dim()), call)
+    return [shape()], re.sub(r"\bN\b", lambda _: str(random.randint(0, 3)), call)
+
+
+def moved() -> Call:
+    calls = """a.movedim(D, D) | a.unflatten(D, (N, N)) | a.unflatten(D, (-1, N)) | a.tile(N, N)
+        | torch.tile(a, (N,)) | a.tile(N, N, N) | a.swapaxes(D, D) | a.broadcast_to(N, N, N)
+        | torch.diag(a) | torch.diagonal(a) | a.diagonal(dim1=-2, dim2=-1) | torch.diag_embed(a)
+        | a.t() | torch.trace(a) | a.movedim(D, D).reshape(-1) | a.tile(N)"""
+    call = re.sub(r"\bD\b", lambda _: str(random.randint(-2, 2)), pick(calls.split("|")).strip())
+    return [shape()], re.sub(r"\bN\b", lambda _: str(random.randint(0, 3)), call)
+
+
+def into() -> Call:
+    """Writing b into some places of a."""
+    s, d = shape(least=1), dim()
+    n = random.randint(0, 3)
+    t = [n if k == d % len(s) else x for k, x in enumerate(s)]
+    if random.random() < 0.3:
+        t = broadcastable(t)
+    at = f"torch.zeros({pick([n, n, n, 1])}, dtype=torch.long)"
+    calls = f"""a.index_add({d}, {at}, b) | a.index_copy({d}, {at}, b)
+        | a.scatter_reduce({d}, (b * 0).long(), b, reduce="sum") | a.scatter({d}, (b * 0).long(), b)
+        | torch.take_along_dim(a, (b * 0).long(), {d})"""
+    return [s, t], pick(calls.split("|")).strip()
+
+
+def square() -> Call:
+    n, m, batch = pick(SIZES), pick(SIZES), shape(random.randint(0, 2))
+    a = [*batch, n, pick([n, n, n, m])]
+    calls = """torch.linalg.pinv(a) | torch.linalg.det(a) | torch.linalg.qr(a)[0] | a.mm(b)
+        | torch.linalg.qr(a)[1] | torch.linalg.svdvals(a) | torch.linalg.svd(a)[2] | a.mv(b)
+        | torch.linalg.svd(a, full_matrices=False)[0] | torch.linalg.eigvalsh(a) | a[0].dot(b[0])
+        | torch.linalg.solve(a + 9 * torch.eye(a.shape[-1]), b) | torch.cdist(a, b)
+        | torch.baddbmm(c, a, b) | torch.linalg.inv(a + 9 * torch.eye(a.shape[-1]))"""
+    b = [*batch, pick([a[-1], a[-1], m]), pick(SIZES)]
+    if random.random() < 0.3:
+        b = [*batch, pick(SIZES), a[-1]]
+    return [a, b, [*batch, n, b[-1]]], pick(calls.split("|")).strip()
+
+
+def image_more() -> Call:
+    c, g = pick([1, 2, 4]), pick([1, 1, 2, 4])
+    size = [*SIZES, 7, 8]
+    x = [pick([0, 1, 2]), c, pick(size), pick(size)]
+
+    def n(least=0):
+        return random.randint(least, 3)
+
+    calls = f"""F.conv2d(a, b, groups={g}, dilation=({n()}, {n(1)}), padding={n()})
+        | F.conv1d(a[0], b[0], padding={n()}, stride={n()}, dilation={n(1)})
+        | F.conv1d(a[:, 0], b[:, 0], groups={g}) | F.unfold(a, {n()}, padding={n()}, stride={n()})
+        | F.unfold(a, ({n(1)}, {n(1)}), dilation={n(1)}) | F.pixel_unshuffle(a, {n()})
+        | F.pixel_shuffle(a, {n()}) | F.group_norm(a, {n()})
+        | F.pad(a, ({n()}, {n()}, {n()}, {n()}), mode="reflect")
+        | F.pad(a, ({n()}, {n()}), mode="replicate") | F.pad(a[0], ({n()}, {n()}), mode="circular")
+        | F.pad(a, ({n()}, {n()}, {n()}, {n()}), mode="circular") | F.pad(a, ({n()}, -{n()}))
+        | F.pad(a, (-{n()}, {n()}, {n()}, -{n()})) | F.pad(a[0], ({n()}, {n()}), mode="reflect")
+        | F.interpolate(a, size=({n()}, {n(1)}), mode="bilinear", align_corners=False)
+        | F.interpolate(a, scale_factor={pick([0.5, 0.25])}, mode="{pick(["nearest", "bicubic"])}")
+        | F.grid_sample(a, torch.zeros({x[0]}, {n()}, {n()}, 2), align_corners=False)"""
+    w = [pick([0, 1, 2, 4]), pick([c // g, c // g, c, 1]), n(), n(1)]
+    return [x, w], pick(calls.split("|")).strip()
+
+
+NEW = [elementwise, one_dim, one_dim, moved, moved, into, square, image_more, image_more]
+CALLS = NEW + [
     one_array, along_a_dim, along_a_dim, permutation, two_arrays, two_arrays, product, product,
     new_shape, new_shape, joined, image, pattern, numbers, numbers, loss, attention,
     reduction, reduction, reduction, repeated, padded, compared,
@@ -348,8 +438,12 @@ def main() -> int:
                 warnings.simplefilter("ignore")
                 given = list(eval(call.replace(")(a)", ").eval()(a)"), {**modules, **arrays}).shape)
         except Exception as e:
-            if "index 0 is out of bounds" in str(e):
+            if "index 0 is out of bounds" in str(e) or "* 0).long()" in call and 0 in shapes[0]:
                 continue  # gather's index is one of values, not of shapes
+            if "more than 1 value per channel" in str(e):
+                continue  # a limitation: see docs/65-more-calls.md
+            if ("index_copy" in call or "index_fill" in call) and 0 in shapes[0]:
+                continue  # so is this one's
             source.append(function(f"raises{i}", params, None, call))
             expected[f"raises{i}"] = (shapes, call, str(e).splitlines()[0])
             continue
@@ -403,5 +497,27 @@ def optimizers() -> int:
     return wrong
 
 
+def written_out() -> int:
+    """How many of the calls in calls.txt don't give what it says."""
+    names = dict(torch=torch, nn=nn, F=F, math=math)
+    for name, annotation in test_calls.ARRAYS.items():
+        r = torch.rand([int(d) for d in annotation.split('"')[1].split()])
+        kinds = {"Float": r, "Int": (r * 4).long(), "Bool": r > 0.5}
+        names[name] = kinds[annotation.split("[")[0]]
+    wrong = 0
+    for given, call in test_calls.calls():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                got = " ".join(map(str, eval(call, dict(names)).shape))
+            except Exception as e:
+                got = f"error: {e}"
+        if got != given:
+            wrong += 1
+            print(f"{call}: {got}, not {given}")
+    print(f"{len(test_calls.calls())} calls written out, {wrong} wrong")
+    return wrong
+
+
 if __name__ == "__main__":
-    sys.exit(main() or optimizers() > 0)
+    sys.exit(main() or optimizers() > 0 or written_out() > 0)

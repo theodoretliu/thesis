@@ -2806,7 +2806,7 @@ class MoreStubs(Checks):
         for call, message in [
             ('F.pad(x, (1, 2), mode="constant")', None),
             ("F.pad(x, (1, 2))", None),
-            ('F.pad(x, (1, 2), mode="reflect")', '`mode` takes "constant"'),
+            ('F.pad(x, (1, 2), mode="reflect")', "l = 1 < n"),
             ("F.pad(x, (1, 1))", "in f"),
             ("F.pad(x, (1, 2, 0, 0))", None),
             ("F.pad(x, (0, 0, 1, 2))", "in f"),
@@ -4175,7 +4175,7 @@ class Unsound(Checks):
             (
                 'x: Float[Tensor, "b c 8 8"], w: Float[Tensor, "4 c 3 3"]',
                 "F.conv2d(x, w, padding=-1)",
-                "padding = -1 >= 0",
+                "padding_h = -1 >= 0",
             ),
             (
                 'x: Float[Tensor, "b c 8 8"], w: Float[Tensor, "4 c 0 0"]',

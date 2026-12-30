@@ -71,6 +71,7 @@ from . import (
     toplevel,
     training,
 )
+from .aliases import without_aliases
 from .batches import Batches, Data, unpacked
 from .configs import OR_STR, Building, PostInit, Unmodeled, dataclass_fields, moved, number_or_str
 from .dtypes import BOOLS, INTS, NUMBER, Dtypes, Every, Kind, clash, of_annotation
@@ -634,6 +635,9 @@ CATS = {"torch.cat", "torch.concat"}
 # functions that take a dim, or a tuple of them to do the same for each
 OVER_DIMS = {"mean", "sum", "amax", "amin", "std", "var", "logsumexp", "flip", "norm"}
 
+# what torch.finfo(dtype) has
+LIMITS_OF = {"min", "max", "eps", "tiny", "smallest_normal", "resolution"}
+
 # functions from a number to an int, like int itself (see to_int)
 TO_INT = {"math.floor": "floor", "math.ceil": "ceil"}
 
@@ -683,19 +687,26 @@ DECORATORS = {
 }  # fmt: skip
 
 # what gives an array with its dims in another order than in memory
-PERMUTES = {"transpose", "permute", "T", "mT", "expand"}
+PERMUTES = {"transpose", "permute", "T", "mT", "expand", "movedim", "diagonal"}
 
 # what gives an array that shares x's memory, or, for the second, a new one
 # laid out as x is: x.transpose(1, 2).relu() can't be viewed either. others, like
 # softmax or a matmul, give an array that can. each was run in torch
 # methods of a module that return it, and that change no shape
 SAME_MODULE = {"eval", "train", "to", "cuda", "cpu", "requires_grad_", "float"}
-SAME_MEMORY = {"detach", "unsqueeze", "split", "chunk", "to", "type_as"}
+SAME_MEMORY = {"detach", "unsqueeze", "split", "chunk", "to", "type_as", "narrow", "unflatten"}
+SAME_MEMORY |= {"as_tensor", "requires_grad_"}
 SAME_LAYOUT = {
     "relu", "gelu", "silu", "softplus", "sigmoid", "tanh", "abs", "exp", "log", "sqrt", "rsqrt",
     "square", "sin", "cos", "pow", "clone", "float", "half", "bool", "long", "int", "cpu", "cuda",
     "add", "sub", "mul", "div", "clamp", "dropout", "sort", "argsort", "where", "zeros_like",
     "ones_like", "randn_like", "maximum", "minimum", "identity",
+    "asin", "acos", "atan", "sinh", "cosh", "asinh", "acosh", "atanh", "erf", "erfc", "erfinv",
+    "sgn", "sign", "exp2", "log1p", "expm1", "log2", "log10", "floor", "ceil", "round", "trunc",
+    "frac", "neg", "reciprocal", "nan_to_num", "isnan", "isfinite", "isinf", "logical_not",
+    "rand_like", "diff", "flip", "fmod", "remainder", "atan2", "hypot", "logaddexp", "lerp",
+    "addcmul", "addcdiv", "index_fill", "eq", "ne", "lt", "le", "gt", "ge", "relu6", "selu", "celu",
+    "elu", "leaky_relu", "hardswish", "hardsigmoid", "hardtanh", "mish", "softsign",
 }  # fmt: skip
 
 # methods that change what calling a module, or reading an attribute, does
@@ -5103,6 +5114,10 @@ class Translator(Dtypes, Batches, Values, Masks):
                 return self.operator("neg", [e.operand], e)
             if isinstance(e.op, ast.Invert):
                 return self.operator("invert", [e.operand], e)
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add):
+            parts = self.joined_shapes(e)
+            if parts is not None:
+                return self.shape_items(parts)
         if isinstance(e, ast.BinOp) and type(e.op) in OPERATORS:
             return self.operator(OPERATORS[type(e.op)], [e.left, e.right], e)
         if isinstance(e, ast.Compare) and len(e.ops) == 1 and type(e.ops[0]) in COMPARISONS:
@@ -5138,6 +5153,19 @@ class Translator(Dtypes, Batches, Values, Masks):
         if isinstance(e, (ast.ListComp, ast.GeneratorExp)):
             return self.comprehension(e)
         raise FrontendError(f"unsupported expression `{ast.unparse(e)}`", e)
+
+    def joined_shapes(self, e: ast.expr) -> list[ast.expr] | None:
+        """The items of x.shape[:-1] + (n, d), if it's one. Each part must be known to
+        be a shape, or a tuple that's written out."""
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add):
+            a, b = self.joined_shapes(e.left), self.joined_shapes(e.right)
+            return None if a is None or b is None else a + b
+        if isinstance(e, ast.Tuple):
+            return e.elts
+        k = self.dtype(e)
+        if not isinstance(k, tuple) or any(x != NUMBER for x in k):
+            return None
+        return [ast.copy_location(ast.Starred(e, ast.Load()), e)]
 
     def shape_items(self, items: list[ast.expr]) -> Json:
         """Ints used as a shape, e.g. (n, d) or (*x.shape[:-1], d)."""
@@ -5355,6 +5383,12 @@ class Translator(Dtypes, Batches, Values, Masks):
             t = self.from_data(args, keywords, e)
             if t is not None:
                 return t
+        if q == "torch.nn.functional.pad" and len(args) == 2 and not keywords.keys() - {"value"}:
+            sides = args[1].elts if isinstance(args[1], (ast.Tuple, ast.List)) else []
+            if any(isinstance(x, ast.UnaryOp) for x in sides) and len(sides) in (2, 4, 6):
+                if "value" in keywords:
+                    self.term(keywords["value"])
+                return self.helper("pad_or_crop", q, [self.term(x) for x in [args[0], *sides]], e)
         if q == "torch.arange" and len(args) == 3 and any(self.is_float(x) for x in args):
             return self.helper("arange_floats", q, [self.term(x) for x in args], e)
         if q in patterns.FUNCTIONS:
@@ -5524,6 +5558,20 @@ class Translator(Dtypes, Batches, Values, Masks):
             )
         if len(set(values)) < len(values):
             raise FrontendError(f"`{name}` is over the same dim twice: `{self.text(dims)}`", e)
+        if name == "norm" and len(values) > 2:
+            # a matrix's norm, unless it's told which one of all the entries
+            p = next((k.value for k in e.keywords if k.arg == "p"), *kind_of or [None])
+            if (
+                q == "torch.linalg.norm"
+                or p is None
+                or isinstance(p, ast.Constant)
+                and p.value in ("fro", None)
+            ):
+                raise Mistake(
+                    f"`norm` is over one or two dims, unless it's given a number `p`: "
+                    f"`{self.text(dims)}`",
+                    e,
+                )
         rest = [k for k in e.keywords if k not in given]
         out = first[0] if first else f.value if q is None else None
         if out is None:
@@ -5703,6 +5751,9 @@ class Translator(Dtypes, Batches, Values, Masks):
         return ir.Opaque(self.text(e), key, t)
 
     def attribute(self, e: ast.Attribute) -> Json:
+        made = self.qualname(e.value.func) if isinstance(e.value, ast.Call) else None
+        if made in ("torch.finfo", "torch.iinfo") and e.attr in LIMITS_OF:
+            return ir.Scalar()  # torch.finfo(x.dtype).min
         constant = self.class_constant(e)
         if constant is not None:
             return self.term(constant)
@@ -6970,4 +7021,5 @@ def translate(
         return {"env": [], "functions": []}, t
     misuses, t.probabilities = kinds.find(tree, stubs)  # translating changes the tree
     t.misuses = {m.line: m for m in misuses}
+    without_aliases(tree)
     return t.translate(tree), t

@@ -96,6 +96,7 @@ methods check.
 | scripts | Uses that can't work for what a name holds, and names that PyTorch doesn't have | done | [62-kinds.md](62-kinds.md) |
 | scripts | Dtypes that PyTorch refuses, such as `mean` of bools | done | [63-dtypes.md](63-dtypes.md) |
 | scripts | `x[mask]` and `y[mask]` have as many rows | done | [64-same-masks.md](64-same-masks.md) |
+| scripts | 337 calls that model code makes, and other names for the same function | done | [65-more-calls.md](65-more-calls.md) |
 
 ## Scorecard after steps 0–9
 

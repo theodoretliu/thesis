@@ -36,7 +36,7 @@ DTYPES = {
 ALWAYS = {
     **dict.fromkeys(
         ["argmax", "argmin", "argsort", "count_nonzero", "multinomial", "nonzero", "long", "int"]
-        + ["bincount", "randperm", "tril_indices", "triu_indices"],
+        + ["bincount", "randperm", "tril_indices", "triu_indices", "searchsorted", "bucketize"],
         INTS,
     ),
     **dict.fromkeys(
@@ -50,7 +50,8 @@ KEEPS = set(
     """view reshape transpose swapaxes permute movedim unsqueeze squeeze flatten unflatten expand
     expand_as view_as broadcast_to repeat repeat_interleave tile contiguous clone detach cpu cuda
     roll flip select narrow index_select gather take_along_dim t tril triu masked_fill diagonal
-    abs zeros_like ones_like unfold""".split()
+    abs zeros_like ones_like unfold diag diag_embed diff scatter scatter_add masked_scatter
+    index_add index_copy index_fill masked_select""".split()
 )
 # those whose bools are counted, so they return ints
 SUMS = {"sum", "cumsum", "prod", "cumprod"}
@@ -60,6 +61,7 @@ JOINS = {"maximum", "minimum", "where", "add", "sub", "mul", "remainder", "fmod"
 MAKES = {"zeros", "ones", "empty", "full", "arange", "tensor", "randint"}
 # those of a dim, which return the values and where they are
 WITH_INDICES = {"topk", "sort", "max", "min", "median", "kthvalue", "mode"}
+WITH_INDICES |= {"nanmedian", "cummax", "cummin"}
 # those that return several arrays with the values of the first
 PARTS = {"split", "chunk", "unbind", "tensor_split"}
 
@@ -258,6 +260,8 @@ class Dtypes:
         if q is not None:
             module, _, name = q.rpartition(".")
             if q in ("einops.rearrange", "einops.repeat"):
+                return self.dtype(e.args[0]) if e.args else None
+            if q == "torch.nn.functional.pad":
                 return self.dtype(e.args[0]) if e.args else None
             if module != "torch":
                 return INTS if q == "torch.nn.functional.one_hot" else None

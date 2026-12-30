@@ -42,6 +42,7 @@ BARS = {f"{m}.tqdm" for m in TQDM}
 RANGES = {f"{m}.trange" for m in TQDM}  # tqdm(range(...))
 
 SHOWN = {
+    "pad_or_crop": " (which crops for a negative one)",
     "arange_floats": " of floats",
     "cross_entropy_floats": " (with a target of floats, the probability of each class)",
     "cross_entropy_each": " (with a target of floats and no reduction)",
