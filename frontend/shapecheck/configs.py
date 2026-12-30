@@ -16,13 +16,17 @@ that hold of every config."""
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterable
+import copy
+import math
+import operator
+from collections.abc import Callable, Iterable
 
 from .signatures import is_none, optional_inner
 
 Kinds = dict[str, str]  # field -> its kind, see ConfigClass
 
 OR_STR = "|str"  # a number or a string, like Union[int, str]
+LOCAL = "local "  # and then its name: a variable of __post_init__, among the fields
 TO_INT = ("int", "len", "round")
 MATH = ("floor", "ceil", "gcd", "isqrt", "prod")
 
@@ -52,7 +56,8 @@ class PostInit:
         self.methods = methods
         # a fact, and the fields it's about, while they keep their values
         self.facts: list[tuple[ast.expr, set[str]]] = []
-        self.kinds, _ = self.run(init.body, dict(kinds), top=True)
+        after, _ = self.run(init.body, dict(kinds), top=True)
+        self.kinds = {f: k for f, k in after.items() if not f.startswith(LOCAL)}
 
     def field(self, e: ast.AST) -> str | None:
         """f, for self.f."""
@@ -79,6 +84,8 @@ class PostInit:
             return {bool: "bool", int: "int", float: "float"}.get(type(e.value), "other")
         if (f := self.field(e)) is not None:
             return kinds.get(f, "other")
+        if isinstance(e, ast.Name):
+            return kinds.get(LOCAL + e.id, "other")
         if isinstance(e, (ast.Compare, ast.UnaryOp)) and (
             isinstance(e, ast.Compare) or isinstance(e.op, ast.Not)
         ):
@@ -193,6 +200,10 @@ class PostInit:
                 kinds = b if a_ends else a if b_ends else join_kinds(a, b)
                 continue
             target, value = assignment(s, self.self_name)
+            if isinstance(target, ast.Name) and value is not None:
+                k = self.kind(self.exact(value, kinds), kinds)
+                kinds = {**self.unknown(s, kinds), LOCAL + target.id: k}
+                continue
             f = None if target is None else self.field(target)
             if f is None or value is None:
                 kinds = self.unknown(s, kinds)
@@ -214,6 +225,8 @@ class PostInit:
         """A statement that isn't modeled may do anything to the fields it, or
         a method it calls, assigns."""
         for n in ast.walk(s):
+            if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+                kinds = {**kinds, LOCAL + n.id: "other"}
             f = self.field(n)
             if f is not None and isinstance(n.ctx, (ast.Store, ast.Del)):
                 self.changed(f)
@@ -271,3 +284,291 @@ def join_kinds(a: Kinds, b: Kinds) -> Kinds:
     """The kinds after an `if`. A field that only one branch adds may not be
     there at all."""
     return {f: join({a.get(f, "other"), b.get(f, "other")}) for f in {**a, **b}}
+
+
+def dataclass_fields(node: ast.ClassDef) -> tuple[list[tuple[str, ast.expr | None, bool]], str]:
+    """The parameters of a dataclass's constructor, each with its default and
+    whether it's keyword-only, and why they aren't known, if they aren't."""
+    problem = ""
+    if node.bases or node.keywords:
+        problem = "it has a base class"
+    if any(isinstance(s, ast.FunctionDef) and s.name in ("__init__", "__new__") for s in node.body):
+        problem = "it has an `__init__` of its own"
+    keyword = False
+    for d in node.decorator_list:
+        for k in d.keywords if isinstance(d, ast.Call) else []:
+            if k.arg == "kw_only":
+                keyword = not (isinstance(k.value, ast.Constant) and k.value.value is False)
+            elif k.arg == "init" or k.arg is None:
+                problem = f"it's a `@{ast.unparse(d)}`"
+    out: list[tuple[str, ast.expr | None, bool]] = []
+    for s in node.body:
+        if not (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name)):
+            continue
+        name, default, only = s.target.id, s.value, keyword
+        ann = ast.unparse(s.annotation)
+        if "ClassVar" in ann or "InitVar" in ann or "KW_ONLY" in ann:
+            problem = f"`{name}` is a `{ann}`"
+        if (
+            isinstance(default, ast.Call)
+            and ast.unparse(default.func).rpartition(".")[2] == "field"
+        ):
+            given = {k.arg: k.value for k in default.keywords}
+            default = given.get("default")
+            if "default_factory" in given:
+                default = ast.copy_location(ast.Call(given["default_factory"], [], []), s)
+            if "init" in given or None in given:
+                problem = f"`{name}` is a `{ast.unparse(s.value)}`"
+            if "kw_only" in given:
+                k = given["kw_only"]
+                only = not (isinstance(k, ast.Constant) and k.value is False)
+        out.append((name, default, only))
+    return out, problem
+
+
+def constant(e: ast.expr | None) -> ast.Constant | None:
+    """e's value, if it's a number, a string, a bool or None, written out."""
+    if isinstance(e, ast.Constant):
+        return e
+    if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.USub):
+        x = constant(e.operand)
+        if x is not None and type(x.value) in (int, float):
+            return ast.copy_location(ast.Constant(-x.value), e)
+    return None
+
+
+class Unmodeled(Exception):
+    """Something in __post_init__ that isn't followed."""
+
+
+def moved(node: ast.AST, call: ast.Call) -> ast.AST:
+    """A copy of some of the class's code, for the call that runs it: errors in
+    it are about the call, and show what's written in the class."""
+    node = copy.deepcopy(node)
+    for n in ast.walk(node):
+        if isinstance(n, (ast.expr, ast.stmt)):
+            n.shown = ast.unparse(n).splitlines()[0]
+            if isinstance(n, ast.stmt):
+                n.shown = f"{ast.unparse(call)}: {n.shown}"
+    for n in ast.walk(node):
+        if isinstance(n, (ast.expr, ast.stmt)):
+            ast.copy_location(n, call)
+    return node
+
+
+def like(new, old):
+    """new, at old's place in the source, and shown like it."""
+    if hasattr(old, "shown") and not hasattr(new, "shown"):
+        new.shown = old.shown
+    return ast.copy_location(new, old)
+
+
+class Building:
+    """__post_init__'s statements for a config that's being made, with the
+    fields as variables. A field whose value is written out is that value, so a
+    test like `self.rank == "auto"` is decided here."""
+
+    def __init__(self, label: str, others: set[str]):
+        self.label = label
+        self.others = others  # fields whose values aren't followed
+        self.known: dict[str, ast.Constant] = {}
+        self.assigned: set[str] = set()  # the fields that are variables
+        self.names: set[str] = set()  # those of __post_init__'s own variables
+
+    def variable(self, field: str) -> str:
+        return f"{self.label}.{field}"
+
+    def set(self, field: str, value: ast.expr, certain: bool = True) -> list[ast.stmt]:
+        """self.field = value. certain is whether it's sure to run."""
+        self.known.pop(field, None)
+        self.assigned.discard(field)
+        if field in self.others:
+            return []
+        c = constant(value)
+        if c is not None and certain:
+            self.known[field] = c
+            return []
+        self.assigned.add(field)
+        target = like(ast.Name(self.variable(field), ast.Store()), value)
+        return [like(ast.Assign([target], value), value)]
+
+    def value(self, field: str) -> ast.expr | None:
+        if field in self.known:
+            return self.known[field]
+        return ast.Name(self.variable(field), ast.Load()) if field in self.assigned else None
+
+    def run(self, init: ast.FunctionDef) -> list[ast.stmt]:
+        self.self_name = init.args.args[0].arg
+        self.names = {
+            n.id for n in ast.walk(init) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+        }
+        out, _ = self.block(init.body, True)
+        return out
+
+    def expr(self, e: ast.expr) -> ast.expr:
+        """e over the variables, with the tests in it that are known decided."""
+        me = self
+
+        class Fields(ast.NodeTransformer):
+            def visit_Attribute(self, n: ast.Attribute) -> ast.expr:
+                if isinstance(n.value, ast.Name) and n.value.id == me.self_name:
+                    v = me.value(n.attr)
+                    if v is None:
+                        raise Unmodeled(f"what `{ast.unparse(n)}` is isn't known")
+                    return like(copy.deepcopy(v), n)
+                return self.generic_visit(n)
+
+            def visit_Name(self, n: ast.Name) -> ast.expr:
+                if n.id == me.self_name:
+                    raise Unmodeled(f"it uses `{n.id}` itself")
+                if n.id in me.names:
+                    return like(ast.Name(f"{me.label}: {n.id}", n.ctx), n)
+                return n
+
+            def visit_BinOp(self, n: ast.BinOp) -> ast.expr:
+                n = self.generic_visit(n)
+                a, b, f = constant(n.left), constant(n.right), ARITHMETIC.get(type(n.op))
+                return n if a is None or b is None or f is None else computed(n, f, [a, b])
+
+            def visit_Call(self, n: ast.Call) -> ast.expr:
+                n = self.generic_visit(n)
+                f = CALLS.get(ast.unparse(n.func))
+                args = [constant(a) for a in n.args]
+                if f is None or n.keywords or None in args:
+                    return n
+                return computed(n, f, args)
+
+            def visit_IfExp(self, n: ast.IfExp) -> ast.expr:
+                known = decided(self.visit(copy.deepcopy(n.test)))
+                if known is not None:
+                    return self.visit(n.body if known else n.orelse)
+                return self.generic_visit(n)
+
+            def visit_BoolOp(self, n: ast.BoolOp) -> ast.expr:
+                # self.hidden or 4 * self.dim, where hidden is None
+                values = [self.visit(copy.deepcopy(n.values[0]))]
+                for x in n.values[1:]:
+                    known = decided(values[-1])
+                    if known is isinstance(n.op, ast.Or):
+                        break
+                    if known is not None:
+                        values.pop()
+                    values.append(self.visit(copy.deepcopy(x)))
+                if len(values) == 1:
+                    return values[0]
+                return like(ast.BoolOp(n.op, values), n)
+
+        return Fields().visit(copy.deepcopy(e))
+
+    def block(self, stmts: list[ast.stmt], certain: bool) -> tuple[list[ast.stmt], bool]:
+        """What's left of the statements, and whether they return."""
+        out: list[ast.stmt] = []
+        for s in stmts:
+            if isinstance(s, ast.Pass) or (
+                isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
+            ):
+                continue
+            if isinstance(s, ast.Return) and certain:
+                return out, True
+            if isinstance(s, ast.Raise):
+                return [*out, s], True
+            if isinstance(s, ast.Assert):
+                test = self.expr(s.test)
+                if decided(test) is False:
+                    return [*out, like(ast.Raise(), s)], True
+                if decided(test) is None:
+                    out.append(like(ast.Assert(test, None), s))
+                continue
+            if isinstance(s, ast.If):
+                test = self.expr(s.test)
+                known = decided(test)
+                if known is not None:
+                    inner, ends = self.block(s.body if known else s.orelse, certain)
+                    out += inner
+                    if ends:
+                        return out, True
+                    continue
+                for f in sorted(self.changed([s]) & self.known.keys()):
+                    # either branch may leave it as it is
+                    out += self.set(f, self.known[f], certain=False)
+                body, _ = self.block(s.body, False)
+                orelse, _ = self.block(s.orelse, False)
+                left = body or [like(ast.Pass(), s)]
+                out.append(like(ast.If(test, left, orelse), s))
+                continue
+            target, value = assignment(s, self.self_name)
+            if target is None or value is None:
+                raise Unmodeled(f"`{ast.unparse(s).splitlines()[0]}` isn't supported there")
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                if target.value.id == self.self_name:
+                    if target.attr not in self.others:
+                        out += self.set(target.attr, self.expr(value), certain)
+                    continue
+            if not isinstance(target, ast.Name):
+                raise Unmodeled(f"`{ast.unparse(s).splitlines()[0]}` isn't supported there")
+            out.append(like(ast.Assign([self.expr(target)], self.expr(value)), s))
+        return out, False
+
+    def changed(self, stmts: list[ast.stmt]) -> set[str]:
+        """The fields that the statements may assign."""
+        out = set()
+        for s in stmts:
+            for n in ast.walk(s):
+                t = assignment(n, self.self_name)[0] if isinstance(n, ast.stmt) else None
+                if isinstance(t, ast.Attribute):
+                    out.add(t.attr)
+        return out
+
+
+def computed(e: ast.expr, f: Callable, args: list[ast.Constant]) -> ast.expr:
+    """f of numbers that are written out, unless that's an error or isn't one."""
+    values = [a.value for a in args]
+    if not all(type(v) in (int, float, bool) for v in values):
+        return e
+    try:
+        v = f(*values)
+    except (ArithmeticError, TypeError, ValueError):
+        return e
+    return like(ast.Constant(v), e) if type(v) in (int, float) else e
+
+
+def decided(test: ast.expr) -> bool | None:
+    """The value of a test, if it only depends on constants that are written
+    out."""
+    c = constant(test)
+    if c is not None:
+        return bool(c.value)
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        x = decided(test.operand)
+        return None if x is None else not x
+    if isinstance(test, ast.BoolOp):
+        stop = isinstance(test.op, ast.Or)
+        values = [decided(x) for x in test.values]
+        return stop if stop in values else None if None in values else not stop
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
+        return None
+    a, b, op = constant(test.left), constant(test.comparators[0]), test.ops[0]
+    if a is None or b is None:
+        # a variable is a number, and never a string
+        if (a or b) and type((a or b).value) is str:
+            return {ast.Eq: False, ast.NotEq: True}.get(type(op))
+        return None
+    if isinstance(op, (ast.Is, ast.IsNot)) and None in (a.value, b.value):
+        return (a.value is b.value) == isinstance(op, ast.Is)
+    if isinstance(op, (ast.Eq, ast.NotEq)):
+        return (a.value == b.value) == isinstance(op, ast.Eq)
+    numbers = all(type(x.value) in (int, float, bool) for x in (a, b))
+    if numbers and type(op) in ORDER:
+        return ORDER[type(op)](a.value, b.value)
+    return None
+
+
+ORDER = {ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
+ARITHMETIC = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Mod: operator.mod,
+    ast.FloorDiv: operator.floordiv, ast.Div: operator.truediv,
+}  # fmt: skip
+CALLS = {
+    "int": int, "min": min, "max": max, "abs": abs, "math.ceil": math.ceil,
+    "math.floor": math.floor, "math.sqrt": math.sqrt,
+}  # fmt: skip

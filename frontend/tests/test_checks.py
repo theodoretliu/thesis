@@ -1,11 +1,13 @@
 """End-to-end checks of small functions: each must check, inferring exactly
 the preconditions given, or fail with a message. Needs the checker built."""
 
+import ast
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
 
+from shapecheck import configs
 from shapecheck.cli import DEFAULT_STUBS, Report, check_file, checker_path
 from shapecheck.translate import load_stubs
 
@@ -4954,3 +4956,142 @@ class Lengths(Checks):
         ]:
             with self.subTest(body):
                 self.rejects(f.format(ret, body), "in f")
+
+
+class ConfigsMadeHere(Checks):
+    """A dataclass that a function makes, and the modules made from it."""
+
+    HEAD = """
+        import math
+        from dataclasses import dataclass, field
+        from typing import Optional, Union
+
+        SIZE = 3
+
+        @dataclass
+        class Cfg:
+            d: int
+            heads: int = 1
+            hidden: Optional[int] = None
+            rank: Union[int, str] = "auto"
+            scale: float = 1.5
+            big: bool = False
+            names: list = field(default_factory=list)
+
+            def __post_init__(self):
+                if self.hidden is None:
+                    hidden = int(self.scale * self.d)
+                    self.hidden = 2 * hidden if self.big else hidden
+                if self.rank == "auto":
+                    self.rank = math.ceil(self.d / 4)
+                if self.hidden % 2 != 0:
+                    self.hidden += 1
+                assert self.d % self.heads == 0, "heads"
+
+        @dataclass
+        class Other:
+            n: int = SIZE
+            k: int = field(default=2, kw_only=True)
+
+        @dataclass
+        class Child(Other):
+            m: int = 1
+
+        class Layer(nn.Module):
+            def __init__(self, k: int, i: int):
+                super().__init__()
+                assert k % 2 == 0
+                assert i < 4
+
+        class Net(nn.Module):
+            def __init__(self, c: Cfg):
+                super().__init__()
+                self.layers = nn.ModuleList([Layer(c.d, i) for i in range(c.heads)])
+                self.up = nn.Linear(c.d, c.hidden)
+                self.down = nn.Linear(c.hidden, c.rank)
+
+            def forward(self, x: Float[Tensor, "n d"]) -> Float[Tensor, "n rank"]:
+                return self.down(self.up(x))
+    """
+
+    def f(self, size: str, *lines: str) -> str:
+        body = "".join(f"    {s}\n" for s in lines)
+        head = f'def f(x: Float[Tensor, "n 8"], k: int, b: bool) -> Float[Tensor, "{size}"]:\n'
+        return textwrap.dedent(self.HEAD) + "\n" + head + body
+
+    def check(self, size: str, other: str, *lines: str) -> None:
+        """These lines give an array of this size, and not of the other."""
+        with self.subTest(lines):
+            self.assertEqual(report(self.f(size, *lines)).errors, [])
+            self.rejects(self.f(other, *lines), "in f")
+
+    def test_fields(self):
+        for made, field, size, other in [
+            ("Cfg(8)", "hidden", 12, 8),
+            ("Cfg(8, big=True)", "hidden", 24, 12),
+            ("Cfg(d=10, scale=1.1)", "hidden", 12, 11),
+            ("Cfg(8, 2, 5)", "hidden", 6, 5),
+            ("Cfg(10)", "rank", 3, 2),
+            ("Cfg(10, rank=7)", "rank", 7, 3),
+            ("Cfg(4 * k, rank=3 * k)", "rank", "{3 * k}", "k"),
+            ("Cfg(4 * k, k, 2)", "d", "{4 * k}", "k"),
+        ]:
+            self.check(size, other, f"c = {made}", f"return torch.zeros(c.{field})")
+
+    def test_names_that_change(self):
+        self.check(
+            "n 3", "n 5", "d = 8", "c = Cfg(d, rank=3)", "d = 10", "net = Net(c)",
+            "c = Cfg(d, rank=5)", "return net(x)",
+        )  # fmt: skip
+        self.check("3", "5", "c = Cfg(8, rank=3)", "e = c", "c = Cfg(8, rank=5)",
+                   "return torch.zeros(e.rank)")  # fmt: skip
+
+    def test_modules(self):
+        self.check("n 2", "n 3", "return Net(Cfg(8))(x)")
+        self.check("n 8", "n 2", "for i in range(k):", "    x = Net(Cfg(8, rank=8))(x)",
+                   "return x")  # fmt: skip
+        self.check("n 3", "n 4", "if b:", "    c = Cfg(8, rank=3)", "else:",
+                   "    c = Cfg(8, 4, 30, 3)", "return Net(c)(x)")  # fmt: skip
+        self.rejects(
+            self.f("n 3", "c = Cfg(8, rank=3)", "if b:", "    c = Cfg(8, rank=4)",
+                   "return Net(c)(x)"),
+            "in f",
+        )  # fmt: skip
+
+    def test_asserts(self):
+        self.rejects(self.f("0", "c = Cfg(8, 3)", "return x"), "assert self.d % self.heads == 0")
+        # those of the layers in a list: of each, and of the first
+        self.rejects(self.f("n 3", "return Net(Cfg(9, rank=3))(x)"), "in f", "always fails")
+        self.check("n 3", "n 4", "return Net(Cfg(8, 0 + 4, rank=3))(x)")
+
+    def test_errors(self):
+        for line, message in [
+            ("c = Cfg()", "`Cfg()` must be given `d`"),
+            ("c = Cfg(8, e=3)", "`Cfg` has no field `e`"),
+            ("c = Cfg(8, d=3)", "`d` is given twice"),
+            ("c = Cfg(*[8])", "`*` and `**` aren't supported"),
+            ("c = Cfg(None)", "`d` of `Cfg` can't be None"),
+            ("c = Other(1, 2)", "`Other` takes at most 1 arguments"),
+            ("c = Other()", "module-level values aren't supported"),
+            ("SIZE = 2; c = Other()", "`SIZE`, which is a local variable here"),
+            ("c = Child()", "it has a base class"),
+            ("return x if b else Net(Cfg(8, rank=8))(x)", "may not run"),
+            ("c = Cfg(8); c.rank = 3", "only assignments to a name"),
+        ]:
+            with self.subTest(line):
+                self.rejects(self.f("n 8", line, "return x"), "in f", message)
+
+
+class Building(unittest.TestCase):
+    """What configs.py makes of a __post_init__, for constants."""
+
+    def test_decided(self):
+        for test, value in [
+            ("1 is None", False), ("None is None", True), ("'a' == 'auto'", False),
+            ("n == 'auto'", False), ("n != 'auto'", True), ("n == 3", None), ("n is None", None),
+            ("3 < 4", True), ("-1 >= 0", False), ("not None", True), ("n < 3 and 1 > 2", False),
+            ("n < 3 or 2 > 1", True), ("n < 3 and 2 > 1", None), ("0", False), ("None < 3", None),
+        ]:  # fmt: skip
+            with self.subTest(test):
+                got = configs.decided(ast.parse(test, mode="eval").body)
+                self.assertIs(got, value)

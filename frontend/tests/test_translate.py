@@ -850,7 +850,7 @@ class Configs(unittest.TestCase):
         for code, msg in [
             ("return self.q", "`Cfg.bias` is a flag, not an instance dim"),
             ("return self.cfg", "`self.cfg` is a config: only its fields can be used"),
-            ("c = Cfg()\n        return x", r"building a config \(`Cfg\(...\)`\) isn't supported"),
+            ("return Cfg()", "a config can only be given a name, or passed on"),
             ("return self.cfg.name", "only the int, bool and float fields of a config"),
             ("return self.cfg.nope", "`Cfg` has no field `nope`"),
         ]:
@@ -1680,10 +1680,11 @@ class Loops(unittest.TestCase):
         self.assertEqual(errors, [])
         stmts = [s[3] for s in fs["Stack.__init__"]["body"] if s[0] == "At"]
         # every layer is built by the same call, which is checked once, where
-        # there is one
+        # there is one. it's a statement, so that what it asserts is passed on
         call = ["Call", "Layer.__init__", [["Var", "d"], ["Var", "d"]]]
         some = ["Lt", ["Lit", 0], ["Var", "n"]]
-        self.assertEqual(stmts[0], ["Let", "self.layers", ["If", some, call, ["Tuple", []]]])
+        self.assertEqual(stmts[0], ["Cond", some, [["Let", "(module)", call]], [], []])
+        self.assertEqual(stmts[1], ["Let", "self.layers", ["Tuple", []]])
 
     def test_loop(self):
         fs, _ = functions(STACK)
@@ -1834,9 +1835,12 @@ class ModuleDicts(unittest.TestCase):
         fs, errors = functions(LM)
         self.assertEqual(errors, [])
         stmts = [s[3] for s in fs["LM.__init__"]["body"] if s[0] == "At"]
+        linear = ["torch.nn.Linear.__init__", [["Var", "d"], ["Var", "d"], ["Lit", 1]]]
+        some = ["Lt", ["Lit", 0], ["Lit", 2]]
+        self.assertEqual(stmts[0], ["Cond", some, [["Let", "(module)", ["Call", *linear]]], [], []])
         # each entry's constructor is checked, like an attribute's
         self.assertEqual(
-            stmts[0],
+            stmts[1],
             [
                 "Let",
                 "self.parts",
@@ -1844,22 +1848,13 @@ class ModuleDicts(unittest.TestCase):
                     "Tuple",
                     [
                         ["Call", "torch.nn.Embedding.__init__", [["Var", "vocab"], ["Var", "d"]]],
-                        [
-                            "If",
-                            ["Lt", ["Lit", 0], ["Lit", 2]],
-                            [
-                                "Call",
-                                "torch.nn.Linear.__init__",
-                                [["Var", "d"], ["Var", "d"], ["Lit", 1]],
-                            ],
-                            ["Tuple", []],
-                        ],
+                        ["Tuple", []],  # those of a list, which are built before it
                     ],
                 ],
             ],
         )
         self.assertEqual(
-            stmts[1],
+            stmts[2],
             [
                 "Let",
                 "self.lit",
@@ -1877,7 +1872,7 @@ class ModuleDicts(unittest.TestCase):
         )
         # weight tying through an entry
         self.assertEqual(
-            stmts[3][2][:2],
+            stmts[4][2][:2],
             ["Call", "torch.nn.Embedding.weight (assigned)"],
         )
 

@@ -24,7 +24,7 @@ def small(d_out: int = 10) -> Net:
 
 # a test of a network
 def check_small() -> None:
-    net = small().to("cuda")
+    net = small().to("cpu")
     with torch.no_grad():
         y = net(torch.randn(2, 64))
     assert y.shape == (2, 10)

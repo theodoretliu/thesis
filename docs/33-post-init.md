@@ -63,4 +63,4 @@ that a dim bounds, like `topk`'s `k`, may be inferred too.
   hardly any config, and only the note says so.
 - A field that's assigned outside the dataclass after it's built isn't noticed, as before.
 - Facts from inside an `if`, like the padded `vocab_size` being a multiple, aren't kept.
-- Configs still can't be built in checked code.
+- Configs couldn't be built in checked code. They can since [docs/52](52-configs-made-in-functions.md).

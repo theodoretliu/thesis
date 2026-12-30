@@ -83,6 +83,7 @@ methods check.
 | edits | Check `forward` for the networks that a file makes, and pass on what only one case of a function asserts | done | [49-networks-and-cases.md](49-networks-and-cases.md) |
 | edits | An assert that can't hold, given the ones before it, is an error | done | [50-asserts-that-fail.md](50-asserts-that-fail.md) |
 | scripts | A function may make a module and call it, as tests do | done | [51-modules-made-in-functions.md](51-modules-made-in-functions.md) |
+| scripts | A function may make a config, and asserts pass through lists of layers | done | [52-configs-made-in-functions.md](52-configs-made-in-functions.md) |
 
 ## Scorecard after steps 0–9
 

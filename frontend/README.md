@@ -325,8 +325,8 @@ class GPTConfig:
   `self.config.n_embd` works in methods.
 - `bool` fields aren't instance dims, so a method can't read them. `__init__` can pass them on
   (`bias=config.bias`), but not test them yet.
-- `Block(config)` passes a config on. A config can't be used as a value otherwise, or built in checked
-  code.
+- `Block(config)` passes a config on. A function can make one, `config = GPTConfig(n_layer=2)`, which runs
+  its `__post_init__`. See [docs/52](../docs/52-configs-made-in-functions.md).
 
 - A field means its value after `__post_init__`, which may add int fields and replace a `None` or a string like
   `"auto"`. What it asserts is known wherever the config is. See [docs/33-post-init.md](../docs/33-post-init.md).

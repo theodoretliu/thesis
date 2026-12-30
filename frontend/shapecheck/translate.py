@@ -51,12 +51,12 @@ from __future__ import annotations
 import ast
 import copy
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Union
 
 from . import comprehensions, conditions, ir, patterns
-from .configs import OR_STR, PostInit, number_or_str
+from .configs import OR_STR, Building, PostInit, Unmodeled, dataclass_fields, moved, number_or_str
 from .dtypes import BOOLS, INTS, NUMBER, Dtypes, Every, Kind, clash, of_annotation
 from .ir import Json
 from .shapes import Scope, ShapeError
@@ -255,6 +255,7 @@ class ConfigClass:
     kinds: dict[str, str]
     # what its __post_init__ makes true of every config, over `(config).field`
     facts: list[ast.expr] = field(default_factory=list)
+    node: ast.ClassDef | None = None
 
     @property
     def ints(self) -> list[str]:
@@ -276,6 +277,9 @@ class Config:
     # whether it's a parameter of the function translated, or of the __init__
     # of its self, so the case gives its settings (see setting)
     own: bool = True
+    # whether it's made in the function translated. then it's known which of its
+    # settings are None, and the kinds of the others are "int" and "float"
+    made: bool = False
 
     @staticmethod
     def of(cls: ConfigClass, flags: bool) -> Config:
@@ -788,6 +792,8 @@ class Translator(Dtypes):
         self.config_locals: dict[str, Config] = {}  # config parameters
         self.reserved: set[str] = set()  # IR names locals can't take
         self.taken: set[str] = set()  # the names of the ints of modules made here
+        # the configs made here, with the statement and the call that make each
+        self.configs_made: list[tuple[list[Json], ast.Call, Config]] = []
         self.config_fields: set[tuple[str, str]] = set()  # attributes config_value is in
         self.setting_fields: set[tuple[str, str]] = set()  # attributes setting is in
         self.configs: dict[str, ConfigClass] = {}  # user config classes
@@ -1360,13 +1366,15 @@ class Translator(Dtypes):
             facts = [inlined(e, me) for e, _ in after.facts]
         # a string that __post_init__ doesn't replace may be left
         kinds = {n: "other" if k.endswith(OR_STR) else k for n, k in kinds.items()}
-        self.configs[node.name] = ConfigClass(node.name, kinds, facts)
+        self.configs[node.name] = ConfigClass(node.name, kinds, facts, node)
 
     def config_value(self, e: ast.expr) -> Config | None:
         """The config e is, if it's a config parameter, or an attribute that
         __init__ assigns one, like self.config."""
         if isinstance(e, ast.Name):
             return self.config_locals.get(e.id)
+        if self.is_new_config(e) and not self.in_init:
+            return self.config_made(e, e.func.id)
         if not isinstance(e, ast.Attribute):
             return None
         base = self.instance(e.value)
@@ -1388,6 +1396,131 @@ class Translator(Dtypes):
         terms = {n: None if t is None else substitute(t, base) for n, t in cfg.terms.items()}
         return Config(cfg.cls, terms, cfg.own and base.own)
 
+    def is_new_config(self, e: ast.expr) -> bool:
+        return (
+            isinstance(e, ast.Call)
+            and isinstance(e.func, ast.Name)
+            and not self.is_local(e.func.id)
+            and e.func.id in self.configs
+        )
+
+    def config_made(self, e: ast.Call, label: str) -> Config:
+        """The config that e makes in a function: its fields get variables of
+        their own, and then __post_init__ runs."""
+        text = f"`{ast.unparse(e)}`"
+        if self.before is None:
+            raise FrontendError(
+                f"a config can't be made in a part of an expression that may not run: {text}", e
+            )
+        for before, node, made in self.configs_made:
+            if before is self.before and node is e:
+                return made  # an argument that's looked at again
+        cls = self.configs[e.func.id]
+        params, problem = dataclass_fields(cls.node)
+        if problem:
+            raise FrontendError(f"making a `{cls.name}` isn't supported: {problem}", e)
+        while any(n.startswith(f"({label}).") for n in self.taken):
+            label += "'"
+        fields = {n for n, _, _ in params} | cls.kinds.keys()
+        building = Building(f"({label})", {n for n in fields if cls.kinds.get(n) == "other"})
+        stmts: list[ast.stmt] = []
+        plain = {
+            s.target.id
+            for s in cls.node.body
+            if isinstance(s, ast.AnnAssign)
+            and isinstance(s.target, ast.Name)
+            and ast.unparse(s.annotation) in ("int", "bool", "float")
+        }
+        for name, value in self.config_arguments(cls, params, e).items():
+            if name in plain and self.static_none(value):
+                raise FrontendError(f"`{name}` of `{cls.name}` can't be None: {text}", e)
+            stmts += building.set(name, value)
+        init = next(
+            (
+                s
+                for s in cls.node.body
+                if isinstance(s, ast.FunctionDef) and s.name == "__post_init__" and s.args.args
+            ),
+            None,
+        )
+        if init is not None:
+            # a name in it is one of the file's, and not a local here
+            own = {n.id for n in ast.walk(init) if isinstance(n, ast.Name)}
+            self.not_shadowed(own - {init.args.args[0].arg}, cls, e)
+            try:
+                stmts += building.run(moved(init, e))
+            except Unmodeled as err:
+                raise FrontendError(
+                    f"making a `{cls.name}` isn't supported, because of its `__post_init__`: {err}",
+                    e,
+                ) from None
+        outer = self.before
+        out: list[Json] = []
+        try:
+            ends = self.statements(stmts, out)
+        finally:
+            self.before = outer
+        outer += out
+        if ends:
+            what = next((s for s in reversed(stmts) if isinstance(s, ast.Raise)), e)
+            raise FrontendError(f"`{self.text(what)}`: this always raises an error", e)
+        kinds, terms = dict(cls.kinds), {}
+        for n, k in cls.kinds.items():
+            if k == "other":
+                continue
+            v = building.value(n)
+            if v is None:
+                raise FrontendError(f"what `{cls.name}.{n}` is isn't known: {text}", e)
+            if self.static_none(v):
+                if not k.endswith("?"):
+                    raise FrontendError(f"`{n}` of `{cls.name}` can't be None: {text}", e)
+                kinds[n], terms[n] = "None", ir.Lit(1)
+                continue
+            kinds[n] = k.removesuffix("?")
+            terms[n] = ir.Scalar() if kinds[n] == "float" else self.term(v)
+        self.taken |= {n for n in self.locals if n.startswith(f"({label})")} | {f"({label})."}
+        made = Config(replace(cls, kinds=kinds), terms, own=False, made=True)
+        self.configs_made.append((outer, e, made))
+        return made
+
+    def not_shadowed(self, names: set[str], cls: ConfigClass, e: ast.AST) -> None:
+        for n in sorted(names):
+            if self.is_local(n):
+                raise FrontendError(
+                    f"making a `{cls.name}` here isn't supported: the class uses `{n}`, which is "
+                    "a local variable here",
+                    e,
+                )
+
+    def config_arguments(
+        self, cls: ConfigClass, params: list[tuple[str, ast.expr | None, bool]], e: ast.Call
+    ) -> dict[str, ast.expr]:
+        """The value of each field, in the order that they're evaluated."""
+        if any(isinstance(a, ast.Starred) for a in e.args) or any(
+            k.arg is None for k in e.keywords
+        ):
+            raise FrontendError(f"`*` and `**` aren't supported in `{ast.unparse(e)}`", e)
+        positional = [n for n, _, only in params if not only]
+        if len(e.args) > len(positional):
+            raise FrontendError(f"`{cls.name}` takes at most {len(positional)} arguments", e)
+        out = dict(zip(positional, e.args))
+        for k in e.keywords:
+            if k.arg not in {n for n, _, _ in params}:
+                raise FrontendError(f"`{cls.name}` has no field `{k.arg}`", e)
+            if k.arg in out:
+                raise FrontendError(f"`{k.arg}` is given twice: `{ast.unparse(e)}`", e)
+            out[k.arg] = k.value
+        for n, default, _ in params:
+            if n in out:
+                continue
+            if default is None:
+                raise FrontendError(f"`{ast.unparse(e)}` must be given `{n}`", e)
+            used = {x.id for x in ast.walk(default) if isinstance(x, ast.Name)}
+            if cls.kinds.get(n) != "other":
+                self.not_shadowed(used, cls, e)
+            out[n] = moved(default, e)
+        return out
+
     def config_field(self, cfg: Config, name: str, e: ast.AST) -> Json:
         """The term for a config's field, e.g. config.n_embd."""
         kind = cfg.cls.kinds.get(name)
@@ -1400,7 +1533,7 @@ class Translator(Dtypes):
                 e,
             )
         t = cfg.terms[name]
-        if isinstance(e, ast.Attribute) and self.is_none_setting(e):
+        if isinstance(e, ast.Attribute) and (kind == "None" or self.is_none_setting(e)):
             raise FrontendError(f"`{ast.unparse(e)}` is None here", e)
         if t is None:
             raise FrontendError(
@@ -2486,6 +2619,7 @@ class Translator(Dtypes):
         self.one_branch = set()
         self.branches = self.splits = 0
         self.taken = {n for p in present if p.module is not None for n in p.ints}
+        self.configs_made = []
         self.sig = case.sig
         self.case = case.flags
         # fields may depend on the flags, so they're computed again per case
@@ -3207,6 +3341,10 @@ class Translator(Dtypes):
                     raise FrontendError(f"`{left.id}` isn't a local variable", left)
                 none = left.id in self.nones
                 return none if isinstance(test.ops[0], ast.Is) else not none
+            made = self.config_value(left.value) if isinstance(left, ast.Attribute) else None
+            if is_none(right) and made is not None and made.made:
+                none = made.cls.kinds.get(left.attr) == "None"
+                return none if isinstance(test.ops[0], ast.Is) else not none
             if is_none(right) and isinstance(left, ast.Attribute) and self.field_of(left):
                 none = self.static_none(left)
                 return none if isinstance(test.ops[0], ast.Is) else not none
@@ -3278,6 +3416,9 @@ class Translator(Dtypes):
         if not isinstance(e, ast.Attribute):
             return None
         cfg = self.config_flag(e)
+        if cfg is not None and cfg.made:
+            t = cfg.terms[e.attr]
+            return bool(t[1]) if t[0] == "Lit" else None
         if cfg is not None:
             if not cfg.own:
                 raise FrontendError(
@@ -3429,6 +3570,9 @@ class Translator(Dtypes):
                 return False
             return self.static_none(e.body if taken else e.orelse)
         if isinstance(e, ast.Attribute):
+            cfg = self.config_value(e.value)
+            if cfg is not None and cfg.made:
+                return cfg.cls.kinds.get(e.attr) == "None"
             base = self.field_of(e)
             key = (e.attr, "" if base is None else base.cls.name)
             if base is None or key in self.none_fields:
@@ -3704,6 +3848,15 @@ class Translator(Dtypes):
                 raise FrontendError(
                     "only assignments to a name, or unpacking into names, are supported", s
                 )
+            if self.is_new_config(s.value) and not self.in_init:
+                cfg = self.config_made(s.value, target.id)
+            else:
+                cfg = None if self.in_init else self.config_value(s.value)
+            if cfg is not None:
+                self.assign(target.id)
+                del self.locals[target.id]
+                self.config_locals[target.id] = cfg
+                return None
             inst = self.module_value(s.value, target.id)
             if inst is not None:
                 self.assign(target.id)
@@ -4005,7 +4158,15 @@ class Translator(Dtypes):
             self.locals[element.index] = INDEX
             call = self.built(element.call, module=True)
             self.restore(before)
-            return ir.For(INDEX, *bounds, [], [ir.Let(name, call)])
+            every = ir.For(INDEX, *bounds, [], [ir.Let(name, call)])
+            if self.before is None or not self.asserts(element.call):
+                return every
+            # and the first one again, if there's one, so that what the
+            # constructor asserts of it is known to hold afterwards
+            self.before.append(ir.At(value.lineno, self.text(value), every))
+            first = f"{name}[0]"
+            one = [ir.Let(first, bounds[0]), ir.Let(name, renamed(call, INDEX, first))]
+            return ir.Cond(ir.Compare("Lt", *bounds), one, [], [])
         return ir.Let(name, self.built(value, module=False))
 
     def update_attribute(self, inst: Instance, target: ast.Attribute, value: ast.expr) -> Json:
@@ -4040,6 +4201,19 @@ class Translator(Dtypes):
         t = self.stub_call(callee, [("old", old), value], {}, target)
         return ir.Let(f"({name})", t)
 
+    def asserts(self, call: ast.Call, seen: frozenset[str] = frozenset()) -> bool:
+        """Whether the constructor called, or one that it calls, has an assert."""
+        cls = self.class_named(call.func)
+        f = None if cls is None else self.functions.get(cls.init)
+        if f is None or cls.name in seen:
+            return False
+        for n in ast.walk(f.node):
+            if isinstance(n, (ast.Assert, ast.Raise)):
+                return True
+            if isinstance(n, ast.Call) and self.asserts(n, seen | {cls.name}):
+                return True
+        return False
+
     def maybe_built(self, call: ast.Call) -> Json:
         """built, for a module that may not be."""
         outer, self.before = self.before, None
@@ -4064,7 +4238,14 @@ class Translator(Dtypes):
                 )
             low, high = self.range_bounds(element.over)
             some = ir.Compare("Lt", low, high)
-            return ir.If(some, self.maybe_built(element.call), ir.Tuple([]))
+            call = self.maybe_built(element.call)
+            if self.before is None:
+                return ir.If(some, call, ir.Tuple([]))
+            # as a statement, so that what the constructor asserts is known to
+            # hold afterwards, if there's one
+            built = ir.Cond(some, [ir.Let("(module)", call)], [], [])
+            self.before.append(ir.At(value.lineno, self.text(value), built))
+            return ir.Tuple([])
         entries = self.dict_entries(value) if isinstance(value, ast.Call) else None
         if entries is not None:
             # each entry is built, like an attribute of its own
@@ -4086,6 +4267,8 @@ class Translator(Dtypes):
         return self.term(value)
 
     def text(self, node: ast.AST) -> str:
+        if hasattr(node, "shown"):
+            return node.shown  # it isn't where it says: see configs.moved
         src = ast.get_source_segment(self.source, node) or ast.unparse(node)
         lines = src.splitlines()
         first = " ".join(lines[0].split()) + (" ..." if len(lines) > 1 else "")
@@ -4372,7 +4555,14 @@ class Translator(Dtypes):
         if inst is not None:
             return self.method_call(inst, f.attr, args, keywords, e)
         if isinstance(f, ast.Name) and not self.is_local(f.id) and f.id in self.configs:
-            raise FrontendError(f"building a config (`{f.id}(...)`) isn't supported yet", e)
+            if self.in_init:
+                raise FrontendError(
+                    f"building a config (`{f.id}(...)`) isn't supported in `__init__` yet", e
+                )
+            raise FrontendError(
+                f"a config can only be given a name, or passed on: `config = {ast.unparse(e)}`",
+                e,
+            )
         if isinstance(f, ast.Name) and not self.is_local(f.id) and f.id in self.functions:
             return self.user_call(f.id, self.functions[f.id], [], args, keywords, e)
         q = self.qualname(f)
@@ -4991,7 +5181,7 @@ class Translator(Dtypes):
             raise BindError(f"`{p.name}` can't be None")
         if p is not None and p.config is not None:
             cfg = self.config_value(a)
-            if cfg is None or cfg.cls is not p.config:
+            if cfg is None or cfg.cls.name != p.config.name:
                 raise BindError(f"`{p.name}` takes a `{p.config.name}`")
             return cfg  # flattened into its fields at the call
         if p is not None and p.module is not None:
@@ -5430,7 +5620,8 @@ def kind(s: State, name: str) -> str | None:
     if name in s.module_locals:
         return f"a module, {described(s.module_locals[name])}"
     if name in s.config_locals:
-        return f"a module, {name}"
+        cfg = s.config_locals[name]
+        return f"a config, {cfg.cls.name} {cfg.cls.kinds} {cfg.terms}"
     return s.value_locals.get(name)
 
 

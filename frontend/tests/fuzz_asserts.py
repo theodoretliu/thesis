@@ -28,6 +28,8 @@ HEAD = 'def {name}(x: Float[Tensor, "b"], n: int, m: int, go: bool) -> Float[Ten
 
 FAKE = """
 class nn:
+    ModuleList = list
+
     class Module:
         def __call__(self, *args):
             return self.forward(*args)
@@ -128,12 +130,32 @@ def modules(r: random.Random, callees: list[str], makers: int) -> list[str]:
     return lines
 
 
+def stacks(r: random.Random) -> list[str]:
+    """A module that makes a list of others, whose constructor asserts things."""
+    facts = ["k % 2 == 0", "k >= j", "j > 1", "k % 3 != 1", "k < 4", "k - j == 1"]
+    lines = ["class E(nn.Module):", "    def __init__(self, k: int, j: int):"]
+    lines += ["        super().__init__()", "        self.k = k"]
+    lines += [f"        assert {f}" for f in r.sample(facts, r.randint(1, 2))]
+    lines += ["", '    def forward(self, x: Float[Tensor, "b"]) -> Float[Tensor, "b"]:']
+    lines += [f"        assert self.k {r.choice(['> 0', '!= 2', '< 4'])}", "        return x", ""]
+    lines += ["class L(nn.Module):", "    def __init__(self, k: int, j: int, go: bool):"]
+    lines += ["        super().__init__()"]
+    count = r.choice(["k", "j", "k - 1", "2", "3"])
+    made = f"E({r.choice(['k', 'j', 'k + 1'])}, {r.choice(['j', 'k', '1'])})"
+    if r.random() < 0.4:
+        made = f"E(k + {r.choice(['i', '2 * i'])}, {r.choice(['j', 'i'])})"
+    index = r.choice(["i", "_"]) if "i" not in made[1:] else "i"
+    lines += [f"        self.layers = nn.ModuleList([{made} for {index} in range({count})])"]
+    lines += ["", '    def forward(self, x: Float[Tensor, "b"]) -> Float[Tensor, "b"]:']
+    return lines + ["        for e in self.layers:", "            x = e(x)", "        return x", ""]
+
+
 def users(r: random.Random, count: int) -> list[str]:
     """Functions that make modules and call them, with names that change."""
 
     def made() -> str:
         k = r.choice(["k", "j", "k - 1", str(r.randint(0, 4))])
-        return f"B({k}, {r.choice(['j', 'k', '3'])}, {r.random() < 0.5})"
+        return f"{r.choice('BBL')}({k}, {r.choice(['j', 'k', '3'])}, {r.random() < 0.5})"
 
     lines = []
     for i in range(count):
@@ -178,7 +200,7 @@ def program(seed: int) -> tuple[str, int]:
         n, m, go = r.randint(0, 9), r.randint(0, 9), r.random() < 0.5
         lines += [f'def main{i}(x: Float[Tensor, "b"]) -> Float[Tensor, "b"]:']
         lines += [f"    return {names[-1]}(x, {n}, {m}, {go})", ""]
-    return "\n".join(lines + modules(r, names, calls) + users(r, calls)), calls
+    return "\n".join(lines + modules(r, names, calls) + stacks(r) + users(r, calls)), calls
 
 
 def compare(seed: int) -> Counter[str]:
