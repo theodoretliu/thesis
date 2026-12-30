@@ -220,7 +220,8 @@ In a file without jaxtyping, what isn't supported is a note and not an error (`p
 `build.py` runs the constructors of networks without annotations on what the script gives them: see
 [docs/73-built-networks.md](../docs/73-built-networks.md).
 `unrun.py` tries the networks that nothing runs on some inputs: see
-[docs/74-unrun-networks.md](../docs/74-unrun-networks.md).
+[docs/74-unrun-networks.md](../docs/74-unrun-networks.md), and
+[docs/75-unknown-arguments.md](../docs/75-unknown-arguments.md) for those that need arguments.
 
 ## Optional parameters
 

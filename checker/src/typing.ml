@@ -701,13 +701,16 @@ let cancel_factors (total : Z3.Expr.expr) (rest : Z3.Expr.expr) :
   let gone = List.filter (fun t -> not (List.memq t left)) ts in
   (Z3utils.times_number 1 ~numbers:(List.filter is_number gone) left, unmatched)
 
-(* total // rest, for a positive rest, where rest's factors are some of
-   total's: (d * h) // h = d, which the solver can't always find. a number
-   left of rest must divide total's *)
-let cancelled (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
-    =
-  let ts, unmatched = cancel_factors total rest in
-  let value = Z3utils.determined_int in
+(* the number that a size is by definition, not by what's assumed of others *)
+let defined_int (e : Z3.Expr.expr) : int option =
+  let e = Z3utils.written_out e in
+  if Z3.Arithmetic.is_int_numeral e then Z3utils.determined_int e else None
+
+(* ts without unmatched, where that's all numbers that divide the numbers in ts.
+   value gives those *)
+let numbers_cancelled (value : Z3.Expr.expr -> int option)
+    (ts : Z3.Expr.expr list) (unmatched : Z3.Expr.expr list) :
+    Z3.Expr.expr option =
   if List.exists (fun u -> value u = None) unmatched then None
   else
     let numbers, others = List.partition (fun t -> value t <> None) ts in
@@ -717,6 +720,18 @@ let cancelled (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
     else
       let numbers = numbers @ unmatched in
       Some (product (Z3utils.times_number (n / k) ~numbers others))
+
+(* total // rest, for a positive rest, where rest's factors are some of
+   total's: (d * h) // h = d, which the solver can't always find. a number
+   left of rest must divide total's *)
+let cancelled (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
+    =
+  let ts, unmatched = cancel_factors total rest in
+  match numbers_cancelled defined_int ts unmatched with
+  | Some q -> Some q
+  (* h // 2 stays that, where h is only assumed to be 64 *)
+  | None when defined_int rest <> None -> None
+  | None -> numbers_cancelled Z3utils.determined_int ts unmatched
 
 (* whether a sum is written with a minus first, like 1 - t. which of its terms is
    first doesn't matter, as long as it's the same one for t - 1 *)
@@ -878,8 +893,9 @@ let length_expr (l : string list) : Z3.Expr.expr =
   Z3.Arithmetic.mk_add Z3utils.ctx
     (mk_int_numeral (List.length dims) :: List.map Z3utils.rank_of_list lists)
 
-(* why an argument doesn't match. Fixed: two sizes differ, and neither depends on
-   any size that isn't known, like a layer's 64 given another layer's 32. so
+(* why an argument doesn't match. Fixed: two sizes differ whatever the sizes that
+   aren't known are, like a layer's 64 given another's 32, or h given 2 * h, once
+   the layers before got what they need. so
    whatever a function is given, a call that gets there fails. (what a stub
    asserts may be more than PyTorch needs, so that's never Fixed.) Rank: there are
    too many or too few dims, or it's an int and not an array. Unsure: anything else. *)
@@ -897,17 +913,8 @@ let judge (message : string) : unit =
      else if List.mem Fixed !reasons then Fixed
      else Rank)
 
-(* the number that a size is by definition, not by what's assumed of others *)
-let fixed_size (e : Z3.Expr.expr) : string option =
-  let e = Z3utils.written_out e in
-  if Z3.Arithmetic.is_int_numeral e then
-    Some (Z3.Arithmetic.Integer.numeral_to_string e)
-  else None
-
 let sizes_clash (a : Z3.Expr.expr) (b : Z3.Expr.expr) : bool =
-  match (fixed_size a, fixed_size b) with
-  | Some a, Some b -> a <> b
-  | _ -> false
+  Z3utils.always_differ ~ones:true a b
 
 let dims_clash (a : string list) (b : string list) : bool =
   let single = List.for_all (fun d -> not (Z3utils.is_list_var d)) in
@@ -963,10 +970,7 @@ let broadcast_pair (a : string list) (b : string list) : string list option =
             (Z3utils.prove
                (Z3.Boolean.mk_or Z3utils.ctx [ eq ex ey; eq ex one; eq ey one ]))
         then (
-          broadcast_clash :=
-            sizes_clash ex ey
-            && fixed_size ex <> Some "1"
-            && fixed_size ey <> Some "1";
+          broadcast_clash := Z3utils.always_differ ~ones:false ex ey;
           None)
         else
           let r =
@@ -1893,22 +1897,10 @@ let rec mentions (x : string) (e : Z3.Expr.expr) : bool =
 let quotient (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
     =
   let ts, unmatched = cancel_factors total rest in
-  let values es = List.map Z3utils.determined_int es in
   let numeric ts unmatched =
-    match values unmatched with
-    | vs when List.for_all Option.is_some vs ->
-        let divisor = List.fold_left (fun a v -> a * Option.get v) 1 vs in
-        let numbers, others =
-          List.partition (fun t -> Z3utils.determined_int t <> None) ts
-        in
-        let n =
-          List.fold_left (fun a v -> a * Option.get v) 1 (values numbers)
-        in
-        if divisor <> 0 && n mod divisor = 0 then
-          let numbers = numbers @ unmatched in
-          Some (product (Z3utils.times_number (n / divisor) ~numbers others))
-        else None
-    | _ -> None
+    match numbers_cancelled defined_int ts unmatched with
+    | Some q -> Some q
+    | None -> numbers_cancelled Z3utils.determined_int ts unmatched
   in
   let grouped ts unmatched =
     let target = product unmatched in
@@ -2776,6 +2768,58 @@ let check_overload_sigs (overloads : signature list) (argtyps : arg list) : arg
 
 let check_overloads (overloads : funtyp list) (argtyps : arg list) : arg =
   check_overload_sigs (List.map sig_of_funtyp overloads) argtyps
+
+(* a layer took args, so the sizes that it has are those of its input: its
+   in_features is the last dim. of overloads, it's the one for that many dims *)
+let note_needed (f : string) (sgs : signature list) (args : arg list) : unit =
+  let is_layer =
+    String.starts_with ~prefix:"torch.nn." f
+    && List.exists
+         (String.starts_with ~prefix:"forward")
+         (String.split_on_char '.' f)
+  in
+  let pairs sg =
+    let param_mapping =
+      List.fold_left2
+        (fun m (x, _) a -> StringMap.add x a m)
+        StringMap.empty sg.params args
+    in
+    let size = function
+      | Id x when List.mem_assoc x sg.params ->
+          Result.to_option
+            (expr_of_dim (Id x)
+               (StringMap.empty, StringMap.empty, param_mapping))
+      | _ -> None
+    in
+    let rec from_right entries dims =
+      match (entries, dims) with
+      | [], [] | [ Spread _ ], _ -> Some []
+      | (Id _ as e) :: entries, d :: dims when not (Z3utils.is_list_var d) ->
+          Option.map
+            (fun rest ->
+              match size e with
+              | Some v -> (v, Z3utils.mk_int d) :: rest
+              | None -> rest)
+            (from_right entries dims)
+      | _ -> None
+    in
+    let of_param (_, typ) arg =
+      match (typ, arg) with
+      | Nparray l, Dimensions d ->
+          from_right (List.rev l) (List.rev (Z3utils.expand d))
+      | _ -> Some []
+    in
+    let found = List.map2 of_param sg.params args in
+    if List.mem None found then None
+    else Some (List.concat_map Option.get found)
+  in
+  if is_layer then
+    match
+      List.filter_map pairs
+        (List.filter (fun sg -> List.compare_lengths sg.params args = 0) sgs)
+    with
+    | [ found ] -> Z3utils.needed := found @ !Z3utils.needed
+    | _ -> ()
 
 (* an array whose shape is entirely unknown, e.g. the result of an unannotated
    library call (Any): a single list variable *)
@@ -4421,8 +4465,14 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
         try
           opaque_ints (string_of_term t)
             (match look_up env f with
-            | Some (Sig sg) -> check_sig sg args
-            | Some (Overloads sgs) -> check_overload_sigs sgs args
+            | Some (Sig sg) ->
+                let v = check_sig sg args in
+                note_needed f [ sg ] args;
+                v
+            | Some (Overloads sgs) ->
+                let v = check_overload_sigs sgs args in
+                note_needed f sgs args;
+                v
             | None -> raise (TypeError "unknown function"))
         with TypeError m -> raise (TypeError (f ^ ": " ^ m)))
   and list_of locals = function

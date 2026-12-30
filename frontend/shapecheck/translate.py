@@ -1138,7 +1138,8 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
         """The program with each network that it makes as a class of its own (see build.py)."""
         if self.tries is not None:
             tree = copy.copy(tree)
-            tree.body = [*tree.body, *unrun.made_by_default(tree)]
+            made = [*unrun.made_by_default(tree), *unrun.made_with_arguments(tree)]
+            tree.body = [*tree.body, *made]
         tree, builder = build.networks(tree, self.qualname, self.stubs)
         if self.tries is not None:
             tree = unrun.program(tree, builder, self.qualname, self.tries)

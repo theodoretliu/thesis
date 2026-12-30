@@ -130,8 +130,108 @@ class Unrun(unittest.TestCase):
         forward = "return self.b(self.a(x))"
         self.works(network(layers.format("n"), forward, args=", n=5"))
         self.rejects("Net.forward", network(layers.format("6"), forward, args=", n=5"))
-        # nothing says what n is
-        self.unsure(network(layers.format("6"), forward, args=", n"))
+
+    def rejects_any(self, message: str, *code: str):
+        found = "\n".join(map(str, self.report(*code).errors))
+        self.assertIn("in Net.forward, for any arguments and input", found)
+        self.assertIn(message, found)
+
+    def test_arguments(self):
+        layers = "self.a = nn.Linear(size, {})\nself.b = nn.Linear(hidden, 3)"
+        forward = "return self.b(self.a(x))"
+        args = ", size, hidden"
+        self.works(network(layers.format("hidden"), forward, args=args))
+        self.rejects_any(
+            "expected in_features = hidden, got 2 * hidden",
+            network(layers.format("2 * hidden"), forward, args=args),
+        )
+        self.rejects_any(
+            "got hidden // 2", network(layers.format("hidden // 2"), forward, args=args)
+        )
+        self.rejects_any("got hidden + 1", network(layers.format("hidden + 1"), forward, args=args))
+        # fine if they're the same number
+        self.works(network(layers.format("size"), forward, args=args))
+        self.works(network(layers.format("64"), forward, args=args))
+        # and this is if hidden is 48, which isn't tried
+        self.unsure(network(layers.format("48"), forward, args=args))
+
+    def test_what_a_layer_needed(self):
+        # hidden must be 64 for b, so c doesn't fit
+        self.rejects_any(
+            "in_features",
+            network(
+                """
+                self.a = nn.Linear(size, hidden)
+                self.b = nn.Linear(64, hidden)
+                self.c = nn.Linear(65, 3)
+                """,
+                "return self.c(self.b(self.a(x)))",
+                args=", size, hidden",
+            ),
+        )
+
+    def test_a_residual_with_arguments(self):
+        # 2 * dim and dim broadcast if dim is 1, so nothing is said
+        layers = "self.a = nn.Linear(dim, {})"
+        self.works(network(layers.format("dim"), "return x + self.a(x)", args=", dim"))
+        self.unsure(network(layers.format("2 * dim"), "return x + self.a(x)", args=", dim"))
+
+    def test_attention(self):
+        layers = """
+            assert dim % num_heads == 0
+            self.h = num_heads
+            self.q = nn.Linear(dim, 3 * dim)
+            self.o = nn.Linear({}, dim)
+            """
+        forward = """
+            b, t, c = x.shape
+            q, k, v = self.q(x).split(c, dim=2)
+            q = q.view(b, t, self.h, c // self.h).transpose(1, 2)
+            k = k.view(b, t, self.h, c // self.h).transpose(1, 2)
+            v = v.view(b, t, self.h, c // self.h).transpose(1, 2)
+            x = torch.softmax(q @ k.transpose(-2, -1), -1) @ v
+            return self.o(x.transpose(1, 2).reshape(b, t, c))
+            """
+        self.works(network(layers.format("dim"), forward, args=", dim, num_heads"))
+        self.rejects_any(
+            "3 * ", network(layers.format("3 * dim"), forward, args=", dim, num_heads")
+        )
+
+    def test_loops_over_a_number_of_layers(self):
+        layers = """
+            sizes = [size] + [hidden] * num_layers
+            self.layers = nn.ModuleList([nn.Linear(a, b) for a, b in zip(sizes, sizes[1:])])
+            self.out = nn.Linear({}, 2)
+            """
+        forward = "for layer in self.layers:\n    x = torch.relu(layer(x))\nreturn self.out(x)"
+        args = ", size, hidden, num_layers"
+        self.works(network(layers.format("hidden"), forward, args=args))
+        self.rejects_any("3 * hidden", network(layers.format("3 * hidden"), forward, args=args))
+
+    def test_a_config(self):
+        layers = """
+            self.config = config
+            self.a = nn.Linear(config.dim, int(config.dim * config.expand))
+            self.b = nn.Linear({}, config.dim)
+            """
+        forward = "x = self.b(self.a(x))\nreturn x.view(-1, self.config.dim)"
+        self.works(network(layers.format("config.dim * config.expand"), forward, args=", config"))
+        self.rejects_any(
+            "config_dim",
+            network(layers.format("config.dim * config.expand + 1"), forward, args=", config"),
+        )
+
+    def test_a_mistake_that_depends_on_an_argument(self):
+        # only wrong if wide, and it's made both ways
+        layers = """
+            self.a = nn.Linear(size, 2 * size if use_wide else size)
+            self.b = nn.Linear(size, 2)
+            """
+        self.works(network(layers, "return self.b(self.a(x))", args=", size, use_wide"))
+
+    def test_arguments_that_are_not_numbers(self):
+        self.unsure(network("self.a = block(4, 5)", "return self.a(x)", args=", block"))
+        self.unsure(network("self.a = nn.Linear(4, sizes[0])", "return self.a(x)", args=", sizes"))
 
     def test_networks_that_run_are_not_tried(self):
         code = network("self.a = nn.Linear(4, 5)", "return self.a(x)")

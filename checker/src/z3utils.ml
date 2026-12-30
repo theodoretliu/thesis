@@ -58,7 +58,11 @@ let mk_int_numeral = Z3.Arithmetic.Integer.mk_numeral_i ctx
    changes the assertions must go through these *)
 let state = ref 0
 let last_state = ref 0
-let scopes : int list ref = ref []
+
+(* the pairs of sizes that the layers so far needed to be equal. what runs after
+   them only runs if they are, so always_differ may use that *)
+let needed : (Z3.Expr.expr * Z3.Expr.expr) list ref = ref []
+let scopes : (int * (Z3.Expr.expr * Z3.Expr.expr) list) list ref = ref []
 
 let add (es : Z3.Expr.expr list) : unit =
   incr last_state;
@@ -66,13 +70,14 @@ let add (es : Z3.Expr.expr list) : unit =
   Z3.Solver.add solver es
 
 let push () : unit =
-  scopes := !state :: !scopes;
+  scopes := (!state, !needed) :: !scopes;
   Z3.Solver.push solver
 
 let rec pop (n : int) : unit =
   match !scopes with
-  | s :: rest when n > 0 ->
+  | (s, pairs) :: rest when n > 0 ->
       scopes := rest;
+      needed := pairs;
       state := s;
       Z3.Solver.pop solver 1;
       pop (n - 1)
@@ -148,6 +153,46 @@ let multiplied_out : Z3.Expr.expr -> Z3.Expr.expr =
   let p = Z3.Params.mk_params ctx in
   Z3.Params.add_bool p (Z3.Symbol.mk_string ctx "som") true;
   fun e -> Z3.Expr.simplify (written_out e) (Some p)
+
+(* whether two sizes differ whatever the unknowns in them are, like 2 * h and h.
+   only how they're computed counts, with what the layers before needed, and not
+   what's assumed here. both are at
+   least 1: networks aren't written for empty arrays. with ~ones:false, one that
+   can be 1 isn't told apart from the other, as in broadcasting *)
+let always_differ : ones:bool -> Z3.Expr.expr -> Z3.Expr.expr -> bool =
+  let solver = Z3.Solver.mk_simple_solver ctx in
+  let p = Z3.Params.mk_params ctx in
+  Z3.Params.add_int p (Z3.Symbol.mk_string ctx "timeout") 100;
+  Z3.Solver.set_parameters solver p;
+  let answers = Hashtbl.create 16 in
+  fun ~ones a b ->
+    let a = written_out a and b = written_out b in
+    let facts =
+      List.map
+        (fun (a, b) -> Z3.Boolean.mk_eq ctx (written_out a) (written_out b))
+        !needed
+    in
+    let text = List.map Z3.Expr.to_string (a :: b :: facts) in
+    let key = (ones, text) in
+    match Hashtbl.find_opt answers key with
+    | Some answer -> answer
+    | None ->
+        let one = mk_int_numeral 1 in
+        let is_one e = Z3.Boolean.mk_eq ctx e one in
+        let same = Z3.Boolean.mk_eq ctx a b in
+        let fits =
+          if ones then same
+          else Z3.Boolean.mk_or ctx [ same; is_one a; is_one b ]
+        in
+        let positive e = Z3.Arithmetic.mk_ge ctx e one in
+        let answer =
+          try
+            Z3.Solver.check solver ([ positive a; positive b; fits ] @ facts)
+            = Z3.Solver.UNSATISFIABLE
+          with Z3.Error _ -> false
+        in
+        Hashtbl.replace answers key answer;
+        answer
 
 (* the unknowns that a term is about, seeing through definitions *)
 let unknowns (e : Z3.Expr.expr) : Z3.Expr.expr list =

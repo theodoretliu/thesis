@@ -155,6 +155,74 @@ class Continue(Exception):
     pass
 
 
+class Size(int):
+    """A number that stands for one that isn't known, like an argument that nothing gives:
+    it's run as this one, and written as the code that computes it."""
+
+    def __new__(cls, value: int, expr: ast.expr):
+        out = super().__new__(cls, value)
+        out.expr = expr
+        return out
+
+    def __deepcopy__(self, memo: Any) -> Size:
+        return self
+
+
+class Rate(float):
+    """The same, for a float."""
+
+    def __new__(cls, value: float, expr: ast.expr):
+        out = super().__new__(cls, value)
+        out.expr = expr
+        return out
+
+    def __deepcopy__(self, memo: Any) -> Rate:
+        return self
+
+
+OPEN = (Size, Rate)
+
+
+def unknown(name: str, value: float) -> Any:
+    """An argument with this name, and a value to run with."""
+    expr = ast.Name(name, ast.Load())
+    out = (Size if isinstance(value, int) else Rate)(value, expr)
+    expr.argument = out
+    return out
+
+
+def arguments_in(e: ast.AST) -> dict[str, Any]:
+    """The arguments that aren't known that code reads."""
+    return {n.id: n.argument for n in ast.walk(e) if hasattr(n, "argument")}
+
+
+def is_open_value(v: Any) -> bool:
+    """Whether some of it stands for what isn't known."""
+    if isinstance(v, (tuple, list)):
+        return any(map(is_open_value, v))
+    if isinstance(v, dict):
+        return any(map(is_open_value, v.values()))
+    return isinstance(v, OPEN)
+
+
+@dataclass(eq=False)
+class Config:
+    """An argument with settings, like config.hidden_size, that aren't known."""
+
+    name: str
+    guess: Callable[[str], Any]  # a setting's value, by its name
+    known: dict[str, Any] = field(default_factory=dict)
+
+    def get(self, name: str, node: ast.AST) -> Any:
+        if name not in self.known:
+            v = self.guess(name)
+            if v is None:
+                raise Stop(f"`{self.name}.{name}` isn't known", node)
+            number = isinstance(v, (int, float)) and not isinstance(v, bool)
+            self.known[name] = unknown(f"{self.name}_{name}", v) if number else v
+        return self.known[name]
+
+
 def is_static(v: Any) -> bool:
     """Whether a value is only numbers, strings and what holds them."""
     if isinstance(v, (tuple, list)):
@@ -184,6 +252,9 @@ class Builder:
         self.same: dict[str, str] = {}  # a class's code, and its name
         self.origin: dict[str, str] = {}
         self.made_in: dict[str, Made] = {}
+        self.given: dict[str, dict[str, Any]] = {}  # the arguments of each that aren't known
+        self.forms: dict[str, str] = {}  # the code of each, for any numbers
+        self.asked: dict[str, list[str]] = {}  # what each class became, for unrun.py
 
     # ---- names ----
 
@@ -555,9 +626,20 @@ class Builder:
             if n * max(len(a) if not isinstance(a, int) else 0 for a in args) > MAX_ITEMS:
                 raise Stop("it's too long", node)
         try:
-            return OPERATORS[type(op)](*args)
+            v = OPERATORS[type(op)](*args)
         except Exception as e:
             raise Stop(str(e), node) from None
+        exprs = [self.code(a, node) for a in args] if any(isinstance(a, OPEN) for a in args) else []
+        if not exprs or not isinstance(v, (int, float)):
+            return v
+        two = len(exprs) == 2
+        return self.computed(
+            v, ast.BinOp(exprs[0], op, exprs[1]) if two else ast.UnaryOp(op, *exprs), node
+        )
+
+    def computed(self, v: float, expr: ast.expr, node: ast.AST) -> Any:
+        """A number that was computed from what isn't known."""
+        return (Rate if isinstance(v, float) else Size)(v, at(expr, node))
 
     def compare(self, op: ast.cmpop, a: Any, b: Any, node: ast.AST) -> bool:
         if isinstance(op, (ast.Is, ast.IsNot)):
@@ -626,6 +708,8 @@ class Builder:
             if root.id not in self.stored:
                 return getattr(math, e.attr) if q in ("math.pi", "math.e", "math.inf") else Lib(q)
         v = self.value(e.value, f)
+        if isinstance(v, Config):
+            return v.get(e.attr, e)
         if isinstance(v, Cls):
             return self.class_attribute(v, e.attr, e)
         if isinstance(v, Lib):
@@ -805,6 +889,8 @@ class Builder:
                 raise Stop("this range isn't known", e)
             return range(*args)
         if name in ("getattr", "hasattr") and len(args) >= 2 and isinstance(args[1], str):
+            if name == "getattr" and isinstance(args[0], Config):
+                return args[0].get(args[1], e)
             if name == "getattr" and isinstance(args[0], Lib):
                 return Lib(f"{args[0].name}.{args[1]}")
             raise Stop("this attribute isn't known", e)
@@ -828,11 +914,15 @@ class Builder:
             if args and isinstance(args[0], Code) and args[0].items is not None:
                 args = [list(self.items(args[0], e)), *args[1:]]
             if holds and not any(isinstance(a, Code) for a in args) or all(map(is_static, args)):
-                return self.known(FUNCTIONS[name], args, keywords, e)
+                v = self.known(FUNCTIONS[name], args, keywords, e)
+                return self.of_open(name, v, args, keywords, e)
             return Code(self.call_code(at(ast.Name(name, ast.Load()), e), args, keywords, e))
         if name.startswith("math.") and all(isinstance(a, (int, float)) for a in args):
             if hasattr(math, name[5:]) and name not in ("math.factorial", "math.comb", "math.perm"):
-                return self.known(getattr(math, name[5:]), args, keywords, e)
+                v = self.known(getattr(math, name[5:]), args, keywords, e)
+                if not is_open_value(args) or isinstance(v, bool):
+                    return v
+                return self.computed(v, self.call_code(self.written(fn, e), args, keywords, e), e)
         if name.startswith("torch.nn.") and name.count(".") == 2 and name[9:10].isupper():
             if name in ("torch.nn.Parameter", "torch.nn.Buffer"):
                 return Code(self.call_code(self.written(fn, e), args, keywords, e))
@@ -840,6 +930,24 @@ class Builder:
         if name.startswith("torch."):
             return Code(self.call_code(self.written(fn, e), args, keywords, e))
         return self.unknown(e)
+
+    def of_open(
+        self, name: str, v: Any, args: list[Any], keywords: dict[str, Any], e: ast.Call
+    ) -> Any:
+        """What a function gives, as code if it's computed from what isn't known."""
+        if not is_open_value(args) or name in ("len", "bool", "str", "any", "all"):
+            return v
+        if name == "divmod":
+            raise Stop("this isn't supported", e)
+        if not isinstance(v, (int, float)) or name == "int" and isinstance(args[0], Size):
+            return args[0] if name == "int" else v
+        if name == "sum" and len(args) == 1:
+            first, *rest = args[0]
+            for x in rest:
+                first = self.operate(ast.Add(), [first, x], e)
+            return first
+        call = self.call_code(at(ast.Name(name, ast.Load()), e), args, keywords, e)
+        return self.computed(v, call, e)
 
     def unknown(self, e: ast.Call) -> Any:
         raise Stop(f"what `{ast.unparse(e.func)}` gives isn't known", e)
@@ -924,13 +1032,17 @@ class Builder:
             *((p, keywords[p.name]) for p in params if p.name in keywords),
         ]:
             takes_int = isinstance(p.annotation, ast.Name) and p.annotation.id == "int"
-            if (takes_int or p.pair) and type(v) is float:
+            if (takes_int or p.pair) and isinstance(v, float):
                 raise Mistake(f"`{fn.name}`'s `{p.name}` is an int, and it's given {v}", e)
 
     def code(self, v: Any, node: ast.AST) -> ast.expr:
         """The code for a value."""
         if isinstance(v, Code):
             return v.expr
+        if isinstance(v, OPEN):
+            expr = at(copy.deepcopy(v.expr), node)
+            expr.number = v
+            return expr
         if isinstance(v, (tuple, list)):
             kind = ast.Tuple if isinstance(v, tuple) else ast.List
             return at(kind([self.code(x, node) for x in v], ast.Load()), node)
@@ -1014,7 +1126,10 @@ class Builder:
     def is_open(self, e: ast.expr) -> bool:
         """Whether code is only right in the constructor that it's in."""
         return any(
-            isinstance(n, ast.Name) and n.id not in self.new and self.qualname(n) is None
+            isinstance(n, ast.Name)
+            and n.id not in self.new
+            and not hasattr(n, "argument")
+            and self.qualname(n) is None
             for n in ast.walk(e)
         )
 
@@ -1036,6 +1151,9 @@ class Builder:
         if node.decorator_list or node.keywords or not self.is_module(cls):
             raise Stop(f"`{node.name}` isn't a network", e)
         made = Made(cls)
+        for v in [*args, *keywords.values()]:
+            if isinstance(v, OPEN):
+                made.taken |= set(arguments_in(v.expr))
         init, owner = self.method(cls, "__init__")
         if init is not None:
             try:
@@ -1047,7 +1165,8 @@ class Builder:
             raise Stop("it takes no arguments", e)
         new = self.finished(made, init or node, self.label(node, args, keywords))
         made.name = new
-        call = at(ast.Call(ast.Name(new, ast.Load()), [], []), e)
+        given = [self.code(v, e) for v in self.given[new].values()]
+        call = at(ast.Call(ast.Name(new, ast.Load()), given, []), e)
         return Code(call, True, None, made)
 
     def label(self, cls: ast.ClassDef, args: list[Any], keywords: dict[str, Any]) -> str:
@@ -1101,6 +1220,13 @@ class Builder:
         }
         changed |= self.set_outside
         changed |= {k for k, v in made.attrs.items() if isinstance(v, (list, dict))} & self.changed
+        put = Settings(made, changed, self)
+        rest = []
+        for s in {id(s): s for k, s in methods.items() if kept.get(k) is s}.values():
+            s = copy.deepcopy(s)
+            if isinstance(s, ast.FunctionDef):
+                s = calls.Decided().visit(put.within(s))
+            rest.append(s)
         start = [at(ast.parse("super().__init__()").body[0], init)]
         settings = []
         for k, v in made.attrs.items():
@@ -1112,18 +1238,23 @@ class Builder:
                 target = ast.Attribute(ast.Name("self", ast.Load()), k, ast.Store())
                 settings.append(at(ast.Assign([target], value), init))
         body: list[ast.stmt] = [*start, *settings, *made.out]
-        args = ast.arguments([], [ast.arg("self", None)], None, [], [], None, [])
+        given: dict[str, Any] = {}
+        for s in body:
+            given.update(arguments_in(s))
+        params = [ast.arg("self", None)]
+        for x, v in given.items():
+            kind = "int" if isinstance(v, Size) else "float"
+            params.append(ast.arg(x, ast.Name(kind, ast.Load())))
+        args = ast.arguments([], params, None, [], [], None, [])
         new_init = at(ast.FunctionDef("__init__", args, body, [], None), init)
         new_init.type_params = []
         new_init.end_lineno = getattr(init, "end_lineno", init.lineno)
-        put = Settings(made, changed, self)
-        rest = []
-        for s in {id(s): s for k, s in methods.items() if kept.get(k) is s}.values():
-            s = copy.deepcopy(s)
-            if isinstance(s, ast.FunctionDef):
-                s = calls.Decided().visit(put.within(s))
-            rest.append(s)
         text = made.cls.node.name + "".join(ast.dump(s) for s in [*body, *rest])
+        form = text
+        for x in {n.id for s in body for n in ast.walk(s) if isinstance(n, ast.Name)}:
+            if x in self.forms:
+                form = form.replace(repr(x), repr(self.forms[x]))
+        text += repr(sorted((x, repr(v)) for x, v in given.items()))
         if text in self.same:
             return self.same[text]
         new, n = name, 1
@@ -1136,6 +1267,8 @@ class Builder:
         self.new[new] = node
         self.same[text] = new
         self.origin[new] = made.cls.node.name
+        self.given[new] = given
+        self.forms[new] = form
         return new
 
 
@@ -1182,6 +1315,17 @@ class Settings(ast.NodeTransformer):
 
     def visit_Attribute(self, e: ast.Attribute) -> ast.AST:
         v = self.found(e)
+        of = self.found(e.value)
+        if isinstance(of, Config) and is_load(e):  # self.config.hidden_size
+            try:
+                v = of.get(e.attr, e)
+            except Stop:
+                return e
+            name = f"{of.name}_{e.attr}"
+            self.made.attrs.setdefault(name, v)
+            return at(ast.Attribute(e.value.value, name, ast.Load()), e)
+        if isinstance(v, OPEN):
+            return e  # it's an attribute there too
         if v is not ... and (v is None or isinstance(v, (int, float, str))):
             return self.builder.code(v, e)
         return self.generic_visit(e)
@@ -1195,7 +1339,7 @@ class Settings(ast.NodeTransformer):
                 v = of[i]
             except (KeyError, IndexError, TypeError):
                 return self.generic_visit(e)
-            if v is None or isinstance(v, (int, float, str)):
+            if v is None or isinstance(v, (int, float, str)) and not isinstance(v, OPEN):
                 return self.builder.code(v, e)
         return self.generic_visit(e)
 
@@ -1254,7 +1398,12 @@ class Settings(ast.NodeTransformer):
                     over = self.builder.value(s.iter, Frame({}, None))
                 except Stop:
                     pass
-        if not isinstance(over, (list, tuple, range)) or len(over) > 100 or not is_static(over):
+        if (
+            not isinstance(over, (list, tuple, range))
+            or len(over) > 100
+            or not is_static(over)
+            or is_open_value(over)
+        ):
             return self.generic_visit(s)
         out: list[ast.stmt] = []
         for v in over:
@@ -1333,6 +1482,8 @@ class Uses(ast.NodeTransformer):
             b.depth = 0
             try:
                 v = b.value(e, Frame({}, None))
+                if hasattr(e, "asked"):
+                    b.asked.setdefault(e.func.id, []).append(v.made.name)
                 return b.code(v, e)
             except (Stop, RecursionError):
                 pass  # it's left as it is

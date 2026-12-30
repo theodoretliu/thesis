@@ -68,3 +68,27 @@ class Autoencoder(nn.Module):
     def forward(self, x):
         x = torch.flatten(x, 1)
         return self.decoder(self.encoder(x))
+
+
+class Classifier(nn.Module):
+    """Any sizes will do, so they stay unknown."""
+
+    def __init__(self, input_size, hidden_size, num_layers, num_classes):
+        super().__init__()
+        self.rnn = nn.GRU(input_size, hidden_size, num_layers, batch_first=True, bidirectional=True)
+        self.fc = nn.Linear(2 * hidden_size, num_classes)
+
+    def forward(self, x):
+        out, _ = self.rnn(x)
+        return self.fc(out[:, -1])
+
+
+class Adapter(nn.Module):
+    """It only works if dim is width, which nothing here says is wrong."""
+
+    def __init__(self, dim, width):
+        super().__init__()
+        self.down = nn.Linear(dim, width)
+
+    def forward(self, x):
+        return self.down(self.down(x))

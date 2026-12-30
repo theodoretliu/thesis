@@ -106,6 +106,7 @@ methods check.
 | scripts | Recurrent layers, with tuples of arrays as arguments | done | [72-recurrent-layers.md](72-recurrent-layers.md) |
 | scripts | Networks whose constructors loop, call methods, and take classes and lists | done | [73-built-networks.md](73-built-networks.md) |
 | scripts | Networks that nothing in the file runs | done | [74-unrun-networks.md](74-unrun-networks.md) |
+| scripts | Networks whose constructors need arguments, for any of them | done | [75-unknown-arguments.md](75-unknown-arguments.md) |
 
 ## Scorecard after steps 0–9
 

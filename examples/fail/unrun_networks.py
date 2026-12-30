@@ -4,6 +4,8 @@ error whatever their input is."""
 # expect-error: in LeNet.forward, for any input
 # expect-error: in Tagger.forward, for any input
 # expect-error: in Autoencoder.forward, for any input
+# expect-error: in Classifier.forward, for any arguments and input
+# expect-error: expected in_features = hidden_size, got 2 * hidden_size
 
 import torch
 import torch.nn as nn
@@ -72,3 +74,16 @@ class Autoencoder(nn.Module):
     def forward(self, x):
         x = torch.flatten(x, 1)
         return self.decoder(self.encoder(x))
+
+
+class Classifier(nn.Module):
+    """It's wrong for all sizes."""
+
+    def __init__(self, input_size, hidden_size, num_layers, num_classes):
+        super().__init__()
+        self.rnn = nn.GRU(input_size, hidden_size, num_layers, batch_first=True, bidirectional=True)
+        self.fc = nn.Linear(hidden_size, num_classes)
+
+    def forward(self, x):
+        out, _ = self.rnn(x)
+        return self.fc(out[:, -1])

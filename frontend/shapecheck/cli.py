@@ -10,9 +10,10 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from . import calls, gather, ir, toplevel, unrun, values, vision
 from .signatures import FrontendError
@@ -286,35 +287,66 @@ def unrun_networks(
     """The errors of networks that the file never runs, and those that work on some
     input (see unrun.py)."""
     tries = unrun.Tries(set(t.ran))
-    errors, tried = [], []
-    for _ in range(2):
+    names_of: dict[str, str] = {}  # each network's class
+
+    def attempt() -> tuple[list[dict[str, Any]], Callable[[set[str]], list[dict[str, Any]]]]:
+        """The program with the tries, and what checks some of them."""
         program, t2 = translate(source, stubs, str(path), None, tries)
+        names_of.update(t2.specialised)
         names = {x.name() for x in tries.tries}
         for f in program["functions"]:
             if f["name"] not in names and not f["name"].endswith(".__init__"):
                 f["body"] = None
-        if not names.intersection(f["name"] for f in program["functions"]):
+
+        def check(chosen: set[str]) -> list[dict[str, Any]]:
+            unused = names - chosen
+            some = [{**f, "body": None} if f["name"] in unused else f for f in program["functions"]]
+            return run_checker({**program, "functions": some}, checker)
+
+        return program["functions"], check
+
+    wrong: dict[str, tuple[unrun.Try, str]] = {}
+    tried = set()
+    for _ in range(2):
+        functions, check = attempt()
+        found = {f["name"] for f in functions}
+        if not any(x.name() in found for x in tries.tries):
             break
+        more: list[unrun.Try] = []
         # the usual sizes first: the others are only needed if a network fails on those
-        usual = {x.name() for x in tries.tries if x.usual}
-        functions = program["functions"]
-        for chosen in dict.fromkeys((frozenset(usual), frozenset(names))):
-            some = [{**f, "body": None} if f["name"] in names - chosen else f for f in functions]
-            results = run_checker({**program, "functions": some}, checker)
-            now = [x for x in tries.tries if x.name() in chosen]
-            more, wrong, fine = unrun.outcome(functions, results, now)
-            if len(set(fine)) == len({x.network for x in tries.tries}):
+        usual = [x for x in tries.tries if x.usual]
+        for chosen in [usual, tries.tries] if len(usual) < len(tries.tries) else [usual]:
+            results = check({x.name() for x in chosen})
+            more, failed, fine = unrun.outcome(functions, results, chosen)
+            if len(fine) == len({x.group() for x in tries.tries}):
                 break
-        tried += [t2.specialised.get(x, x) for x in fine]
-        for network, error in wrong.items():
-            m = re.match(r"in .*?, line (\d+), (.*)", error, re.S)
-            if m:
-                name = f"{t2.specialised.get(network, network)}.forward"
-                errors.append((int(m.group(1)), f"in {name}, for any input, {m.group(2)}"))
+        tried |= {names_of.get(x, x) for x in fine}
+        wrong.update(failed)
         tries.tries = more
         if not more:
             break
-    return errors, sorted(set(tried))
+    # with sizes like 2 * hidden_size in the errors, and not those that were tried
+    tries.tries = [replace(x, any=True) for x, _ in wrong.values() if x.given]
+    if tries.tries:
+        _, check = attempt()
+        by = {r["name"]: r for r in check({x.name() for x in tries.tries})}
+        for group, (x, error) in wrong.items():
+            r = by.get(x.name())
+            if (
+                r
+                and r["error"]
+                and r["always"]
+                and unrun.line_of(r["error"]) == unrun.line_of(error)
+            ):
+                wrong[group] = (x, r["error"])
+    errors = []
+    for x, error in wrong.values():
+        m = re.match(r"in .*?, line (\d+), (.*)", error, re.S)
+        if m:
+            name = f"{x.of or names_of.get(x.network, x.network)}.forward"
+            what = "arguments and input" if x.given else "input"
+            errors.append((int(m.group(1)), f"in {name}, for any {what}, {m.group(2)}"))
+    return errors, sorted(tried)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
