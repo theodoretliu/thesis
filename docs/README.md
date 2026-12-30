@@ -86,6 +86,7 @@ methods check.
 | scripts | A function may make a config, and asserts pass through lists of layers | done | [52-configs-made-in-functions.md](52-configs-made-in-functions.md) |
 | scripts | Training steps: optimizers, losses, random batches, and locals used after a loop | done | [53-training-steps.md](53-training-steps.md) |
 | scripts | Code at the top level of a file, without the statements that aren't supported | done | [54-top-level-code.md](54-top-level-code.md) |
+| scripts | `main()`, the arguments of a script, and batches from a `DataLoader` | done | [55-arguments-and-loaders.md](55-arguments-and-loaders.md) |
 
 ## Scorecard after steps 0–9
 

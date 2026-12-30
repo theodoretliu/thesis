@@ -46,7 +46,7 @@ After an error, the rest is checked without that statement, so a script can have
 ## Limitations
 
 - A skipped statement hides what's wrong with it, whatever it is. That includes most mistakes that aren't about shapes, like `optimizer.zero_grads()` or adding a number to a module.
-- What comes from `argparse`, a `DataLoader` or a file isn't known, so a loop `for x, y in loader:` is skipped whole.
+- What's read from a file isn't known. (Nor was what comes from `argparse` or a `DataLoader`, until [docs/55](55-arguments-and-loaders.md).)
 - A function can't use the top level's arrays or modules, only its numbers and strings.
 - If any function in the file has a `global` statement, the top level isn't checked.
 - `while` and `try` are skipped.

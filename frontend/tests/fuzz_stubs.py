@@ -26,7 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange, reduce, repeat
 
-from shapecheck import training
+from shapecheck import batches, training
 from shapecheck.cli import DEFAULT_STUBS, check_file, checker_path
 from shapecheck.translate import load_stubs
 
@@ -385,7 +385,9 @@ def optimizers() -> int:
     """Compare what's known of optimizers and schedulers with torch: how many
     have other arguments there."""
     wrong = 0
-    for q, (_, names) in training.CONSTRUCTORS.items():
+    known = {q: names for q, (_, names) in training.CONSTRUCTORS.items()}
+    known.update((q, n) for q, n in batches.CONSTRUCTORS.items() if not q.endswith("random_split"))
+    for q, names in known.items():
         module, _, name = q.rpartition(".")
         params = inspect.signature(getattr(eval(module), name).__init__).parameters
         there = [
@@ -395,7 +397,7 @@ def optimizers() -> int:
         if there != names:
             wrong += 1
             print(f"{q} takes {there}, not {names}")
-    print(f"{len(training.CONSTRUCTORS)} optimizers and the like, {wrong} with other arguments")
+    print(f"{len(known)} optimizers and the like, {wrong} with other arguments")
     return wrong
 
 

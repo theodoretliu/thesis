@@ -82,3 +82,33 @@ def list_stack(tensors: Shaped[Tensor, "n *A"], dim: int = 0) -> Shaped[Tensor, 
     assert n >= 1
 def list_cat(tensors: Shaped[Tensor, "n *A"], dim: int = 0) -> Shaped[Tensor, "*setat(A,dim,n*A[dim])"]:
     assert n >= 1
+
+# ---- torch.utils.data (see Translator.dataset): the arrays of a TensorDataset ----
+
+def data_with(first: Shaped[Tensor, "n *A"], x: Shaped[Tensor, "m *B"]) -> Shaped[Tensor, "m *B"]:
+    assert n == m
+def data_size(batch_size: int) -> Dim["batch_size"]:
+    assert batch_size >= 1
+# the last batch may be smaller
+@overload
+def data_batch(x: Shaped[Tensor, "n *A"], size: int) -> Shaped[Tensor, "size *A"]:
+    assert size >= 1 and n == size * (n // size)
+@overload
+def data_batch(x: Shaped[Tensor, "n *A"], size: int) -> Shaped[Tensor, "k *A"]:
+    assert size >= 1
+    assert 1 <= k and k <= size and k <= n
+def data_full_batch(x: Shaped[Tensor, "n *A"], size: int) -> Shaped[Tensor, "size *A"]:
+    assert size >= 1
+def data_like(first: Shaped[Tensor, "k *A"], x: Shaped[Tensor, "n *B"]) -> Shaped[Tensor, "k *B"]: ...
+def data_batches(x: Shaped[Tensor, "n *A"], size: int) -> Dim["(n + size - 1) // size"]:
+    assert size >= 1
+def data_full_batches(x: Shaped[Tensor, "n *A"], size: int) -> Dim["n // size"]:
+    assert size >= 1
+def data_lengths(x: Shaped[Tensor, "n *A"], sum_of_lengths: int) -> None:
+    assert sum_of_lengths == n
+@overload
+def data_part(x: Shaped[Tensor, "n *A"], length: int) -> Shaped[Tensor, "length *A"]:
+    assert length >= 0
+@overload
+def data_part(x: Shaped[Tensor, "n *A"], length: int) -> Shaped[Tensor, "k *A"]: ...
+def data_some(x: Shaped[Tensor, "n *A"]) -> Shaped[Tensor, "k *A"]: ...

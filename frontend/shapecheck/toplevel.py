@@ -32,10 +32,16 @@ def is_main(test: ast.expr) -> bool:
 
 def dynamic(tree: ast.AST) -> bool:
     """Whether code may change the file's names in ways that can't be read."""
-    return any(
-        isinstance(n, ast.Name) and n.id in ("exec", "eval", "globals", "setattr", "vars")
-        for n in ast.walk(tree)
-    )
+    return uses(tree, {"exec", "eval", "globals", "setattr", "vars"})
+
+
+def dynamic_names(tree: ast.AST) -> bool:
+    """The same, but for vars(args), which is read more often than it's changed."""
+    return uses(tree, {"exec", "eval", "globals", "setattr"})
+
+
+def uses(tree: ast.AST, builtin: set[str]) -> bool:
+    return any(isinstance(n, ast.Name) and n.id in builtin for n in ast.walk(tree))
 
 
 def function(tree: ast.Module) -> ast.FunctionDef | None:

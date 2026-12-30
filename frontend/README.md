@@ -183,7 +183,9 @@ Anything else gets an explicit error, and the rest of the file is still checked.
 `return` in a loop, lambdas, and module-level values other than numbers and strings.
 
 Code at the top level of a file is checked too. What isn't supported there is skipped, and a note says so.
-See [docs/54](../docs/54-top-level-code.md).
+See [docs/54](../docs/54-top-level-code.md). A `main()` is checked with it, for the defaults of the script's
+arguments, and the batches of a `DataLoader` over a `TensorDataset` are known: see
+[docs/55](../docs/55-arguments-and-loaders.md).
 
 ## Optional parameters
 

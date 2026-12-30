@@ -57,7 +57,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Union
 
-from . import comprehensions, conditions, ir, patterns, toplevel, training
+from . import arguments, comprehensions, conditions, ir, patterns, toplevel, training
+from .batches import Batches, Data, unpacked
 from .configs import OR_STR, Building, PostInit, Unmodeled, dataclass_fields, moved, number_or_str
 from .dtypes import BOOLS, INTS, NUMBER, Dtypes, Every, Kind, clash, of_annotation
 from .ir import Json
@@ -246,6 +247,7 @@ class State:
     one_branch: set[str]
     permuted: dict[str, Permuted]
     drawn: dict[str, tuple[str, str]]
+    data: dict[str, Data]
 
 
 # where a statement starts: its index, how much IR comes before it, and the state
@@ -798,7 +800,7 @@ class NeedFlag(Exception):
 Arg = Union[ast.expr, tuple[str, Json]]
 
 
-class Translator(Dtypes):
+class Translator(Dtypes, Batches):
     def __init__(self, stubs: Stubs, source: str):
         self.stubs = stubs
         self.source = source
@@ -835,6 +837,8 @@ class Translator(Dtypes):
         self.growing: set[str] = set()  # the names that the body appends to
         # locals from torch.randint, with the names of its low and high
         self.drawn: dict[str, tuple[str, str]] = {}
+        # the locals that are datasets and loaders (see batches.py)
+        self.data: dict[str, Data] = {}
         # at the top level of a file: the statements that were skipped, by line, with
         # why, and the lines of those that make a name unknown
         # the statements after the one translated, in its block and those around it
@@ -918,11 +922,17 @@ class Translator(Dtypes):
                 self.config_def(node)
         self.made_too_early(tree)
         counts = Counter(b.name for b in bindings(tree.body))
-        tree = toplevel.inlined(tree, toplevel.constants(tree, counts))
-        script = toplevel.function(tree)
+        constants = toplevel.constants(tree, counts)
+        tree, local = arguments.main_inlined(toplevel.inlined(tree, constants))
         for n in toplevel.undefined(tree):
             message = f"`{n.id}` isn't defined before this"
             self.errors.append(Error(n.lineno, toplevel.NAME, message))
+        tree, line, missing = arguments.resolved(tree, self.qualname, constants, local)
+        for n in missing:
+            self.errors.append(Error(n.lineno, toplevel.NAME, n.missing))
+        if line is not None:
+            self.notes.append(Error(line, None, "checked with the default of each argument"))
+        script = toplevel.function(tree)
         if script is not None:
             tree = copy.copy(tree)
             tree.body = [*tree.body, script]
@@ -2753,6 +2763,7 @@ class Translator(Dtypes):
         self.lists = set()
         self.permuted = {}
         self.drawn = {}
+        self.data = {}
         self.gone_over = training.only_gone_over(f.node)
         self.growing = appended_names(f.node.body)
         self.after_loop = set()
@@ -2924,7 +2935,11 @@ class Translator(Dtypes):
             if found not in self.errors:
                 self.errors.append(found)
         elif noted:
-            self.skipped.setdefault((s.lineno, s.end_lineno or s.lineno), (s, err.message))
+            why = err.message
+            unknown = sorted(toplevel.names(s) & self.unknown.keys())
+            if unknown and not hasattr(s, "body"):
+                why = f"`{unknown[0]}` isn't known, from line {self.unknown[unknown[0]]}"
+            self.skipped.setdefault((s.lineno, s.end_lineno or s.lineno), (s, why))
         lost = toplevel.stored(s)
         exposed = toplevel.exposed(s)
         modules = {i.cls.name for n, i in self.module_locals.items() if n in exposed}
@@ -2962,6 +2977,9 @@ class Translator(Dtypes):
             self.following = [stmts[i + 1 :], *following]
             if reached is not None:
                 reached.append((i, len(out), self.state()))
+                if hasattr(s, "understood"):
+                    self.skip(s, FrontendError("", s), noted=False)
+                    continue
                 if s.lineno in self.without and not hasattr(s, "skipped"):
                     why = self.without[s.lineno]
                     message = f"an error is on line {s.lineno}" if why is None else why
@@ -3002,7 +3020,13 @@ class Translator(Dtypes):
                 if kept:
                     out += self.first_iteration(s, kept)
                     s = rest_of_range(s)
-                out.append(ir.At(s.lineno, self.text(s), self.loop(s)))
+                outer, self.before = self.before, []
+                try:
+                    node = self.loop(s)
+                    out += self.before
+                finally:
+                    self.before = outer
+                out.append(ir.At(s.lineno, self.text(s), node))
                 continue
             if isinstance(s, ast.With) and all(self.is_context(x) for x in s.items):
                 inner, returned = self.block(s.body)
@@ -3159,6 +3183,7 @@ class Translator(Dtypes):
             set(self.one_branch),
             dict(self.permuted),
             dict(self.drawn),
+            dict(self.data),
         )
 
     def restore(self, s: State) -> None:
@@ -3166,7 +3191,7 @@ class Translator(Dtypes):
         self.config_locals, self.nones = dict(s.config_locals), set(s.nones)
         self.value_locals, self.dtypes = dict(s.value_locals), dict(s.dtypes)
         self.lists, self.permuted = set(s.lists), dict(s.permuted)
-        self.drawn = dict(s.drawn)
+        self.drawn, self.data = dict(s.drawn), dict(s.data)
         self.after_loop, self.one_branch = set(s.after_loop), set(s.one_branch)
         # a term may depend on what was known, e.g. on whether a local is None
         self.terms = {}
@@ -3203,6 +3228,7 @@ class Translator(Dtypes):
                     self.dtypes.pop(n, None)
         self.permuted.update((n, p) for n, p in b.permuted.items() if n in self.locals)
         self.drawn = {n: d for n, d in a.drawn.items() if b.drawn.get(n) == d}
+        self.data = {n: d for n, d in a.data.items() if b.data.get(n) == d}
         self.one_branch |= b.one_branch
         self.after_loop |= b.after_loop
         return names
@@ -3217,6 +3243,7 @@ class Translator(Dtypes):
         self.lists.discard(name)
         self.permuted.pop(name, None)
         self.drawn.pop(name, None)
+        self.data.pop(name, None)
 
     def is_context(self, item: ast.withitem) -> bool:
         """torch.no_grad() and the like, which don't affect shapes."""
@@ -3285,6 +3312,20 @@ class Translator(Dtypes):
             if len(over.args) != 1 or over.keywords:
                 raise FrontendError("`enumerate` with a start isn't supported", over)
             over, targets = over.args[0], s.target.elts
+        over = self.progress(over)
+        counted, loaded = len(targets) == 2, self.dataset(over)
+        if loaded is not None:
+            if loaded.size is None:
+                raise FrontendError("a loop over a dataset is only supported with a DataLoader", s)
+            if isinstance(targets[-1], ast.Name) and not loaded.alone:
+                parts = unpacked(s, targets[-1].id, len(loaded.arrays))
+                if parts is None:
+                    raise FrontendError("each batch is a list of arrays, not an array", s)
+                targets, s = [*targets[:-1], parts[0]], copy.copy(s)
+                s.body = parts[1]
+            batch = targets[-1:]
+            targets = targets[:-1] + (batch if loaded.alone else batch[0].elts)
+            bounds = (ir.Lit(0), self.data_length(loaded, over))
         arrays = self.list_local(over)  # for x in xs, over a list of arrays
         drawn = self.drawn_from(over)  # for i in torch.randint(n, (k,))
         if drawn is not None:
@@ -3325,6 +3366,8 @@ class Translator(Dtypes):
         self.dtypes = {n: k for n, k in self.dtypes.items() if n not in assigned}
         self.drawn = {n: d for n, d in self.drawn.items() if n not in assigned}
         drawn_before = dict(self.drawn)
+        self.data = {n: d for n, d in self.data.items() if n not in assigned}
+        data_before = dict(self.data)
         # and an array may be as the last assignment to it in the body leaves it
         permuted_before = dict(self.permuted)
         last_values = {
@@ -3341,12 +3384,18 @@ class Translator(Dtypes):
         if items is None and (arrays is None or drawn is not None):
             self.dtypes[target] = NUMBER
         first: list[Json] = []
+        if loaded is not None:
+            var = f"{var} (index)"
+            if counted:
+                first = [ir.Let(self.assign(targets[0].id), ir.Var(var))]
+                self.dtypes[targets[0].id] = NUMBER
+            first += self.batch(loaded, batch, over)
         if items is not None:
             del self.locals[target]
             index = f"{var} (index)"
-            if items.indexed or len(targets) == 2 or assigned & self.lists:
+            if items.indexed or counted or assigned & self.lists:
                 bounds = items.bounds()
-            if len(targets) == 2:
+            if counted:
                 # enumerate counts from 0, whichever range numbers the modules
                 i = self.assign(targets[0].id)
                 count = ir.Var(index)
@@ -3363,7 +3412,7 @@ class Translator(Dtypes):
             first = [ir.Let(var, ir.Slice(arrays, [ir.IndexItem(ir.Var(index))]))]
             if drawn is not None:
                 first = [ir.Let(var, drawn)]
-            if len(targets) == 2:
+            if counted:
                 first.append(ir.Let(self.assign(targets[0].id), ir.Var(index)))
             var = index
         outer, self.jumps = self.jumps, []
@@ -3397,7 +3446,7 @@ class Translator(Dtypes):
         self.permuted = {
             n: p for n, p in {**permuted_before, **self.permuted}.items() if n in self.locals
         }
-        self.lists, self.drawn = lists_before, drawn_before
+        self.lists, self.drawn, self.data = lists_before, drawn_before, data_before
         for name in (assigned | bound) - set(carried):
             self.locals.pop(name, None)
             self.module_locals.pop(name, None)
@@ -3481,6 +3530,9 @@ class Translator(Dtypes):
         """A conditional's test: its value, if it's known in each variant and
         case (see static_test), or else its IR. A comparison of ints is a fact
         its branches may use, and so is an int's truth."""
+        if hasattr(test, "flag"):
+            # args.eval: both branches are checked
+            return ir.Truth(ir.Opaque(test.flag, test.flag, ir.Scalar()))
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             c = self.condition(test.operand)
             return (not c) if isinstance(c, bool) else ir.Not(c)
@@ -4168,6 +4220,17 @@ class Translator(Dtypes):
         if isinstance(s, ast.Assign):
             target = s.targets[0] if len(s.targets) == 1 else None
             if isinstance(target, ast.Tuple) and all(isinstance(x, ast.Name) for x in target.elts):
+                loaded = self.next_batch(s.value)
+                if loaded is not None:
+                    self.before += self.batch(loaded, [target], s.value)
+                    return None
+                split = self.random_split(s.value, len(target.elts))
+                if split is not None:
+                    for x, data in zip(target.elts, split):
+                        self.assign(x.id)
+                        del self.locals[x.id]
+                        self.data[x.id] = data
+                    return None
                 t = self.term(s.value)
                 p = self.permutation(s.value)
                 k = self.dtype(s.value)
@@ -4197,6 +4260,12 @@ class Translator(Dtypes):
                 self.assign(target.id)
                 del self.locals[target.id]
                 self.config_locals[target.id] = cfg
+                return None
+            data = self.dataset(s.value)
+            if data is not None:
+                self.assign(target.id)
+                del self.locals[target.id]
+                self.data[target.id] = data
                 return None
             inst = self.module_value(s.value, target.id)
             if inst is not None:
@@ -4454,6 +4523,7 @@ class Translator(Dtypes):
         self.lists.discard(name)
         self.permuted.pop(name, None)
         self.drawn.pop(name, None)
+        self.data.pop(name, None)
         self.value_locals.pop(name, None)
         self.after_loop.discard(name)
         self.one_branch.discard(name)
@@ -4653,6 +4723,8 @@ class Translator(Dtypes):
             self.before = outer
 
     def term_of(self, e: ast.expr) -> Json:
+        if hasattr(e, "missing"):
+            raise Mistake(e.missing, e)
         if isinstance(e, ast.Name):
             if self.is_none_setting(e):
                 raise FrontendError(f"`{e.id}` is None here", e)
@@ -4904,6 +4976,9 @@ class Translator(Dtypes):
                 e,
             )
         if self.is_builtin(f, "len") and len(args) == 1 and isinstance(args[0], ast.expr):
+            data = self.dataset(args[0])
+            if data is not None:
+                return self.data_length(data, e)
             written = isinstance(args[0], (ast.Tuple, ast.List, ast.Starred))
             if not written and self.list_local(args[0]) is None:
                 # the checker knows whether it's an array or a shape
@@ -4944,7 +5019,7 @@ class Translator(Dtypes):
         counted = training.counts_parameters(e) if self.is_builtin(f, "sum") else None
         if counted is not None:
             self.parameters("sum", counted)
-            return ir.Opaque(self.text(e), None, ir.Lit(0))
+            return ir.Opaque(self.text(e), None, ir.Scalar())
         if q in FROM_DATA and args and isinstance(args[0], (ast.List, ast.BinOp, ast.ListComp)):
             t = self.from_data(args, keywords, e)
             if t is not None:

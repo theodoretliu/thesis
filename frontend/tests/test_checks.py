@@ -5477,6 +5477,12 @@ class TopLevel(Checks):
             with self.subTest(constant, line=line):
                 self.rejects(f.format(constant=constant, line=line), "in f")
 
+    def test_counted_parameters(self):
+        """How many parameters a module has isn't known, and not 0."""
+        count = "net = Net(8, 3)\nn = sum(p.numel() for p in net.parameters())\n"
+        self.fails(count + "if n > 5:\n    net(torch.randn(4, 9))", "expected d = 8, got 9")
+        self.fails(count + "torch.zeros(n).view(0, 2)", "view")
+
     def test_reused_names(self):
         """A name that each iteration assigns first, and nothing reads later."""
         f = """
@@ -5499,3 +5505,142 @@ class TopLevel(Checks):
         ]:  # fmt: skip
             with self.subTest(body, after=after):
                 self.rejects(f.format(body=body, after=after), "in f")
+
+    ARGS = """
+            import argparse
+            parser = argparse.ArgumentParser()
+            parser.add_argument("-w", "--d-in", type=int, default=8)
+            parser.add_argument("--out", default="3", type=int)
+            parser.add_argument("--resume", default=None)
+            parser.add_argument("--big", action="store_true")
+            args = parser.parse_args()
+            net = Net(args.d_in, args.out)
+    """
+
+    def test_arguments(self):
+        def code(line, head=self.ARGS):
+            return head.rstrip() + "\n" + "".join(f"            {x}\n" for x in line.split("\n"))
+
+        for line in [
+            "net(torch.randn(4, 8)).view(4, 3)",
+            "print(args)\nnet(torch.randn(4, args.d_in))",
+            "if args.resume is not None:\n    print(torch.load(args.resume))\nnet(torch.randn(4, 8))",
+            "try:\n    print(args.other)\nexcept AttributeError:\n    pass",
+        ]:
+            with self.subTest(line):
+                r = self.report(code(line))
+                self.assertEqual(r.errors, [])
+                self.assertIn("checked with the default of each argument", str(r.notes))
+        for line, message in [
+            ("net(torch.randn(4, 9))", "expected d = 8, got 9"),
+            ("if args.big:\n    net(torch.randn(4, 9))", "expected d = 8, got 9"),
+            ("if not args.big:\n    net(torch.randn(4, 9))", "expected d = 8, got 9"),
+            ("if args.resume:\n    net(torch.randn(4, 9))", "expected d = 8, got 9"),
+            ("if args.resume is None:\n    net(torch.randn(4, 9))", "expected d = 8, got 9"),
+            ("print(args.outt)", "`args` has no argument `outt`"),
+        ]:
+            with self.subTest(line):
+                self.fails(code(line), message)
+        # what the default is, or which arguments there are, isn't known here
+        for old, new in [
+            ("args = parser.parse_args()", "args = parser.parse_args(['--d-in', '9'])"),
+            ("net = Net", "args.d_in = 9; net = Net"),
+            ("net = Net", "setattr(args, 'd_in', 9); net = Net"),
+            ("args = parser", "parser.set_defaults(d_in=9 if net else 9); args = parser"),
+            ("args = parser", "change(parser); args = parser"),
+            ("args = parser", "parser.add_argument(*names); args = parser"),
+        ]:
+            with self.subTest(new):
+                r = self.report(code("net(torch.randn(4, 9))", self.ARGS.replace(old, new)))
+                self.assertFalse([e for e in r.errors if "expected d" in e], r.errors)
+                self.assertFalse([e for e in r.errors if "no argument" in e], r.errors)
+
+    def test_main(self):
+        f = """
+            def main({params}):
+                x = torch.randn(4, {size})
+                net = Net(8, 3)
+                net(x)
+
+            if __name__ == "__main__":
+                {call}
+        """
+        for params, call in [
+            ("", "main()"),
+            ("k=8", "main()"),
+            ("k", "main(8)"),
+            ("k", "main(k=8)"),
+        ]:
+            with self.subTest(params, call=call):
+                size = "k" if params else "8"
+                self.runs(f.format(params=params, size=size, call=call))
+                self.fails(f.format(params=params, size=size + " + 1", call=call), "expected d = 8")
+        # its own names aren't the file's
+        self.fails(
+            """
+            def main():
+                net = Net(9, 3)
+                net(torch.randn(4, 8))
+
+            net = Net(8, 3)
+            net(torch.randn(4, 8))
+            main()
+        """,
+            "expected d = 9, got 8",
+        )
+
+    LOADER = """
+            from torch.utils.data import DataLoader, Subset, TensorDataset, random_split
+            net = Net(8, 3)
+            data = TensorDataset(torch.randn(100, 8), torch.randint(0, 3, (100,)))
+    """
+
+    def test_loaders(self):
+        def code(lines):
+            return (
+                self.LOADER.rstrip()
+                + "\n"
+                + "".join(f"            {x}\n" for x in lines.split("\n"))
+            )
+
+        for lines in [
+            "for x, y in DataLoader(data, batch_size=7):\n    loss = F.cross_entropy(net(x), y)",
+            "for x, y in DataLoader(data, batch_size=10):\n    net(x).view(10, 3)",
+            "for x, y in DataLoader(data):\n    net(x).view(1, 3)",
+            "for x, y in DataLoader(data, 7, drop_last=True):\n    net(x).view(7, 3)",
+            "for i, (x, y) in enumerate(DataLoader(data, 7)):\n    net(x).view(x.size(0), 3)",
+            "for batch in DataLoader(data, 7):\n    x, y = batch\n    F.cross_entropy(net(x), y)",
+            "for batch in DataLoader(data, 7):\n    F.cross_entropy(net(batch[0]), batch[1])",
+            "x, y = next(iter(DataLoader(data, 10)))\nassert x.shape == (10, 8)",
+            "a, b = random_split(data, [90, 10])\nassert len(a) == 90\nassert len(data) == 100",
+            "a, b = random_split(data, [0.9, 0.1])\nfor x, y in DataLoader(a, 5):\n    net(x)",
+            "for x, y in DataLoader(Subset(data, [1, 2]), 5):\n    net(x)",
+            "assert len(DataLoader(data, 7)) == 15\nassert len(DataLoader(data, 7, drop_last=True)) == 14",
+            "x = torch.randn(9, 8)\nfor row in DataLoader(x, 5):\n    net(row)",
+            # the dataset keeps the array that it was given
+            "a = torch.randn(9, 8)\nd = TensorDataset(a)\na = a.T\nfor (x,) in DataLoader(d, 5):\n    net(x)",
+        ]:  # fmt: skip
+            with self.subTest(lines):
+                self.runs(code(lines))
+        for lines, message in [
+            ("for x, y in DataLoader(data, 7):\n    net(x).view(7, 3)", "view"),
+            ("for x, y in DataLoader(data, 7):\n    net(x).view(x.size(0), 4)", "view"),
+            ("for y, x in DataLoader(data, 7):\n    net(x)", "Net.forward"),
+            ("for x, in DataLoader(data, 7):\n    net(x)", "each batch has 2 arrays, and 1"),
+            ("x, y = next(iter(DataLoader(data, 7)))\nnet(x.T)", "Net.forward"),
+            ("d = TensorDataset(torch.randn(9, 8), torch.randn(8))", "n = 9 = m = 8"),
+            ("a, b = random_split(data, [90, 11])", "sum_of_lengths = 101"),
+            ("a, b, c = random_split(data, [90, 10])", "gives 2 parts here, not 3"),
+            ("loader = DataLoader(data, batch_size=0)", "batch_size = 0 >= 1"),
+            ("loader = DataLoader(data, batchsize=4)", "unexpected keyword argument `batchsize`"),
+        ]:  # fmt: skip
+            with self.subTest(lines):
+                self.fails(code(lines), message)
+        # what these give isn't known
+        for line in [
+            "DataLoader(data, 7, collate_fn=f)", "DataLoader(images, 7)", "data",
+            "DataLoader(data, batch_size=None)",
+        ]:  # fmt: skip
+            with self.subTest(line):
+                r = self.report(code(f"for x, y in {line}:\n    net(x.T)"))
+                self.assertFalse([e for e in r.errors if "Net.forward" in e], r.errors)
