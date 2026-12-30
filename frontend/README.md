@@ -60,6 +60,7 @@ skipped with a note. Every parameter and the return type need annotations, excep
 | `float` | a 0-d array: a float broadcasts like one |
 | `Tensor`, `np.ndarray` with no shape | a parameter of any shape (not allowed as a return type) |
 | `tuple[A, B]` (return types only) | a tuple of those types |
+| `tuple[int, int]` in a parameter | that many ints. An annotation names one `{size[0]}` |
 | `None` (return types only) | the empty tuple |
 | `Optional[T]`, `T \| None` in a parameter | `None` or a `T`: checked once for each (see [Optional](#optional-parameters)) |
 | `Optional[T]`, `T \| None` in a return type | `None` or a `T`: a caller may unpack it or return it, but not use it otherwise |
@@ -115,7 +116,8 @@ Bodies may have `if`s, and loops over a `range` or an `nn.ModuleList`:
   x.split(s, dim=2)` its pieces: the stubs have an overload per rank and per number of pieces, so the
   unpacking checks that there are that many.
 - `return expr`, including `return a, b`. An item of a returned tuple may be `None` where the return
-  type's is `Optional`, as in `return logits, None`.
+  type's is `Optional`, as in `return logits, None`. Callers know what a returned int is, as arithmetic on the
+  parameters' ints and dims, if every `return` gives the same.
 - `if` on whether variables are `None` (`if mask is not None:`), which is known statically. See
   [Optional parameters](#optional-parameters). And `if` on a flag (`if not self.flash:`), which is
   checked once for each value. See [Flags](#flags).
@@ -288,7 +290,8 @@ dims first, and `self.w_1(x)` becomes `torch.nn.Linear.forward(d_model, d_ff, x)
   UNet(64, (1, 2))`. See [docs/42-structure.md](../docs/42-structure.md).
 - `__init__` may take a pair, `size: Tuple[int, int]`, whose ints can be anything: `self.size[0]` is a dim, and an
   annotation names it `{self.size[0]}`. It may take a class, `norm: Type[nn.Module] = nn.LayerNorm`, and decide what it
-  makes by comparing its floats with numbers. See [docs/44-swin-goal.md](../docs/44-swin-goal.md).
+  makes by comparing its floats with numbers. See [docs/44-swin-goal.md](../docs/44-swin-goal.md). The class may
+  also be `partial(nn.LayerNorm, eps=1e-6)`, for a parameter that's a `Callable[..., nn.Module]`.
 
 Elsewhere, modules can't be stored in locals yet, and an annotation can't name a module parameter's
 dims. Only direct subclasses of `nn.Module` are checked. See [docs/14-modules.md](../docs/14-modules.md),
@@ -496,7 +499,8 @@ random modules with torch's: the first for layers that depend on settings, the
 second for lists of different modules. Run them after changing `conditions.py`,
 `specialise.py` or `unroll.py`. `tests/fuzz_index.py` does the same for random
 indices and for what `dtypes.py` says, and is run with a Python that has torch.
-`tests/fuzz_asserts.py` looks for false alarms about calls that break an assert, and needs no torch.
+`tests/fuzz_asserts.py` looks for false alarms about calls that break an assert, and `tests/fuzz_returns.py` for wrong answers
+about the ints that functions return. They need no torch.
 
 `tests/fuzz_stubs.py` compares the stubs with torch on random calls. Run it after
 changing one (it needs torch, so `unittest` leaves it out):

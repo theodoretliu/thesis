@@ -26,6 +26,7 @@ CHECKER = ROOT / "checker/_build/default/bin/shapecheck.exe"
 RUN = "its signature has a run of dims that broadcasts, in a parameter"
 OVER = "a comprehension over a shape"
 BLOCK = "norm_layer=nn.LayerNorm,act_layer=nn.GELU"
+PARTIAL = "norm_layer=partial(torch.nn.LayerNorm,eps=1e-06),act_layer=nn.GELU"
 STAGE = (
     "depth=2,norm_layer=nn.LayerNorm,input_resolution=(7,7),window_size=7,"
     "downsample=PatchMerging"
@@ -61,6 +62,18 @@ UNCONFIRMED = {
         for rates in (
             "[0.1818181872367859,0.20000000298023224]",
             "[0.2869565188884735,0.30000001192092896]",
+        )
+    },
+    **{
+        ("sam", f"Block[{PARTIAL},{case}].__init__"): (
+            "it assumes int(dim * mlp_ratio) >= 0"
+        )
+        for case in (
+            "use_rel_pos=False,input_size=None,window_size=0",
+            "use_rel_pos=False,input_size=None,window_size!=0",
+            "use_rel_pos=True,input_size=None,window_size!=0",
+            "use_rel_pos=False,input_size=given",
+            "use_rel_pos=True,input_size=given",
         )
     },
     ("settings", "SwiGLU.__init__[scale!=None]"): (

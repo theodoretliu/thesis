@@ -147,6 +147,19 @@ partial def divP (p q : Poly) (fuel : Nat := 50) : Option Poly :=
       | none => none
     | _, _ => none
 
+/-- p and q without the factors that all their terms share, for a quotient of them. -/
+def reduced (p q : Poly) : Poly × Poly :=
+  match q with
+  | [] => (p, q)
+  | (k, m) :: _ =>
+    let all := p ++ q
+    let shared := m.foldl (init := ([] : List Dim)) fun s a =>
+      if all.all fun t => (divM t.2 (a :: s)).isSome then a :: s else s
+    let g : Int := all.foldl (fun g t => (Int.gcd g t.1 : Int)) 0
+    let g := if k < 0 then -g else g
+    let less (p : Poly) : Poly := p.map fun (k, m) => (k / g, (divM m shared).getD m)
+    if g = 0 then (p, q) else (less p, less q)
+
 /-- What x is, by one of the equations among the requires. -/
 def solveFor (E : List (Nat × Dim)) (x : Nat) (reqs : List Fact) : Option Dim :=
   reqs.findSome? fun
@@ -163,7 +176,9 @@ def solveFor (E : List (Nat × Dim)) (x : Nat) (reqs : List Fact) : Option Dim :
           let t := norm E (Poly.dim rest)
           match divP t q with
           | some r => some r.dim
-          | none => some (.bin .div t.dim q.dim)
+          | none =>
+            let (t, q) := reduced t q
+            some (.bin .div t.dim q.dim)
     | _ => none
 
 def call (fs : Array Callee) (f : Nat) (c : CS) (τs : List Ty) (hs : List Hint) :

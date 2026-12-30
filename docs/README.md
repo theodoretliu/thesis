@@ -79,6 +79,7 @@ methods check.
 | edits | A call that breaks what the function asserts is an error | done | [45-asserts-at-calls.md](45-asserts-at-calls.md) |
 | edits | So is one that breaks what the functions it calls assert | done | [46-asserts-through-calls.md](46-asserts-through-calls.md) |
 | harder tasks | Padding a size to a multiple of an int | done | [47-padding.md](47-padding.md) |
+| SAM | Check Segment Anything's image encoder: pairs as parameters, and what the ints that a function returns are | done, 19 of 19 | [48-sam-goal.md](48-sam-goal.md) |
 
 ## Scorecard after steps 0–9
 

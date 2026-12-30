@@ -365,6 +365,8 @@ structure Claim where
   inferred : List Constr
   /-- what its calls assert, which its own callers may rely on -/
   passes : List Constr
+  /-- the values of the ints in its return type, in order, where they're known -/
+  returns : List (Option Entry)
   /-- what the checker assumed of ints it doesn't model -/
   assumed : List String
   hints : List Json
@@ -377,6 +379,8 @@ def claims (j : Json) : R (List Claim) := do
              accepted := ← (← j.getObjVal? "ok").getBool?
              inferred := ← listOf constr (← j.getObjVal? "inferred")
              passes := ← listOf constr (← j.getObjVal? "passes")
+             returns := ← listOf (fun j => if j.isNull then pure none else some <$> entry j)
+               (← j.getObjVal? "returns")
              assumed := ← listOf str (← j.getObjVal? "assumed")
              hints := ← arr (← j.getObjVal? "steps") }
   listOf one (← j.getObjVal? "derivation")

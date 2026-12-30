@@ -4046,6 +4046,18 @@ class Unsound(Checks):
             def f(n: int) -> Float[Tensor, "k"]:
                 return torch.zeros(g(n))
         """)
+        # what g returns is known
+        self.assertIn("shape entry n - 5 may be negative", "\n".join(r.errors))
+
+        r = report("""
+            def g(n: int) -> int:
+                for _ in range(n):
+                    n = n - 5
+                return n
+
+            def f(n: int) -> Float[Tensor, "k"]:
+                return torch.zeros(g(n))
+        """)
         self.assertEqual(r.errors, [])
         self.assertIn("f assumes g(n) >= 0, which the checker can't know", "\n".join(r.notes))
 
@@ -4308,4 +4320,229 @@ class Unsound(Checks):
                 return reduce(x, "n m -> n", "max")
             """,
             {"f": ["m >= 1"]},
+        )
+
+
+class Returned(Checks):
+    """What Segment Anything's image encoder needs: pairs of ints as parameters, ints
+    that a function returns, and settings that are tested twice."""
+
+    def test_a_pair_as_a_parameter(self):
+        src = """
+            def f(x: Float[Tensor, "{size[0]} {size[1]} c"], size: Tuple[int, int]) -> Float[Tensor, "{size[1]}*{size[0]} c"]:
+                h, w = size
+                return x.reshape(h * size[-1], x.shape[2])
+
+            def g(x: Float[Tensor, "h w c"], other: Tuple[int, int] = (3, 4)) -> Float[Tensor, "w*h c"]:
+                size = x.shape[:2]
+                return f(x, (x.shape[0], x.shape[1])) + f(x, size=size)
+        """
+        self.accepts(src)
+        for old, new, message in [
+            ("h * size[-1]", "h * size[0]", "prod(A)"),
+            ("(x.shape[0], x.shape[1])", "(x.shape[1], x.shape[0])", "expected"),
+            ("(x.shape[0], x.shape[1])", "x.shape", "into 2 names"),
+            ("(x.shape[0], x.shape[1])", "(3, 4, 5)", "takes a tuple of 2 ints, not of 3"),
+            ("(x.shape[0], x.shape[1])", "7", "takes a tuple of 2 ints"),
+            ("size=size", "size=other", "expected"),
+        ]:
+            with self.subTest(new):
+                self.assertIn(old, src)
+                self.rejects(
+                    src.replace(old, new), "in g" if old not in "h * size[-1]" else "in f", message
+                )
+
+    def test_a_pair_is_replaced(self):
+        """{size[0]} is of the argument, whatever the body does with the name."""
+        src = """
+            def f(size: Tuple[int, int]) -> Float[Tensor, "{size[0]} {size[1]}"]:
+                assert size[0] >= 0 and size[1] >= 0
+                x = torch.zeros(size[0], size[1])
+                size = (size[1], size[0])
+                return x
+        """
+        self.accepts(src)
+        self.rejects(src.replace("return x", "return torch.zeros(size[0], size[1])"), "in f")
+
+    def test_returned_ints(self):
+        src = """
+            def up(n: int, k: int) -> int:
+                assert k > 0
+                return n + -n % k
+
+            def both(n: int, k: int) -> Tuple[int, int]:
+                m = up(n, k)
+                return m, m // k
+
+            def f(n: int, k: int) -> Float[Tensor, "k (n+k-1)//k"]:
+                assert n >= 0 and k > 0
+                m, parts = both(n, k)
+                return torch.zeros(m).view(k, parts)
+        """
+        self.accepts(src)
+        self.rejects(src.replace("return m, m // k", "return m, n // k"), "in f")
+        self.rejects(src.replace("n + -n % k", "n + n % k"), "in f")
+
+    def test_only_what_every_return_gives(self):
+        src = """
+            def g(n: int, go: bool) -> int:
+                if go:
+                    return n + 1
+                return 1 + n
+
+            def f(n: int, go: bool) -> Float[Tensor, "n+1"]:
+                assert n >= 0
+                return torch.zeros(g(n, go))
+        """
+        self.accepts(src)
+        self.rejects(src.replace("return 1 + n", "return 2 + n"), "in f", "got g(n, go)")
+        # a name that's assigned again isn't the argument any more
+        self.rejects(src.replace("if go:", "n = n * 2\n                if go:"), "in f")
+
+    def test_ints_of_a_recursive_function(self):
+        self.rejects(
+            """
+            def g(n: int) -> int:
+                if n > 3:
+                    return g(n - 1)
+                return n
+
+            def f(n: int) -> Float[Tensor, "n"]:
+                assert n >= 0
+                return torch.zeros(g(n))
+            """,
+            "in f",
+        )
+
+    TWICE = """
+        class A(nn.Module):
+            def __init__(self, d: int, n: int):
+                super().__init__()
+                self.n = n
+                self.proj = nn.Linear(d, d)
+
+            def forward(self, x: Float[Tensor, "b t d"]) -> Float[Tensor, "b t d"]:
+                if self.n > 0:
+                    b, t, d = x.shape
+                    x = x.reshape(b * t, d)
+                x = self.proj(x)
+                if self.n > 0:
+                    x = x.reshape(b, t, d)
+                return x
+    """
+
+    def test_a_setting_tested_twice(self):
+        self.accepts(self.TWICE, {"A.__init__": ["d >= 0"]})
+        first, rest = self.TWICE.split("x = self.proj(x)")
+        # b may not have a value, or isn't what's given back
+        self.rejects(first + "x = self.proj(x)" + rest.replace("self.n > 0", "self.n > 1"), "in A")
+        self.rejects(first + "x = self.proj(x)" + rest.replace("self.n > 0", "self.n <= 0"), "in A")
+        self.rejects(first + "x = self.proj(x)" + rest.replace("(b, t, d)", "(t, b, d)"), "in A")
+
+    def test_a_partial_of_a_class(self):
+        src = """
+            from functools import partial
+
+            class A(nn.Module):
+                def __init__(self, d: int, norm: Callable[..., nn.Module] = nn.LayerNorm):
+                    super().__init__()
+                    self.norm = norm(d)
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    return self.norm(x)
+
+            class B(nn.Module):
+                def __init__(self, d: int):
+                    super().__init__()
+                    self.a = A(d + 1, partial(nn.LayerNorm, eps=1e-6))
+
+                def forward(self, x: Float[Tensor, "b d+1"]) -> Float[Tensor, "b d+1"]:
+                    return self.a(x)
+
+            def make(d: int) -> A:
+                return A(d, norm=partial(nn.GroupNorm, 2))
+        """
+        # a setting that isn't given by its name isn't supported
+        self.rejects(src, "in make")
+        src = src[: src.index("            def make")]
+        r = report(src)
+        self.assertEqual(r.errors, [])
+        self.assertEqual(
+            r.inferred,
+            {
+                "A[norm=partial(nn.LayerNorm,eps=1e-06)].__init__": ["d >= 0"],
+                "B.__init__": ["d >= 0"],
+            },
+        )
+        self.rejects(src.replace('"b d+1"]:', '"b d"]:'), "in B.forward")
+        self.rejects(src.replace("eps=1e-6", "epsilon=1e-6"), "epsilon")
+
+    def test_a_pair_or_none(self):
+        src = """
+            class A(nn.Module):
+                def __init__(self, d: int, size: Optional[Tuple[int, int]] = None):
+                    super().__init__()
+                    assert d >= 0
+                    self.pos = None
+                    if size is not None:
+                        assert size[0] >= 0 and size[1] >= 0
+                        self.pos = nn.Parameter(torch.zeros(size[0] * size[1], d))
+
+                def forward(self, x: Float[Tensor, "b d"]) -> Float[Tensor, "b d"]:
+                    return x
+
+            class B(nn.Module):
+                def __init__(self, n: int):
+                    super().__init__()
+                    self.a = A(8, (4, 4) if n > 2 else (7, 7))
+                    self.b = A(8, size=(n * n, 2) if n > 2 else (7, 7))
+                    self.c = A(8)
+                    self.e = A(8, size=None)
+
+                def forward(self, x: Float[Tensor, "b 8"]) -> Float[Tensor, "b 8"]:
+                    return self.e(self.c(self.b(self.a(x))))
+        """
+        self.accepts(src)
+        # only one of the two makes an array
+        self.rejects(src.replace("(4, 4) if", "None if"), "`n > 2` decides what")
+        self.rejects(src.replace("(4, 4) if", "(4, 4, 4) if"), "in B")
+
+    def test_unbind(self):
+        self.accepts("""
+            def f(x: Float[Tensor, "3 b n"]) -> Float[Tensor, "b n"]:
+                q, k, v = x.unbind(0)
+                return q + k * v
+        """)
+        self.rejects(
+            """
+            def f(x: Float[Tensor, "m b n"]) -> Float[Tensor, "b n"]:
+                q, k, v = x.unbind(0)
+                return q + k * v
+            """,
+            "in f",
+        )
+
+    def test_interpolate_a_line(self):
+        src = """
+            def f(x: Float[Tensor, "b c l"], n: int) -> Float[Tensor, "b c n"]:
+                assert x.shape[1] > 0 and x.shape[2] > 0 and n > 0
+                return F.interpolate(x, size=n, mode="linear")
+        """
+        self.accepts(src)
+        self.rejects(src.replace('mode="linear"', 'mode="bilinear"'), "in f")
+
+    def test_the_larger_of_two_floats(self):
+        """It isn't an int, even if one of them is."""
+        src = """
+            def f(x: Float[Tensor, "n"], a: int, b: int) -> Float[Tensor, "n"]:
+                return x * max(a / b, 1.0) + min(a, 2.5)
+        """
+        self.accepts(src)
+        self.rejects(
+            """
+            def f(n: int) -> Float[Tensor, "n"]:
+                assert n >= 1
+                return torch.zeros(max(n, 1.0))
+            """,
+            "expected an int in a shape",
         )

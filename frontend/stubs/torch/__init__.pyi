@@ -249,6 +249,17 @@ class Tensor:
     def chunk(self: Shaped[Tensor, "*A"], chunks: Literal[4], dim: int = 0) -> tuple[Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"], Shaped[Tensor, "*setat(A,dim,A[dim]//4)"]]:
         assert 4 * (A[dim] // 4) == A[dim]
 
+    # x.unbind(dim) is x[0], x[1], ... along dim, as many as there are
+    @overload
+    def unbind(self: Shaped[Tensor, "*A"], dim: int = 0) -> tuple[Shaped[Tensor, "*drop(A,dim)"], Shaped[Tensor, "*drop(A,dim)"]]:
+        assert A[dim] == 2
+    @overload
+    def unbind(self: Shaped[Tensor, "*A"], dim: int = 0) -> tuple[Shaped[Tensor, "*drop(A,dim)"], Shaped[Tensor, "*drop(A,dim)"], Shaped[Tensor, "*drop(A,dim)"]]:
+        assert A[dim] == 3
+    @overload
+    def unbind(self: Shaped[Tensor, "*A"], dim: int = 0) -> tuple[Shaped[Tensor, "*drop(A,dim)"], Shaped[Tensor, "*drop(A,dim)"], Shaped[Tensor, "*drop(A,dim)"], Shaped[Tensor, "*drop(A,dim)"]]:
+        assert A[dim] == 4
+
     # ---- masking: the mask broadcasts to self ----
     def masked_fill(self: Shaped[Tensor, "*A"], mask: Shaped[Tensor, "*#A"], value: float) -> Shaped[Tensor, "*A"]: ...
 

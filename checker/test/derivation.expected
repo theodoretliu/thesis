@@ -9,6 +9,7 @@
       "ok": true,
       "inferred": [],
       "passes": [],
+      "returns": [],
       "assumed": [],
       "steps": [
         [
@@ -25,6 +26,7 @@
       "ok": true,
       "inferred": [],
       "passes": [],
+      "returns": [],
       "assumed": [],
       "steps": [
         [ "over", 1 ],

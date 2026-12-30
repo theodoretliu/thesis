@@ -172,6 +172,12 @@ def interpolate(input: Shaped[Tensor, "b c h w"], size: int | tuple[int, int], *
 def interpolate(input: Shaped[Tensor, "b c h w"], *, scale_factor: int | float, mode: Literal["nearest", "nearest-exact", "bilinear", "bicubic", "area"] = "nearest") -> Shaped[Tensor, "b c h*scale_factor w*scale_factor"]:
     assert c >= 1 and h >= 1 and w >= 1 and scale_factor >= 1
 @overload
+def interpolate(input: Shaped[Tensor, "b c l"], size: int, *, mode: Literal["linear"]) -> Shaped[Tensor, "b c size"]:
+    assert b >= 0 and c >= 1 and l >= 1 and size >= 1
+@overload
+def interpolate(input: Shaped[Tensor, "b c l"], *, scale_factor: int | float, mode: Literal["linear"]) -> Shaped[Tensor, "b c l*scale_factor"]:
+    assert c >= 1 and l >= 1 and scale_factor >= 1
+@overload
 def adaptive_avg_pool2d(input: Shaped[Tensor, "b c h w"], output_size: int | tuple[int, int]) -> Shaped[Tensor, "b c output_size_h output_size_w"]:
     assert c >= 1 and h >= 1 and w >= 1 and output_size_h >= 0 and output_size_w >= 0
 @overload

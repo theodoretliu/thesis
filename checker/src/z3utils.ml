@@ -4,12 +4,28 @@ let ctx = Z3.mk_context []
    goals fail instead of hanging *)
 let timeout_ms = 2000
 
-let solver =
-  let s = Z3.Solver.mk_simple_solver ctx in
+(* how long to try before looking for a counterexample *)
+let quick_ms = 150
+let solver = Z3.Solver.mk_simple_solver ctx
+
+let set_timeout (ms : int) : unit =
   let p = Z3.Params.mk_params ctx in
-  Z3.Params.add_int p (Z3.Symbol.mk_string ctx "timeout") timeout_ms;
-  Z3.Solver.set_parameters s p;
-  s
+  Z3.Params.add_int p (Z3.Symbol.mk_string ctx "timeout") ms;
+  Z3.Solver.set_parameters solver p
+
+let most_ms = ref 0
+
+(* give each question at most so long *)
+let limit (ms : int) : unit =
+  most_ms := ms;
+  set_timeout ms
+
+let () = limit timeout_ms
+
+(* f, with each of its questions getting at most so long *)
+let within (ms : int) (f : unit -> 'a) : 'a =
+  set_timeout (min ms !most_ms);
+  Fun.protect ~finally:(fun () -> set_timeout !most_ms) f
 
 (* whether the assertions, and es, can all hold. Z3 may raise when the time is
    up, instead of answering that it's unknown *)
@@ -93,49 +109,9 @@ let model : unit -> Z3.Model.model option =
         latest := Some (!state, m);
         m
 
-let prove : Z3.Expr.expr -> bool =
-  remember (fun f ->
-      (* a counterexample at hand is quicker than asking for one *)
-      let refuted =
-        match Option.bind (model ()) (fun m -> Z3.Model.eval m f true) with
-        | Some v -> Z3.Boolean.is_false v
-        | None -> false
-      in
-      (not refuted)
-      && check [ Z3.Boolean.mk_not ctx f ] = Z3.Solver.UNSATISFIABLE)
-
-let mk_int_var i =
-  let var_name = mk_string () in
-  let int_num = mk_int_numeral i in
-  let var_expr = mk_int var_name in
-  let equality = Z3.Boolean.mk_eq ctx int_num var_expr in
-  add [ equality ];
-  var_name
-
-let prove_int_eq i1 i2 = prove (Z3.Boolean.mk_eq ctx i1 i2)
-let add_int (xs : string list) = Z3.Arithmetic.mk_add ctx (List.map mk_int xs)
-let mul_int (xs : string list) = Z3.Arithmetic.mk_mul ctx (List.map mk_int xs)
-
-(* dimensions are natural numbers *)
-let assume_dim (name : string) =
-  add [ Z3.Arithmetic.mk_ge ctx (mk_int name) (mk_int_numeral 0) ]
-
-(* user-facing names of dimensions, e.g. d for a parameter's dim *)
-let dim_labels : (string, string) Hashtbl.t = Hashtbl.create 16
-
-let fresh_dim ?(label = "") () =
-  let name = mk_string () in
-  assume_dim name;
-  if label <> "" then Hashtbl.replace dim_labels name label;
-  name
-
 (* what the dims and ints computed from others were defined as. names are
    never reused, so a definition holds wherever its name is in scope *)
 let definitions : (string, Z3.Expr.expr) Hashtbl.t = Hashtbl.create 16
-
-let define (name : string) (e : Z3.Expr.expr) : unit =
-  Hashtbl.replace definitions name e;
-  add [ Z3.Boolean.mk_eq ctx (mk_int name) e ]
 
 (* e over dims and ints that weren't computed from others, in Z3's normal form:
    what's computed the same way from the same dims is written the same way *)
@@ -161,6 +137,110 @@ let written_out (e : Z3.Expr.expr) : Z3.Expr.expr =
   in
   Z3.Expr.simplify (defined e) None
 
+(* written_out, and multiplied out, so that terms that cancel are gone *)
+let multiplied_out : Z3.Expr.expr -> Z3.Expr.expr =
+  let p = Z3.Params.mk_params ctx in
+  Z3.Params.add_bool p (Z3.Symbol.mk_string ctx "som") true;
+  fun e -> Z3.Expr.simplify (written_out e) (Some p)
+
+(* the unknowns that a term is about, seeing through definitions *)
+let unknowns (e : Z3.Expr.expr) : Z3.Expr.expr list =
+  let seen = Hashtbl.create 16 in
+  let rec go acc e =
+    let id = Z3.AST.get_id (Z3.Expr.ast_of_expr e) in
+    if Hashtbl.mem seen id then acc
+    else (
+      Hashtbl.add seen id ();
+      if not (Z3.Expr.is_const e) then
+        List.fold_left go acc (Z3.Expr.get_args e)
+      else if Z3.Arithmetic.is_int_numeral e || not (Z3.Arithmetic.is_int e)
+      then acc
+      else
+        match Hashtbl.find_opt definitions (Z3.Expr.to_string e) with
+        | Some e' -> go acc e'
+        | None -> e :: acc)
+  in
+  List.rev (go [] e)
+
+(* whether f is false for some small sizes. the solver can take long to find
+   any if f is about products and quotients, and with numbers it's quick *)
+let refuted_by_numbers (f : Z3.Expr.expr) : bool =
+  let xs = unknowns f in
+  let r = Random.State.make [| 7 |] in
+  let sizes = [| 1; 2; 2; 3; 4; 5; 6; 8 |] in
+  let numbers () =
+    List.map
+      (fun x ->
+        Z3.Boolean.mk_eq ctx x
+          (mk_int_numeral sizes.(Random.State.int r (Array.length sizes))))
+      xs
+  in
+  let rec go n =
+    n > 0
+    && (check (Z3.Boolean.mk_not ctx f :: numbers ()) = Z3.Solver.SATISFIABLE
+       || go (n - 1))
+  in
+  go 12
+
+let prove : Z3.Expr.expr -> bool =
+  remember (fun f ->
+      (* a counterexample at hand is quicker than asking for one *)
+      let refuted =
+        match Option.bind (model ()) (fun m -> Z3.Model.eval m f true) with
+        | Some v -> Z3.Boolean.is_false v
+        | None -> false
+      in
+      (not refuted)
+      &&
+      (* most questions are quick. a hard one may be false *)
+      match within quick_ms (fun () -> check [ Z3.Boolean.mk_not ctx f ]) with
+      | Z3.Solver.UNSATISFIABLE -> true
+      | Z3.Solver.SATISFIABLE -> false
+      | Z3.Solver.UNKNOWN ->
+          (not (within quick_ms (fun () -> refuted_by_numbers f)))
+          && check [ Z3.Boolean.mk_not ctx f ] = Z3.Solver.UNSATISFIABLE)
+
+let mk_int_var i =
+  let var_name = mk_string () in
+  let int_num = mk_int_numeral i in
+  let var_expr = mk_int var_name in
+  let equality = Z3.Boolean.mk_eq ctx int_num var_expr in
+  add [ equality ];
+  var_name
+
+let prove_int_eq i1 i2 = prove (Z3.Boolean.mk_eq ctx i1 i2)
+let add_int (xs : string list) = Z3.Arithmetic.mk_add ctx (List.map mk_int xs)
+let mul_int (xs : string list) = Z3.Arithmetic.mk_mul ctx (List.map mk_int xs)
+
+(* dimensions are natural numbers *)
+let assume_dim (name : string) =
+  add [ Z3.Arithmetic.mk_ge ctx (mk_int name) (mk_int_numeral 0) ]
+
+(* user-facing names of dimensions, e.g. d for a parameter's dim *)
+let dim_labels : (string, string Lazy.t) Hashtbl.t = Hashtbl.create 16
+
+(* name a dim for messages. every computed one gets a name, few are ever shown,
+   and it can take the solver long to find that one is a number *)
+let label_dim (name : string) (label : string Lazy.t) : unit =
+  Hashtbl.replace dim_labels name label
+
+let dim_label (name : string) : string option =
+  Option.bind (Hashtbl.find_opt dim_labels name) (fun label ->
+      match Lazy.force label with
+      | l -> Some l
+      (* two that are named after each other *)
+      | exception CamlinternalLazy.Undefined -> None)
+
+let fresh_dim ?(label = "") () =
+  let name = mk_string () in
+  assume_dim name;
+  if label <> "" then label_dim name (lazy label);
+  name
+
+let define (name : string) (e : Z3.Expr.expr) : unit =
+  Hashtbl.replace definitions name e;
+  add [ Z3.Boolean.mk_eq ctx (mk_int name) e ]
+
 (* what a dim that was made before, like the one for a -1, turns out to be; and
    forget that, if it was in an attempt that failed *)
 let define_dim (name : string) (e : Z3.Expr.expr) : unit =
@@ -175,12 +255,11 @@ let undefine_dim (name : string) : unit =
 let add_to_solver (e : Z3.Expr.expr) =
   (* a copy of a labeled dimension keeps its label *)
   let label =
-    if Z3.Expr.is_const e then
-      Option.value ~default:""
-        (Hashtbl.find_opt dim_labels (Z3.Expr.to_string e))
-    else ""
+    if Z3.Expr.is_const e then Hashtbl.find_opt dim_labels (Z3.Expr.to_string e)
+    else None
   in
-  let new_var_name = fresh_dim ~label () in
+  let new_var_name = fresh_dim () in
+  Option.iter (label_dim new_var_name) label;
   define new_var_name e;
   new_var_name
 

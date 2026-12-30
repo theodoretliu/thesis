@@ -49,10 +49,20 @@ WALKS = {"modules", "named_modules", "children", "parameters", "named_parameters
 
 @dataclass
 class ClassValue:
-    """A module class."""
+    """A module class, or a functools.partial of one, with keywords."""
 
     expr: ast.expr  # as written, e.g. nn.BatchNorm2d
     name: str  # what tells it from others
+    partial_of: ClassValue | None = None
+
+    def call(self, e: ast.Call) -> tuple[ClassValue, ast.Call]:
+        """The class that calling this as in e makes a module of, and that call."""
+        if self.partial_of is None:
+            return self, e
+        given = {k.arg for k in e.keywords}
+        keywords = [k for k in self.expr.keywords if k.arg not in given]
+        inner = at(ast.Call(self.partial_of.expr, e.args, keywords + e.keywords), e)
+        return self.partial_of.call(inner)
 
 
 @dataclass
@@ -368,6 +378,11 @@ class Specialiser:
                 kind = "class" if known else "plain"
             elif base == "Callable":
                 kind = "function"
+                elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else []
+                if len(elts) == 2 and isinstance(elts[0], ast.Constant):
+                    # Callable[..., nn.Module] is a class, or a partial of one
+                    if elts[0].value is Ellipsis and self.t.qualname(elts[1]) == MODULE:
+                        kind = "class"
             elif base in CONTAINERS:
                 elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
                 name = last_name(elts[0])
@@ -376,7 +391,7 @@ class Specialiser:
                 )
                 if name in ("int", "bool") and more:
                     kind = name + "s"
-                elif not optional and base in ("Tuple", "tuple"):
+                elif base in ("Tuple", "tuple"):
                     if all(last_name(x) == "int" for x in elts):
                         kind, length = "ints", len(elts)
         return Param(arg, default, kind, optional, options, length)
@@ -401,6 +416,13 @@ class Specialiser:
         q = self.t.qualname(e)
         if q is not None and q in self.t.stubs.classes:
             return ClassValue(e, ast.unparse(e))
+        if isinstance(e, ast.Call) and self.t.qualname(e.func) == "functools.partial":
+            # partial(nn.LayerNorm, eps=1e-6), of settings written out
+            of = self.class_value(e.args[0]) if len(e.args) == 1 else None
+            if of is not None and all(
+                k.arg is not None and number_of(k.value) is not None for k in e.keywords
+            ):
+                return ClassValue(e, re.sub(r"\s+", "", ast.unparse(e)), of)
         return None
 
     def option_class(self, name: str) -> ClassValue:
@@ -1008,6 +1030,14 @@ class Evaluator:
             body, orelse = self.eval(e.body), self.eval(e.orelse)
             if isinstance(body, ClassValue) or isinstance(orelse, ClassValue):
                 return body if self.decided(test, e) else orelse
+            if isinstance(body, ast.Tuple) or isinstance(orelse, ast.Tuple):
+                # Optional[Tuple[int, int]]: None or a pair, or one of two pairs
+                if any(isinstance(v, ast.expr) and is_none(v) for v in (body, orelse)):
+                    return body if self.decided(test, e) else orelse
+                both = [v.elts if isinstance(v, ast.Tuple) else [] for v in (body, orelse)]
+                if len(both[0]) == len(both[1]):
+                    items = [at(ast.IfExp(test, a, b), e) for a, b in zip(*both)]
+                    return at(ast.Tuple(items, ast.Load()), e)
             return at(ast.IfExp(test, expr_of(body, e), expr_of(orelse, e)), e)
         if isinstance(e, ast.ListComp):
             return self.eval_comprehension(e)
@@ -1110,7 +1140,7 @@ class Evaluator:
 
     def is_none(self, e: ast.expr) -> bool:
         """Whether a value is None."""
-        if isinstance(e, (ast.Constant, ast.BinOp, ast.UnaryOp, ast.Compare)):
+        if isinstance(e, (ast.Constant, ast.BinOp, ast.UnaryOp, ast.Compare, ast.Tuple)):
             return is_none(e)
         if isinstance(e, ast.Call) and not isinstance(e.func, ast.Attribute):
             if ast.unparse(e.func) in ("int", "min", "max", "len", "range", "(Sequential)"):
@@ -1226,9 +1256,14 @@ class Evaluator:
     def eval_call(self, e: ast.Call) -> Value:
         if any(k.arg is None for k in e.keywords):
             raise FrontendError("`**` in calls isn't supported", e)
+        whole = self.sp.class_value(e)
+        if whole is not None:
+            return whole  # a partial
         f = self.eval(e.func)
         if isinstance(f, MethodValue):
             return self.method(e, f.fn)
+        if isinstance(f, ClassValue):
+            f, e = f.call(e)
         if isinstance(f, ClassValue) and f.name in self.sp.generics:
             g = self.sp.generics[f.name]
             env = self.sp.arguments(g, e, self.eval)
@@ -1552,7 +1587,9 @@ class Run(Evaluator):
         p = next((p for p in self.g.params if p.arg.arg == name), None)
         v = self.env[name]
         if p is None or not (
-            isinstance(v, (ListParam, FunctionParam)) or (isinstance(v, ast.Name) and v.id == name)
+            isinstance(v, (ListParam, FunctionParam))
+            or (isinstance(v, ast.Name) and v.id == name)
+            or (p.length is not None and p.optional and name not in self.fixed)
         ):
             return v
         if p.kind == "class" and not p.options:

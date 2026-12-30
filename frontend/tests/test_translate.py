@@ -114,7 +114,8 @@ class Signatures(unittest.TestCase):
                 'def f(x: Float[Tensor, "n"]) -> Float[Tensor, "#m"]: return x',
                 "needs `m` to be bound by a parameter",
             ),
-            ("def f(x: tuple[int, int]) -> int: return 0", "only supported as return types"),
+            ("def f(x: tuple[int, float]) -> int: return 0", "tuple can only be of ints"),
+            ("def f(x: tuple[int, int] = (1,)) -> int: return 0", "must be a tuple of 2 ints"),
             ("def f(x: int) -> tuple[int, ...]: return 0", "only fixed-length tuples"),
         ]:
             with self.subTest(src):

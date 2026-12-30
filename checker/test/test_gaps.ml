@@ -795,11 +795,6 @@ let () =
    be right for every number: random arithmetic on a, b, n and m, evaluated *)
 let () =
   (* the solver can give up quickly: what it doesn't know isn't rewritten *)
-  let limit ms =
-    let p = Z3.Params.mk_params ctx in
-    Z3.Params.add_int p (Z3.Symbol.mk_string ctx "timeout") ms;
-    Z3.Solver.set_parameters solver p
-  in
   let names = [ "a"; "b"; "n"; "m" ] in
   let vars = List.map (fun x -> (x, mk_string ())) names in
   List.iter
@@ -888,3 +883,33 @@ let () =
         modulo (Sub (Id "n", modulo (Id "a") (Id "n"))) (Id "n") );
       ("a rounded up less a", Sub (Mul (ceil, Id "n"), Id "a"));
     ]
+
+(* a hard question is tried with numbers. that a size is n where the assertions
+   say so has no counterexample, and without them it has *)
+let () =
+  scoped (fun () ->
+      let dim () = mk_int (fresh_dim ()) in
+      let b, h, w, n = (dim (), dim (), dim (), dim ()) in
+      let mul = Z3.Arithmetic.mk_mul ctx and div = Z3.Arithmetic.mk_div ctx in
+      let one = mk_int_numeral 1 in
+      let up x =
+        div
+          (Z3.Arithmetic.mk_add ctx [ x; Z3.Arithmetic.mk_sub ctx [ n; one ] ])
+          n
+      in
+      let windows = mk_int (add_to_solver (mul [ b; up h; up w ])) in
+      let back = div windows (mul [ div h n; div w n ]) in
+      let same = Z3.Boolean.mk_eq ctx back b in
+      add [ Z3.Arithmetic.mk_gt ctx n (mk_int_numeral 0) ];
+      expect "windows of a padded image aren't as many" (fun () ->
+          refuted_by_numbers same && not (prove same));
+      List.iter
+        (fun x ->
+          add
+            [
+              Z3.Boolean.mk_eq ctx (mul [ n; div x n ]) x;
+              Z3.Arithmetic.mk_ge ctx x n;
+            ])
+        [ h; w ];
+      expect "but they are if nothing is padded" (fun () ->
+          not (refuted_by_numbers same)))

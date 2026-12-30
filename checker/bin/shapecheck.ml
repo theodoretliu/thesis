@@ -17,6 +17,7 @@ type result = {
   error : string option;
   inferred : constr list;
   passes : constr list;
+  returns : entry option list;
   assumed : constr list;
 }
 
@@ -54,12 +55,14 @@ let string_of_inferred = function
 let max_rounds = 20
 
 (* what the rounds have found so far, by group: the requires that bodies infer,
-   and what their calls assert. a fact that a round no longer finds is lost,
-   for good, so that the rounds end *)
+   what their calls assert, and the values of the ints they return. a fact that
+   a round no longer finds is lost, for good, so that the rounds end *)
 type found = {
   requires : (string * constr list) list;
   passes : (string * constr list) list;
+  returns : (string * entry option list) list;
   lost : (string * constr) list;
+  unknown : (string * int) list; (* the ints whose values were lost *)
 }
 
 (* a constructor's requires, over a method's parameters: ints pairs the
@@ -106,6 +109,7 @@ let check_all ({ env; items } : Ir_json.program) : result list =
                 error = Some ("in stub " ^ name ^ ": " ^ m);
                 inferred = [];
                 passes = [];
+                returns = [];
                 assumed = [];
               })
       env
@@ -130,6 +134,7 @@ let check_all ({ env; items } : Ir_json.program) : result list =
           fd.sg with
           inferred = fd.sg.inferred @ of_group found.requires fd.name;
           passes = of_group found.passes fd.name;
+          ret = with_values fd.sg.ret (of_group found.returns fd.name);
         };
     }
   in
@@ -226,11 +231,11 @@ let check_all ({ env; items } : Ir_json.program) : result list =
                    (if not checked then
                       in_fn (fun () ->
                           check_signature fd.sg;
-                          ([], []))
+                          ([], [], []))
                     else if infer then fun () -> infer_facts env fd
                     else fun () ->
                       check_fundef env fd;
-                      ([], [])) ))
+                      ([], [], [])) ))
       fds
   in
   let is_checked =
@@ -250,7 +255,7 @@ let check_all ({ env; items } : Ir_json.program) : result list =
         let g = group_of name in
         let cs =
           match r with
-          | Ok (_, cs) ->
+          | Ok (_, cs, _) ->
               List.filter (fun c -> not (List.mem (g, c) found.lost)) cs
           | Error _ -> []
         in
@@ -263,6 +268,34 @@ let check_all ({ env; items } : Ir_json.program) : result list =
     List.filter (fun (_, cs) -> cs <> []) (List.fold_left add [] results)
     |> List.sort compare
   in
+  (* the ints that every case of a group returns the same values for *)
+  let returns_of found results =
+    let add l (name, r) =
+      if not (is_checked name) then l
+      else
+        let g = group_of name in
+        let values =
+          match r with
+          | Ok (_, _, vs) ->
+              List.mapi
+                (fun i v -> if List.mem (g, i) found.unknown then None else v)
+                vs
+          | Error _ -> []
+        in
+        match List.assoc_opt g l with
+        | None -> (g, values) :: l
+        | Some known ->
+            let both =
+              if List.compare_lengths known values <> 0 then []
+              else List.map2 (fun a b -> if a = b then a else None) known values
+            in
+            (g, both) :: List.remove_assoc g l
+    in
+    List.filter
+      (fun (_, vs) -> List.exists Option.is_some vs)
+      (List.fold_left add [] results)
+    |> List.sort compare
+  in
   (* what calls assert is settled first: a body needn't require of its callers
      what its own calls check. passing is off if that takes too many rounds *)
   let rec rounds ?(passing = true) ~only found n =
@@ -270,7 +303,7 @@ let check_all ({ env; items } : Ir_json.program) : result list =
     let fresh =
       List.filter_map
         (function
-          | name, Ok (cs, _) -> (
+          | name, Ok (cs, _, _) -> (
               match List.filter (fun c -> not (is_assumption c)) cs with
               | [] -> None
               | cs -> Some (group_of name, cs))
@@ -278,7 +311,8 @@ let check_all ({ env; items } : Ir_json.program) : result list =
         results
     in
     let passes = if passing then passes_of found results else [] in
-    if passes <> found.passes then
+    let returns = if passing then returns_of found results else [] in
+    if passes <> found.passes || returns <> found.returns then
       let now g = Option.value ~default:[] (List.assoc_opt g passes) in
       let lost =
         List.concat_map
@@ -288,9 +322,27 @@ let check_all ({ env; items } : Ir_json.program) : result list =
               cs)
           found.passes
       in
+      let unknown =
+        List.concat_map
+          (fun (g, vs) ->
+            let now = Option.value ~default:[] (List.assoc_opt g returns) in
+            let gone i v = Option.is_some v && List.nth_opt now i <> Some v in
+            List.mapi (fun i v -> if gone i v then [ (g, i) ] else []) vs
+            |> List.concat)
+          found.returns
+      in
       if n >= max_rounds then
-        rounds ~passing:false ~only { found with passes = [] } 1
-      else rounds ~only { found with passes; lost = lost @ found.lost } (n + 1)
+        rounds ~passing:false ~only { found with passes = []; returns = [] } 1
+      else
+        rounds ~only
+          {
+            found with
+            passes;
+            returns;
+            lost = lost @ found.lost;
+            unknown = unknown @ found.unknown;
+          }
+          (n + 1)
     else if fresh = [] then (results, found)
     else
       (* several cases of a group may infer the same fact in a round *)
@@ -315,7 +367,7 @@ let check_all ({ env; items } : Ir_json.program) : result list =
       if n < max_rounds then
         rounds ~passing ~only { found with requires } (n + 1)
       else if passing then
-        rounds ~passing:false ~only { found with passes = [] } 1
+        rounds ~passing:false ~only { found with passes = []; returns = [] } 1
       else
         (* the last round's bodies assumed facts their callers didn't see *)
         let found = { found with requires } in
@@ -332,7 +384,7 @@ let check_all ({ env; items } : Ir_json.program) : result list =
   let _, seed =
     rounds
       ~only:(fun name -> List.mem (group_of name) inits)
-      { requires = []; passes = []; lost = [] }
+      { requires = []; passes = []; returns = []; lost = []; unknown = [] }
       1
   in
   let results, found = rounds ~only:(fun _ -> true) seed 1 in
@@ -344,9 +396,10 @@ let check_all ({ env; items } : Ir_json.program) : result list =
           error = (match r with Ok _ -> None | Error m -> Some m);
           inferred = of_group found.requires name;
           passes = of_group found.passes name;
+          returns = of_group found.returns name;
           assumed =
             (match r with
-            | Ok (cs, _) -> List.filter is_assumption cs
+            | Ok (cs, _, _) -> List.filter is_assumption cs
             | _ -> []);
         })
       results
@@ -379,9 +432,9 @@ let () =
             ( "derivation",
               `List
                 (List.map
-                   (fun { name; error; inferred; passes; assumed } ->
+                   (fun { name; error; inferred; passes; returns; assumed } ->
                      Derivation_json.claim name ~ok:(error = None) inferred
-                       passes
+                       passes returns
                        (List.map string_of_inferred assumed))
                    results) );
           ]

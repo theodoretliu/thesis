@@ -352,6 +352,18 @@ def rename (ints : List (String × String)) (c : Constr) : Option Constr :=
   | .lt a b => do return .lt (← go a) (← go b)
   | .broadcastsTo .. => none
 
+/-- A return type whose ints have these values, where they're given. -/
+partial def Typ.withValues (t : Typ) (values : List (Option Entry)) : Typ :=
+  (go t |>.run values).1
+where
+  go : Typ → StateM (List (Option Entry)) Typ
+    | .int => do
+      let l ← get
+      set l.tail
+      return ((l.head?.join).map Typ.intExpr).getD .int
+    | .tuple l => return .tuple (← l.mapM go)
+    | t => return t
+
 structure Fn where
   name : String
   group : Option String
@@ -376,8 +388,12 @@ def elaborate (p : Prog) (cs : List Claim) : Array Callee × List Fn :=
     let g := groupOf n
     (cs.filter fun c => groupOf c.name == g).foldl
       (fun acc c => acc ++ c.passes.filter (!acc.contains ·)) []
+  -- nor are the values of its ints taken on trust: the body must return them
+  let returns (n : String) : List (Option Entry) :=
+    ((cs.find? fun c => groupOf c.name == groupOf n).map (·.returns)).getD []
   let withPasses (f : Func) : Func :=
-    { f with sig := { f.sig with ensures := f.sig.ensures ++ passes f.name } }
+    { f with sig := { f.sig with ensures := f.sig.ensures ++ passes f.name
+                                 ret := f.sig.ret.withValues (returns f.name) } }
   let p : Prog := { p with funcs := p.funcs.map withPasses }
   let guarantees (n : String) : List Constr :=
     match p.funcs.find? (·.name == n), p.env.find? (·.name == n) with

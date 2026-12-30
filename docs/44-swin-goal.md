@@ -63,4 +63,4 @@ And reading the code again found one: `isinstance(x, list)` was taken as true fo
 
 - **Shapes are all that's checked.** Swapping the height and the width in both places where a window is cut and joined gives the right shape
   and the wrong image.
-- A `Tuple[int, int]` can only be a parameter of a constructor, not of another function.
+- A `Tuple[int, int]` can only be a parameter of a constructor, not of another function. (It can since [docs/48](48-sam-goal.md).)

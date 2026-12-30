@@ -88,6 +88,9 @@ class Param:
     # stubs: an int, or a tuple of two, like a size: passed as two ints, named
     # by pair_names
     pair: bool = False
+    # Tuple[int, int] in a user's function: passed as this many ints, named by
+    # item_names
+    size: int | None = None
     same_as: str | None = None  # stubs: the parameter whose value is the default
     strings: list[str] | None = None  # stubs: it takes one of these, and isn't passed
     whole: bool = False  # stubs: int | float, for a number that has to be whole here
@@ -111,6 +114,22 @@ def is_pair(ann: ast.expr | None) -> bool:
 def pair_names(name: str) -> list[str]:
     """The two ints a size is passed as: its height and its width."""
     return [f"{name}_h", f"{name}_w"]
+
+
+def item_names(name: str, n: int) -> list[str]:
+    """The ints that a Tuple[int, int] parameter is passed as."""
+    return [f"{name}[{i}]" for i in range(n)]
+
+
+def ints_in(ann: ast.expr | None) -> int | None:
+    """How many ints a Tuple[int, int] has, if the annotation is one."""
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        try:
+            ann = ast.parse(ann.value, mode="eval").body
+        except SyntaxError:
+            return None
+    elts = tuple_elements(ann)
+    return len(elts) if elts and all(last_name(x) == "int" for x in elts) else None
 
 
 def last_name(node: ast.expr) -> str | None:
@@ -185,7 +204,10 @@ def typ_of_ast(ann: ast.expr, scope: Scope, binding: bool, what: str) -> tuple[J
     arg = ann.slice
     if name in ("tuple", "Tuple"):
         if binding:
-            raise FrontendError(f"tuples are only supported as return types, on {what}", ann)
+            raise FrontendError(
+                f"a parameter's tuple can only be of ints, like `Tuple[int, int]`, on {what}",
+                ann,
+            )
         elts = arg.elts if isinstance(arg, ast.Tuple) else [arg]
         if any(isinstance(e, ast.Constant) and e.value is Ellipsis for e in elts):
             raise FrontendError(f"only fixed-length tuples are supported, on {what}", ann)
@@ -516,7 +538,8 @@ def build_signature(
         elif optional and default is not None and is_none(default):
             default_value = NONE
         else:
-            default_value = None if default is None else default_term(default)
+            sized = not stub and ints_in(ann) is not None
+            default_value = None if default is None or sized else default_term(default)
         cls = None if ann is None or module_class is None else module_class(ann)
         if cls is not None:
             # an instance, passed as its dims: dropout.p for Dropout's p
@@ -535,6 +558,20 @@ def build_signature(
         if arg.arg in nones:
             # None here: not a parameter of this signature, so its shape binds nothing
             params.append(Param(arg.arg, arg.arg, kind, default_value, False, optional))
+            continue
+        size = None if stub else ints_in(ann)
+        if size is not None:
+            names = item_names(arg.arg, size)
+            if default is not None and default_value is not NONE:
+                if not isinstance(default, ast.Tuple) or len(default.elts) != size:
+                    raise FrontendError(f"{what}'s default must be a tuple of {size} ints", arg)
+                default_value = [default_term(x) for x in default.elts]
+            name = ir_name(arg.arg, ir.TupleType([]))
+            params.append(
+                Param(arg.arg, name, kind, default_value, False, optional=optional, size=size)
+            )
+            ir_params += [[n, ir.IntType()] for n in names]
+            int_params.update(names)
             continue
         whole = stub and ann is not None and ast.unparse(ann) == "int | float"
         if whole:

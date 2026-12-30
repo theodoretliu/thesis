@@ -70,7 +70,10 @@ from .signatures import (
     attribute_type,
     build_signature,
     instance_ints,
+    ints_in,
     is_none,
+    item_names,
+    literal_int,
     optional_inner,
     pair_names,
     setting_type,
@@ -818,6 +821,7 @@ class Translator(Dtypes):
         # whether the test translated must be decided in the case, since what
         # an attribute is depends on it
         self.deciding = False
+        self.sizes: dict[str, int | None] = {}  # the parameters that are tuples of ints
         self.returns_none = False
         self.making: ModuleClass | None = None  # what the function translated makes
         # a field's value, as terms over its class's instance dims, in the
@@ -1184,6 +1188,9 @@ class Translator(Dtypes):
             self.case = {}
             args = all_args(f.node)
             self.locals = {a.arg: a.arg for a in args if last(a.annotation) in ("int", "bool")}
+            sizes = {a.arg: size_of(a.annotation) for a in args}
+            for name, n in sizes.items():
+                self.locals.update((x, x) for x in item_names(name, n or 0))
             configs = {a.arg: self.config_class(a.annotation) for a in args if a.annotation}
             self.config_locals = {n: Config.of(c, flags=True) for n, c in configs.items() if c}
             # a module is passed as its dims: {model.config.dim} is model.dim
@@ -1193,7 +1200,7 @@ class Translator(Dtypes):
                 for n, c in modules.items()
                 if c
             }
-            return self.entry(self.term(named_items(e, f.cls)), e)
+            return self.entry(self.term(named_items(e, f.cls, sizes)), e)
 
         try:
             return self.as_instance(f.cls or ModuleClass("", []), value, own=True)
@@ -1391,6 +1398,8 @@ class Translator(Dtypes):
             if t is NONE or t is OPAQUE:
                 continue
             if p.module is not None:
+                out += t
+            elif p.size is not None:
                 out += t
             elif p.config is not None:
                 out += [self.config_field(t, n, e) for n in p.config.passed]
@@ -2337,6 +2346,7 @@ class Translator(Dtypes):
         self.nones = set(v.nones)
         self.value_locals = {p.name: p.value for p in present if p.value is not None}
         self.dtypes = {a.arg: of_annotation(a.annotation) for a in all_args(f.node)}
+        self.sizes = {p.name: p.size for p in present}
         self.lists = set()
         self.permuted = {}
         self.growing = appended_names(f.node.body)
@@ -2360,7 +2370,7 @@ class Translator(Dtypes):
         stmts = list(f.node.body)
         if stmts and is_docstring(stmts[0]):
             stmts.pop(0)
-        facts = self.config_facts(f)
+        facts = self.config_facts(f) + self.tuples(f, present)
         out, returned = self.block(stmts)
         if not self.in_init:
             self.sig["ensures"] += self.asserted(stmts)
@@ -2368,6 +2378,15 @@ class Translator(Dtypes):
         # falling off the end returns None
         if self.returns_none and not returned:
             out.append(ir.Return(ir.Tuple([])))
+        return out
+
+    def tuples(self, f: Function, params: list[Param]) -> list[Json]:
+        """The parameters that are tuples of ints, from the ints."""
+        out = []
+        for p in params:
+            if p.size is not None:
+                ints = ir.Tuple([ir.Var(n) for n in item_names(p.name, p.size)])
+                out.append(ir.At(f.node.lineno, p.name, ir.Let(p.ir_name, ints)))
         return out
 
     def config_facts(self, f: Function) -> list[Json]:
@@ -2541,6 +2560,20 @@ class Translator(Dtypes):
                     if kind(after_body, n) != kind(after_orelse, n)
                     and None not in (kind(after_body, n), kind(after_orelse, n))
                 ]
+                only_one = [
+                    n
+                    for n in assigned
+                    if (kind(after_body, n) is None) != (kind(after_orelse, n) is None)
+                ]
+                if any(read_first(rest, n) for n in only_one):
+                    # if self.window > 0: x, pad = ...
+                    # if self.window > 0: ... pad ...
+                    # is checked for each case of a test of self's ints
+                    deciding, self.deciding = self.deciding, True
+                    try:
+                        self.decided(s.test)
+                    finally:
+                        self.deciding = deciding
                 if rest and differ:
                     return self.split(s, test, (body, after_body), (orelse, after_orelse), rest)
                 names = self.join(assigned, (body, after_body), (orelse, after_orelse))
@@ -3345,6 +3378,12 @@ class Translator(Dtypes):
                 arrays[name] = ty[1]
                 names |= ids(ty[1])
         own = {self.self_name, *self.config_locals}
+        # the parameters that are tuples of ints
+        sizes = {
+            n: [ir.Id(x) for x in item_names(n, k)]
+            for n, k in self.sizes.items()
+            if k and set(item_names(n, k)) <= names
+        }
 
         def dims(e: ast.expr) -> list[Json] | None:
             """x.shape or x.size(), of an array that was given."""
@@ -3371,6 +3410,9 @@ class Translator(Dtypes):
                 return ints[e.id]
             if isinstance(e, ast.Subscript) and (given := dims(e.value)) is not None:
                 return at_index(given, e.slice)
+            if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name):
+                if e.value.id in sizes:
+                    return at_index(sizes[e.value.id], e.slice)
             if isinstance(e, ast.Call) and len(e.args) == 1 and not e.keywords:
                 if isinstance(e.func, ast.Attribute) and e.func.attr == "size":
                     if (given := dims(ast.Call(e.func, [], []))) is not None:
@@ -3416,6 +3458,8 @@ class Translator(Dtypes):
                     isinstance(x, ast.Name) for x in target.elts
                 ):
                     values = dims(value) or []
+                    if isinstance(value, ast.Name):
+                        values = sizes.get(value.id, [])
                     if isinstance(value, ast.Tuple):
                         values = [attempt(x) for x in value.elts]
                     elif isinstance(value, ast.Attribute) and not values:
@@ -3429,6 +3473,7 @@ class Translator(Dtypes):
                 rebound.add(n)
                 ints.pop(n, None)
                 arrays.pop(n, None)
+                sizes.pop(n, None)
             ints.update({n: v for n, v in new.items() if v is not None and ids([v]) <= names})
         return out
 
@@ -4208,6 +4253,9 @@ class Translator(Dtypes):
             return self.stub_call(callee, args, keywords, e)
         if isinstance(f, ast.Name) and self.is_builtin(f, f.id):
             callee = self.stubs.functions.get(f"builtins.{f.id}")
+            if f.id in ("min", "max") and callee is not None and self.is_float(e):
+                # max(k / q, 1.0), which isn't an int that could be a size
+                callee = Callee(f"{callee.name}_float", callee.overloads[1:])
             if callee is not None:
                 return self.stub_call(callee, args, keywords, e)
         if self.is_builtin(f, "float"):
@@ -4255,6 +4303,20 @@ class Translator(Dtypes):
                 )
             return self.stub_call(callee, [("receiver", x)] + args, keywords, e)
         raise FrontendError(f"unsupported call `{ast.unparse(e)}`", e)
+
+    def is_float(self, e: ast.expr) -> bool:
+        """Whether arithmetic on numbers is written so that it's a float."""
+        if isinstance(e, ast.Constant):
+            return type(e.value) is float
+        if isinstance(e, ast.BinOp):
+            return isinstance(e.op, ast.Div) or self.is_float(e.left) or self.is_float(e.right)
+        if isinstance(e, ast.UnaryOp):
+            return self.is_float(e.operand)
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
+            if e.func.id in ("min", "max") and self.is_builtin(e.func, e.func.id):
+                return any(self.is_float(x) for x in e.args)
+            return self.is_builtin(e.func, "float")
+        return False
 
     def over_dims(self, e: ast.Call) -> ast.expr | None:
         """x.mean((2, 3)) as x.mean(3).mean(2), which has its shape, for
@@ -4706,9 +4768,31 @@ class Translator(Dtypes):
             if len(a.elts) != 2 or any(isinstance(x, ast.Starred) for x in a.elts):
                 raise BindError(f"`{p.name}` takes an int or a tuple of two")
             return lambda: [self.arg_term(x, p) for x in a.elts]
+        if p.size is not None and not self.none_value(a):
+            return lambda: self.sized(a, p, p.size)
         if isinstance(a, ast.Tuple) and not p.shape:
             raise BindError("a tuple isn't expected here")
         return lambda: self.arg_term(a, p)
+
+    def sized(self, a: Arg, p: Param, n: int) -> list[Json]:
+        """The ints of an argument for a Tuple[int, int] parameter."""
+        if isinstance(a, ast.Tuple) and not any(isinstance(x, ast.Starred) for x in a.elts):
+            if len(a.elts) != n:
+                raise BindError(f"`{p.name}` takes a tuple of {n} ints, not of {len(a.elts)}")
+            return [self.arg_term(x, None) for x in a.elts]
+        if isinstance(a, (ast.Constant, ast.List)):
+            raise BindError(f"`{p.name}` takes a tuple of {n} ints")
+        if self.before is None:
+            raise FrontendError(
+                f"`{p.name}` takes a tuple of {n} ints: write it out, or name it before this",
+                None if isinstance(a, tuple) else a,
+            )
+        # unpacking it checks that there are n. no local can have these names
+        text = a[0] if isinstance(a, tuple) else self.text(a)
+        names = [f"({text})[{i}]" for i in range(n)]
+        line = 0 if isinstance(a, tuple) else a.lineno
+        self.before.append(ir.At(line, text, ir.Unpack(names, self.arg_term(a, None))))
+        return [ir.Var(x) for x in names]
 
     def none_value(self, a: Arg) -> bool:
         """Whether an argument is None (see static_none)."""
@@ -4931,20 +5015,32 @@ def renamed(t: Json, old: str, new: str) -> Json:
     return [renamed(x, old, new) for x in t] if isinstance(t, list) else t
 
 
-def named_items(e: ast.expr, cls: ModuleClass | None) -> ast.expr:
+def size_of(ann: ast.expr | None) -> int | None:
+    """How many ints a parameter's Tuple[int, int] or Optional[...] of one has."""
+    return None if ann is None else ints_in(optional_inner(ann) or ann)
+
+
+def named_items(
+    e: ast.expr, cls: ModuleClass | None, sizes: dict[str, int | None] | None = None
+) -> ast.expr:
     """e, where an item of a tuple of ints, like self.size[1], is the attribute
-    of that name that a specialised class has instead of the tuple."""
+    of that name that a specialised class has instead of the tuple, and one of a
+    parameter whose size is in sizes is the int that it's passed as."""
 
     class Items(ast.NodeTransformer):
         def visit_Subscript(self, n: ast.Subscript) -> ast.AST:
+            i = literal_int(n.slice)
+            size = (sizes or {}).get(n.value.id) if isinstance(n.value, ast.Name) else None
+            if size is not None and i is not None and -size <= i < size:
+                return ast.copy_location(ast.Name(f"{n.value.id}[{i % size}]", ast.Load()), n)
             if isinstance(n.value, ast.Attribute) and isinstance(n.slice, ast.Constant):
                 name = f"{n.value.attr}[{n.slice.value}]"
-                if name in cls.fields:
+                if cls is not None and name in cls.fields:
                     x = ast.Attribute(n.value.value, name, ast.Load())
                     return ast.copy_location(x, n)
             return self.generic_visit(n)
 
-    return e if cls is None else Items().visit(copy.deepcopy(e))
+    return Items().visit(copy.deepcopy(e))
 
 
 def fields_of(
@@ -5116,6 +5212,35 @@ def assigned_names(stmts: Sequence[ast.stmt]) -> set[str]:
         for n in ast.walk(s)
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
     }
+
+
+def read_first(stmts: Sequence[ast.stmt], name: str) -> bool:
+    """Whether running statements may read a local before they assign it."""
+
+    def first(node: ast.AST) -> bool | None:
+        """Whether it's read first, or assigned, or neither for sure."""
+        if isinstance(node, ast.Name):
+            return isinstance(node.ctx, ast.Load) if node.id == name else None
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if isinstance(node, ast.AugAssign) and first(node.target) is not None:
+                return True
+            return in_order([node.value, *targets])
+        if isinstance(node, ast.If):
+            test, ways = first(node.test), [in_order(node.body), in_order(node.orelse)]
+            if test is not None or True in ways:
+                return test or True
+            return False if ways == [False, False] else None
+        if isinstance(node, (ast.For, ast.While)):
+            head = [node.iter, node.target] if isinstance(node, ast.For) else [node.test]
+            # the body may not run
+            return True if in_order([*head, *node.body, *node.orelse]) else None
+        return in_order(ast.iter_child_nodes(node))
+
+    def in_order(nodes) -> bool | None:
+        return next((f for f in map(first, nodes) if f is not None), None)
+
+    return bool(in_order(stmts))
 
 
 def kind(s: State, name: str) -> str | None:
