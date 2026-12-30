@@ -123,7 +123,7 @@ partial def totalC : Cond → Bool
   | .cmp _ a b => total a && total b
   | .not c => totalC c
   | .and l | .or l => l.all totalC
-  | .unknown l => l.all total
+  | .truth t => total t
 end
 
 mutual
@@ -240,9 +240,9 @@ partial def cond (c : Cond) : E (List Cmd × Test) := do
     return (cs, .not t)
   | .and l => junction l true
   | .or l => junction l false
-  | .unknown l => do
-    let (c, ys) ← terms l
-    let (d, t) ← prim .unknown ys
+  | .truth t => do
+    let (c, y) ← term t
+    let (d, t) ← prim .truth [y]
     let (f, t) ← flagged t
     return (c ++ d ++ f, t)
 

@@ -103,6 +103,57 @@ def near (o : Obl) (φ : Fact) : Bool :=
   let own := factNames φ
   !own.isEmpty && own.all names.contains
 
+/-- e's normal form, where a quotient by a dim that's positive is written in one way, as
+the checker does (`floor_div` in typing.ml): (n * k + a) / n is k + a / n, and -a / n is
+-1 - (a - 1) / n. -/
+partial def written (E : List (Nat × Dim)) : Dim → Poly
+  | .bin .div a n =>
+    let p := written E a
+    match (written E n) with
+    | [(1, f :: fs)] =>
+      let less (m : List Dim) : Option (List Dim) :=
+        (f :: fs).foldl (fun m g => m.bind fun m => if m.contains g then some (m.erase g) else none) (some m)
+      let ks := p.filterMap fun (k, m) => (less m).map (k, ·)
+      let left := p.filter fun (_, m) => (less m).isNone
+      let over (p : Poly) : Poly := [(1, [.bin .div p.dim n])]
+      let rest : Poly := match left.find? (!·.2.isEmpty) with
+        | none => if left.isEmpty then [] else over left
+        | some (k, _) =>
+          if k < 0 then addP (constP (-1)) (scaleP (-1) [] (over (addP (scaleP (-1) [] left) (constP (-1)))))
+          else over left
+      addP (ks.foldl (fun p (k, m) => insP k m p) []) rest
+    | n => opP .div p n
+  | .bin .add a b => addP (written E a) (written E b)
+  | .bin .sub a b => addP (written E a) (scaleP (-1) [] (written E b))
+  | .bin .mul a b => mulP (written E a) (written E b)
+  | .bin o a b => opP o (written E a) (written E b)
+  | .var x => match E.lookup x with
+    | some e => written (E.filter (·.1 != x)) e
+    | none => [(1, [.var x])]
+  | e => e.poly
+
+def quotientsIn : Dim → List (Dim × Dim)
+  | .bin o a b => (if o matches .div && !(b matches .lit _) then [(a, b)] else []) ++ quotientsIn a ++ quotientsIn b
+  | _ => []
+
+partial def dimsIn : Fact → List Dim
+  | .le a b | .lt a b | .eq a b => [a, b]
+  | .not p => dimsIn p
+  | .and p q | .or p q | .imp p q => dimsIn p ++ dimsIn q
+  | _ => []
+
+/-- A guess at each quotient that an obligation mentions, for `Obl.tries`. What a dim is
+if a branch ran counts too: often it's that anyway, as when t is padded if it has to be. -/
+def quotients (o : Obl) : List (Dim × Dim × Dim) :=
+  let E := eqs o.hyps
+  let branches := eqs (o.hyps.filterMap fun | .imp _ (.eq a b) => some (.eq a b) | _ => none)
+  let qs := ((o.goal :: o.hyps).flatMap dimsIn).flatMap quotientsIn |>.eraseDups
+  let guess (E : List (Nat × Dim)) := qs.filterMap fun (a, n) =>
+    let e := Dim.bin .div a n
+    let q := (written E e).dim
+    if q = e then none else some (a, n, q)
+  (guess (E ++ branches) ++ guess (E ++ branches.reverse)).eraseDups
+
 /-! ## Verdicts -/
 
 inductive Verdict
@@ -187,18 +238,28 @@ def main (args : List String) : IO UInt32 := do
   let qs := results.flatMap (·.asked)
   let texts := (qs.map smtObl)
   let distinct := (texts.filterMap id).eraseDups
-  let answers ← askZ3 a.z3 a.ms distinct a.smt
-  let proved := (distinct.zip answers).filterMap fun (q, ok) => if ok then some q else none
+  let quick := min a.ms 3000
+  let answers ← askZ3 a.z3 quick distinct a.smt
+  let mut proved := (distinct.zip answers).filterMap fun (q, ok) => if ok then some q else none
   let shown (proved : List String) (o : Obl) : Bool := (smtObl o).any proved.contains
-  -- those that it gave up on, asked in other ways
-  let left := (qs.filter fun o => !shown proved o).flatMap fun o => (o.tries near).flatten
-  let again := (left.filterMap smtObl).eraseDups
-  let answers ← askZ3 a.z3 (min a.ms 3000) again none
-  let proved := proved ++
-    (again.zip answers).filterMap fun (q, ok) => if ok then some q else none
+  let done (proved : List String) (ways : List (List Obl)) : Bool := ways.any (·.all (shown proved))
+  -- those that it gave up on, asked in other ways, and at last again with more time
+  let mut left := (qs.filter fun o => !shown proved o).map fun o => [o] :: o.tries near quotients
+  let mut asked := distinct
+  for k in List.range ((left.map (·.length)).foldl max 0) do
+    let texts := (left.flatMap fun ways => (ways.getD k []).filterMap smtObl).eraseDups
+    let new := texts.filter (!asked.contains ·)
+    let answers ← askZ3 a.z3 quick new none
+    proved := proved ++ (new.zip answers).filterMap fun (q, ok) => if ok then some q else none
+    asked := asked ++ new
+    left := left.filter (!done proved ·)
+  if quick < a.ms then
+    let texts := (left.flatMap fun ways => (ways.headD []).filterMap smtObl).eraseDups
+    let answers ← askZ3 a.z3 a.ms texts none
+    proved := proved ++ (texts.zip answers).filterMap fun (q, ok) => if ok then some q else none
+  let known := proved
   let results := results.map fun r =>
-    match r.asked.find? fun o =>
-      !(shown proved o || (o.tries near).any (·.all (shown proved))) with
+    match r.asked.find? fun o => !done known ([o] :: o.tries near quotients) with
     | some o => { r with verdict := .no s!"a step isn't proved: {(smtFact o.goal).getD "?"}" }
     | none => r
   -- the user's functions it calls that aren't confirmed: a group is if its cases are

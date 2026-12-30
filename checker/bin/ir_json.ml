@@ -152,7 +152,7 @@ and cond (j : Yojson.Safe.t) : cond =
   | `List [ `String "Not"; c ] -> Not (cond c)
   | `List [ `String "And"; cs ] -> And (list cond cs)
   | `List [ `String "Or"; cs ] -> Or (list cond cs)
-  | `List [ `String "Unknown"; ts ] -> Unknown (list term ts)
+  | `List [ `String "Truth"; t ] -> Truth (term t)
   | j -> bad "a condition" j
 
 let carried_local : Yojson.Safe.t -> string * string = function

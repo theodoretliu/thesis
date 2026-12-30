@@ -561,8 +561,8 @@ inductive PrimF
   | unpack (i n : Nat)
   /-- a comparison: 1 if it's true, and 0 otherwise -/
   | cmp (o : CmpOp)
-  /-- the truth of what isn't modelled -/
-  | unknown
+  /-- a value's truth. only an int's is modelled -/
+  | truth
   /-- the int that a number is -/
   | opaque
   | scalar
@@ -844,7 +844,8 @@ def PrimF.at (p : PrimF) (args : List Ty) : Except String Sig := do
           let l := (s.zip t).filterMap fun | (.dim a, .dim b) => some (Fact.eq a b) | _ => none
           finish n args (← flag (conj l))
       | _, _, _ => do single a; single b; finish n args (.int (← existential))
-    | .unknown, args => do
+    | .truth, [.int a] => finish n args (← flag (.not (.eq a (.lit 0))))
+    | .truth, args => do
       args.forM single
       finish n args (.int (← existential))
     | .opaque, [.int e] => finish n args (.int e)

@@ -2841,7 +2841,7 @@ class Translator(Dtypes):
     def condition(self, test: ast.expr) -> bool | Json:
         """A conditional's test: its value, if it's known in each variant and
         case (see static_test), or else its IR. A comparison of ints is a fact
-        its branches may use, and any other test is Unknown."""
+        its branches may use, and so is an int's truth."""
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             c = self.condition(test.operand)
             return (not c) if isinstance(c, bool) else ir.Not(c)
@@ -2875,7 +2875,7 @@ class Translator(Dtypes):
             return c
         if isinstance(test, ast.Compare) and all(type(op) in COMPARISONS for op in test.ops):
             return self.compared(test)
-        return ir.Unknown([self.term(test)])
+        return ir.Truth(self.term(test))
 
     def compared(self, test: ast.Compare) -> Json:
         """The IR of a comparison, or a chain of them."""

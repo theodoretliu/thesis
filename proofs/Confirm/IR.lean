@@ -120,7 +120,7 @@ inductive Cond
   | not (c : Cond)
   | and (l : List Cond)
   | or (l : List Cond)
-  | unknown (l : List Term)
+  | truth (t : Term)
 end
 
 instance : Inhabited Term := ⟨.each⟩
@@ -287,7 +287,7 @@ partial def cond (j : Json) : R Cond := do
   | ("Not", [c]) => return .not (← cond c)
   | ("And", [l]) => return .and (← listOf cond l)
   | ("Or", [l]) => return .or (← listOf cond l)
-  | ("Unknown", [l]) => return .unknown (← listOf term l)
+  | ("Truth", [t]) => return .truth (← term t)
   | _ => bad "a condition" j
 end
 

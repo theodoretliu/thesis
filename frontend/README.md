@@ -526,7 +526,7 @@ term   ["Var", x] ["Lit", i] ["Call", f, [term]] ["Shape", [term]] ["Scalar"] ["
        ["Slice", term, [item]] ["If", cond, term, term]
        ["Splat", term] ["Each", i | null, x, term, term]         *t in a Shape, and [e for i, x in enumerate(t)]
        ["Opaque", label, key | null, term]                       some int computed from term, one per key
-cond   ["Lt"|"Le"|"Eq", term, term] ["Not", cond] ["And"|"Or", [cond]] ["Unknown", [term]]
+cond   ["Lt"|"Le"|"Eq", term, term] ["Not", cond] ["And"|"Or", [cond]] ["Truth", term]
 item   [start, stop, step] ["Index", term] ["List", [term]] ["NewAxis"] ["Rest"]
                                                                  start, stop, step are terms or null
 stmt   ["Let", x, term] ["LetAnnot", x, typ, term] ["Unpack", [x], term] ["Return", term]
@@ -549,7 +549,7 @@ runs any number of times: each pair names a local before and after the body, whi
 Afterwards the locals are as before the loop. `For` is a loop over `range(start, stop)`, whose pairs may also
 grow by the same amount in each iteration. `If` is a conditional whose test is only known at run time:
 `Cond` is the statement: afterwards its names are whichever the branch that ran leaves, and a branch that returns
-or raises doesn't get there. `Unknown` is a test of the terms' values that says nothing about them.
+or raises doesn't get there. `Truth` is whether a value is true: an int is unless it's 0, and nothing is known of any other.
 
 A declared attribute `a` of a class `C` is two functions in `env`: `C.a` takes the instance dims and
 returns the declared type, and `C.a (assigned)` takes the instance dims and the value, of the declared

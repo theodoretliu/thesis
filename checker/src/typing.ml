@@ -559,7 +559,50 @@ let show_dim_error = function
 let prove_positive (e : Z3.Expr.expr) : bool =
   Z3utils.prove (Z3.Arithmetic.mk_gt Z3utils.ctx e (mk_int_numeral 0))
 
-(* e's factors, seeing through dims that were computed as products *)
+let product (es : Z3.Expr.expr list) : Z3.Expr.expr =
+  match es with
+  | [] -> mk_int_numeral 1
+  | [ e ] -> e
+  | es -> Z3.Arithmetic.mk_mul Z3utils.ctx es
+
+(* the factors of a term of a sum, as it's written. Z3 may nest products *)
+let rec monomial (t : Z3.Expr.expr) : Z3.Expr.expr list =
+  if Z3.Arithmetic.is_mul t then List.concat_map monomial (Z3.Expr.get_args t)
+  else [ t ]
+
+(* es without each of fs, if they're all there *)
+let without (fs : Z3.Expr.expr list) (es : Z3.Expr.expr list) :
+    Z3.Expr.expr list option =
+  List.fold_left
+    (fun es f ->
+      Option.bind es (fun es ->
+          match List.partition (Z3.Expr.equal f) es with
+          | _ :: same, others -> Some (same @ others)
+          | [], _ -> None))
+    (Some es) fs
+
+(* the factors that a sum's terms share, and what's left of it: n and 1 + k, for
+   n + n * k. only names are looked for, and not numbers *)
+let common_factors (sum : Z3.Expr.expr) : Z3.Expr.expr list * Z3.Expr.expr =
+  let terms = List.map monomial (Z3.Expr.get_args sum) in
+  let shared =
+    List.fold_left
+      (fun shared f ->
+        if
+          (not (Z3.Arithmetic.is_int_numeral f))
+          && List.for_all (fun t -> without (f :: shared) t <> None) terms
+        then f :: shared
+        else shared)
+      []
+      (match terms with t :: _ -> t | [] -> [])
+  in
+  let left =
+    List.map (fun t -> product (Option.get (without shared t))) terms
+  in
+  (shared, Z3.Expr.simplify (Z3.Arithmetic.mk_add Z3utils.ctx left) None)
+
+(* e's factors, seeing through dims that were computed as products, and through
+   sums that are: t padded to a multiple of n is n * (1 + (t - 1) // n) *)
 let rec factors (e : Z3.Expr.expr) : Z3.Expr.expr list =
   if Z3.Arithmetic.is_mul e then List.concat_map factors (Z3.Expr.get_args e)
   else
@@ -569,13 +612,14 @@ let rec factors (e : Z3.Expr.expr) : Z3.Expr.expr list =
       else None
     with
     | Some e' when Z3.Arithmetic.is_mul e' || Z3.Expr.is_const e' -> factors e'
-    | _ -> [ e ]
-
-let product (es : Z3.Expr.expr list) : Z3.Expr.expr =
-  match es with
-  | [] -> mk_int_numeral 1
-  | [ e ] -> e
-  | es -> Z3.Arithmetic.mk_mul Z3utils.ctx es
+    | _ -> (
+        let sum = Z3utils.written_out e in
+        if Z3.Arithmetic.is_mul sum then factors sum
+        else if not (Z3.Arithmetic.is_add sum) then [ e ]
+        else
+          match common_factors sum with
+          | [], _ -> [ e ]
+          | shared, left -> shared @ [ left ])
 
 (* the factors left of total and of rest once each factor of rest that
    provably equals one of total's cancels it *)
@@ -612,43 +656,71 @@ let cancelled (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
     else if n = k then Some (product others)
     else Some (product (mk_int_numeral (n / k) :: others))
 
-(* total // rest, for a positive rest: (h - p) // p = h // p - 1, which a
-   convolution whose stride is its kernel's size gives, and which the solver
-   can't find unless p is a number *)
-let rec floor_div (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr =
+(* whether a sum is written with a minus first, like 1 - t. which of its terms is
+   first doesn't matter, as long as it's the same one for t - 1 *)
+let negative (e : Z3.Expr.expr) : bool =
+  let term t =
+    let numbers, others =
+      List.partition Z3.Arithmetic.is_int_numeral (monomial t)
+    in
+    let minus k =
+      String.starts_with ~prefix:"-" (Z3.Arithmetic.Integer.numeral_to_string k)
+    in
+    ( String.concat " " (List.sort compare (List.map Z3.Expr.to_string others)),
+      List.exists minus numbers )
+  in
+  let terms =
+    List.map term (if Z3.Arithmetic.is_add e then Z3.Expr.get_args e else [ e ])
+  in
+  match List.sort compare (List.filter (fun (t, _) -> t <> "") terms) with
+  | (_, minus) :: _ -> minus
+  | [] -> false
+
+(* total // rest, for a positive rest, written in one way where there are many,
+   as the solver can't tell that they're equal unless rest is a number:
+   - (h - p) // p = h // p - 1, which a convolution whose stride is its kernel's
+     size gives
+   - -t // n = -1 - (t - 1) // n, which padding t to a multiple of n gives *)
+let rec floor_div ?(flipped = false) (total : Z3.Expr.expr)
+    (rest : Z3.Expr.expr) : Z3.Expr.expr =
   match cancelled total rest with
   | Some q -> q
   | None -> (
-      let plain = Z3.Arithmetic.mk_div Z3utils.ctx total rest in
-      let sum = Z3.Expr.simplify total None in
-      if Z3.Arithmetic.is_int_numeral rest || not (Z3.Arithmetic.is_add sum)
-      then plain
+      let ctx = Z3utils.ctx in
+      let plain = Z3.Arithmetic.mk_div ctx total rest in
+      if Z3.Arithmetic.is_int_numeral rest then plain
       else
-        (* k, if t is k * rest as it's written *)
-        let times t =
-          let rec drop ts = function
-            | [] -> Some (product ts)
-            | f :: fs -> (
-                match List.partition (Z3.Expr.equal f) ts with
-                | _ :: same, others -> drop (same @ others) fs
-                | [], _ -> None)
-          in
-          drop (factors t) (factors rest)
+        let sum = Z3utils.written_out total in
+        let flip e =
+          if (not flipped) && negative e then
+            let one = mk_int_numeral 1 in
+            let less =
+              Z3.Arithmetic.mk_sub ctx
+                [ Z3.Arithmetic.mk_unary_minus ctx e; one ]
+            in
+            Some
+              (Z3.Arithmetic.mk_sub ctx
+                 [
+                   mk_int_numeral (-1);
+                   floor_div ~flipped:true (Z3.Expr.simplify less None) rest;
+                 ])
+          else None
         in
         let ks, others =
           List.partition_map
             (fun t ->
-              match times t with
-              | Some k -> Either.Left k
+              match without (factors rest) (factors t) with
+              | Some k -> Either.Left (product k)
               | None -> Either.Right t)
-            (Z3.Expr.get_args sum)
+            (if Z3.Arithmetic.is_add sum then Z3.Expr.get_args sum else [ sum ])
         in
         match (ks, others) with
-        | [], _ -> plain
-        | _, [] -> Z3.Arithmetic.mk_add Z3utils.ctx ks
+        | [], _ -> Option.value ~default:plain (flip sum)
+        | _, [] -> Z3.Arithmetic.mk_add ctx ks
         | _ ->
-            let left = Z3.Arithmetic.mk_add Z3utils.ctx others in
-            Z3.Arithmetic.mk_add Z3utils.ctx (floor_div left rest :: ks))
+            let left = Z3.Arithmetic.mk_add ctx others in
+            let left = Z3.Expr.simplify left None in
+            Z3.Arithmetic.mk_add ctx (floor_div left rest :: ks))
 
 (* translate an arithmetic dimension into a Z3 expression. positive decides
    whether a divisor is positive (an assert may infer it) *)
@@ -1626,7 +1698,7 @@ let with_relations (f : unit -> 'a) : 'a =
   | Some inf -> (
       try attempt f
       with TypeError _ as err ->
-        let fresh =
+        let offered () =
           List.filter
             (fun (fact, c) ->
               (not (List.mem c inf.inferred)) && not (Z3utils.prove fact))
@@ -1648,18 +1720,25 @@ let with_relations (f : unit -> 'a) : 'a =
           | exception Exit -> true
           | exception TypeError _ -> false
         in
-        let rec go = function
-          | [] when List.length fresh > 1 && suffice fresh ->
-              assuming
-                (List.fold_left
-                   (fun needed r ->
-                     let rest = List.filter (fun r' -> r' != r) needed in
-                     if suffice rest then rest else needed)
-                   fresh fresh)
-          | [] -> raise err
-          | r :: rest -> ( try assuming [ r ] with TypeError _ -> go rest)
+        (* f gets further with one assumed, and may then offer another *)
+        let rec all fresh =
+          if List.length fresh > 1 && suffice fresh then
+            assuming
+              (List.fold_left
+                 (fun needed r ->
+                   let rest = List.filter (fun r' -> r' != r) needed in
+                   if suffice rest then rest else needed)
+                 fresh fresh)
+          else
+            let more = offered () in
+            if List.length more > List.length fresh then all more else raise err
         in
-        go fresh)
+        let fresh = offered () in
+        let rec one = function
+          | [] -> all fresh
+          | r :: rest -> ( try assuming [ r ] with TypeError _ -> one rest)
+        in
+        one fresh)
 
 let rec mentions (x : string) (e : Z3.Expr.expr) : bool =
   (Z3.Expr.get_num_args e = 0 && Z3.Expr.to_string e = x)
@@ -2433,13 +2512,14 @@ type term =
 [@@deriving show]
 
 (* a test on values known when the body runs. a comparison of ints is a fact
-   about them; anything else, like a float's sign, is some unknown bool *)
+   about them, and so is an int's truth; anything else, like a float's sign, is
+   some unknown bool *)
 and cond =
   | Cmp of comparison * term * term
   | Not of cond
   | And of cond list
   | Or of cond list
-  | Unknown of term list (* a test of these values, which tells nothing *)
+  | Truth of term (* an int is true unless it's 0 *)
 
 and comparison = CmpLt | CmpLe | CmpEq
 
@@ -2532,8 +2612,7 @@ and string_of_cond = function
   | Not c -> "not (" ^ string_of_cond c ^ ")"
   | And cs -> "(" ^ String.concat " and " (List.map string_of_cond cs) ^ ")"
   | Or cs -> "(" ^ String.concat " or " (List.map string_of_cond cs) ^ ")"
-  | Unknown ts ->
-      "<test of " ^ String.concat ", " (List.map string_of_term ts) ^ ">"
+  | Truth t -> string_of_term t
 
 let rec string_of_stmt = function
   | Let (x, t) -> x ^ " = " ^ string_of_term t
@@ -2562,7 +2641,7 @@ let rec total_cond = function
   | Cmp (_, a, b) -> total_term a && total_term b
   | Not c -> total_cond c
   | And l | Or l -> List.for_all total_cond l
-  | Unknown l -> List.for_all total_term l
+  | Truth t -> total_term t
 
 (* an int's value as a solver term, if it's known *)
 let int_value : arg -> Z3.Expr.expr option = function
@@ -2656,6 +2735,18 @@ let rec merge (c : Z3.Expr.expr) (a : arg) (b : arg) : arg =
 
 and merge_values (c : Z3.Expr.expr) (a : arg) (b : arg) : arg =
   let pick x y = Z3.Boolean.mk_ite Z3utils.ctx c x y in
+  (* x's value, if it's also right where the branch that gives y is taken: t + pad
+     if pad > 0 else t is t + pad. only x's branch defines x, so it's written
+     out *)
+  let covers elsewhere x y =
+    let ctx = Z3utils.ctx in
+    let x = Z3utils.written_out x in
+    if
+      Z3utils.prove
+        (Z3.Boolean.mk_implies ctx elsewhere (Z3.Boolean.mk_eq ctx x y))
+    then Some x
+    else None
+  in
   let mismatch () =
     raise
       (TypeError
@@ -2676,10 +2767,21 @@ and merge_values (c : Z3.Expr.expr) (a : arg) (b : arg) : arg =
                let ex = Z3utils.mk_int x and ey = Z3utils.mk_int y in
                if Z3utils.prove_int_eq ex ey then x
                else
-                 let d = Z3utils.add_to_solver (pick ex ey) in
+                 let one =
+                   match covers (Z3.Boolean.mk_not Z3utils.ctx c) ex ey with
+                   | None -> covers c ey ex
+                   | one -> one
+                 in
+                 let d =
+                   Z3utils.add_to_solver
+                     (Option.value ~default:(pick ex ey) one)
+                 in
                  Hashtbl.replace Z3utils.dim_labels d
-                   (if string_of_dim x = string_of_dim y then string_of_dim x
-                    else string_of_expr (pick ex ey));
+                   (match one with
+                   | Some e -> string_of_expr e
+                   | None when string_of_dim x = string_of_dim y ->
+                       string_of_dim x
+                   | None -> string_of_expr (pick ex ey));
                  d)
            l1 l2)
   | Tuple [], Tuple [] -> a
@@ -3838,9 +3940,14 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
           (operands locals ~all:false
              ~until:(fun cs -> Z3.Boolean.mk_not ctx (Z3.Boolean.mk_or ctx cs))
              cs)
-    | Unknown ts ->
-        List.iter (fun t -> testable (eval locals t)) ts;
-        unknown ()
+    | Truth t -> (
+        let v = eval locals t in
+        match int_value v with
+        | Some e ->
+            Z3.Boolean.mk_not ctx (Z3.Boolean.mk_eq ctx e (mk_int_numeral 0))
+        | None ->
+            testable v;
+            unknown ())
     | Cmp (op, a, b) -> (
         let a = eval locals a in
         let b = eval locals b in

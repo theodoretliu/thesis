@@ -713,19 +713,95 @@ theorem Obl.factors_sound {o : Obl} {l} (h : o.factors = some l) (hv : Valid l) 
     · cases h
   · cases h
 
+/-- Takes out the factors that both have. -/
+def uncommon : List Dim → List Dim → List Dim × List Dim
+  | [], m => ([], m)
+  | a :: l, m =>
+    if a ∈ m then uncommon l (m.erase a)
+    else let (l, m) := uncommon l m; (a :: l, m)
+
+theorem evM_erase (ρ : Valn) {a : Dim} : ∀ {m : List Dim}, a ∈ m →
+    evM ρ m = a.ev ρ * evM ρ (m.erase a)
+  | b :: m, h => by
+    by_cases hb : b = a
+    · subst hb; simp [evM]
+    · have h' : a ∈ m := (List.mem_cons.1 h).resolve_left fun e => hb e.symm
+      rw [List.erase_cons_tail (by simpa using hb)]
+      simp only [evM, evM_erase ρ h']
+      exact Int.mul_left_comm ..
+
+theorem uncommon_ev (ρ : Valn) : ∀ l m : List Dim, ∃ c,
+    evM ρ l = c * evM ρ (uncommon l m).1 ∧ evM ρ m = c * evM ρ (uncommon l m).2
+  | [], m => ⟨1, by simp [uncommon]⟩
+  | a :: l, m => by
+    simp only [uncommon]
+    split
+    · rename_i h
+      obtain ⟨c, h₁, h₂⟩ := uncommon_ev ρ l (m.erase a)
+      exact ⟨a.ev ρ * c, by rw [evM, h₁, Int.mul_assoc], by rw [evM_erase ρ h, h₂, Int.mul_assoc]⟩
+    · obtain ⟨c, h₁, h₂⟩ := uncommon_ev ρ l m
+      exact ⟨c, by simp only [evM, h₁]; exact Int.mul_left_comm .., h₂⟩
+
+/-- a * b = a * c, from b = c. -/
+def Obl.cancel (o : Obl) : Obl :=
+  match o.goal with
+  | .eq a b => let p := uncommon a.facs b.facs; ⟨o.hyps, .eq (monoE p.1) (monoE p.2)⟩
+  | _ => o
+
+theorem Obl.cancel_sound {o : Obl} (h : o.cancel.valid) : o.valid := by
+  unfold Obl.cancel at h
+  split at h
+  · rename_i a b hg
+    intro ρ hρ
+    have := h ρ hρ
+    simp only [Fact.holds, monoE_ev] at this
+    obtain ⟨c, h₁, h₂⟩ := uncommon_ev ρ a.facs b.facs
+    rw [hg]
+    simp only [Fact.holds]
+    rw [← a.facs_ev, ← b.facs_ev, h₁, h₂, this]
+  · exact h
+
+/-- a / n is q, if q is right. It's true whatever q is. -/
+def quotient (a n q : Dim) : Fact :=
+  let nq := Dim.bin .mul n q
+  .imp (.lt (.lit 0) n) (.imp (.le nq a) (.imp (.lt a (.bin .add nq n)) (.eq (.bin .div a n) q)))
+
+theorem quotient_holds (ρ : Valn) (a n q : Dim) : (quotient a n q).holds ρ := by
+  simp only [quotient, Fact.holds, Dim.ev, Op.ap]
+  intro hn h₁ h₂
+  have h₃ : a.ev ρ < (q.ev ρ + 1) * n.ev ρ := by rw [Int.add_mul, Int.mul_comm]; omega
+  have h₄ : q.ev ρ * n.ev ρ ≤ a.ev ρ := by rw [Int.mul_comm]; exact h₁
+  have := Int.le_ediv_of_mul_le hn h₄
+  have := Int.ediv_lt_of_lt_mul hn h₃
+  omega
+
+/-- The obligation, with what guess says its quotients are. -/
+def Obl.quotients (guess : Obl → List (Dim × Dim × Dim)) (o : Obl) : Obl :=
+  ⟨(guess o).map (fun (a, n, q) => quotient a n q) ++ o.hyps, o.goal⟩
+
+theorem Obl.quotients_sound {guess} {o : Obl} (h : (o.quotients guess).valid) : o.valid :=
+  fun ρ hρ => h ρ fun φ hφ => by
+    rcases List.mem_append.1 hφ with hφ | hφ
+    · obtain ⟨⟨a, n, q⟩, _, rfl⟩ := List.mem_map.1 hφ
+      exact quotient_holds ρ a n q
+    · exact hρ φ hφ
+
 /-- What may be asked instead of an obligation: all of any one of these. near says
-which hyps to keep for a goal. -/
-def Obl.tries (near : Obl → Fact → Bool) (o : Obl) : List (List Obl) :=
+which hyps to keep for a goal, and guess what the quotients in one are. Neither is
+trusted. -/
+def Obl.tries (near : Obl → Fact → Bool) (guess : Obl → List (Dim × Dim × Dim)) (o : Obl) :
+    List (List Obl) :=
   let close (o : Obl) : Obl := o.only (near o)
-  [close o] :: match o.factors with
+  [close o] :: [o.cancel.quotients guess] :: match o.factors with
     | some l => [l.map close, l]
     | none => []
 
-theorem Obl.tries_sound {near} {o : Obl} {l} (h : l ∈ o.tries near) (hv : Valid l) :
+theorem Obl.tries_sound {near guess} {o : Obl} {l} (h : l ∈ o.tries near guess) (hv : Valid l) :
     o.valid := by
   simp only [Obl.tries, List.mem_cons] at h
-  rcases h with rfl | h
+  rcases h with rfl | rfl | h
   · exact Obl.only_sound (hv _ (List.mem_singleton.2 rfl))
+  · exact Obl.cancel_sound (Obl.quotients_sound (hv _ (List.mem_singleton.2 rfl)))
   · split at h
     · rename_i m hm
       simp only [List.mem_cons, List.not_mem_nil, or_false] at h

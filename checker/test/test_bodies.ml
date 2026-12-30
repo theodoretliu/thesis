@@ -1695,11 +1695,11 @@ let () =
   bad "an unknown test tells it nothing"
     [ ("x", arr [ Id "t" ]); ("p", arr []); n ]
     (arr [ Min (Id "n", Id "t") ])
-    (crop (Unknown [ var "p" ]))
+    (crop (Truth (var "p")))
     "expected min(n, t)";
   bad "a test of an array isn't one bool" [ x; n ]
     (arr [ Id "t"; Id "d" ])
-    [ Return (If (Unknown [ var "x" ], var "x", var "x")) ]
+    [ Return (If (Truth (var "x"), var "x", var "x")) ]
     "a condition must be a single value"
 
 (* assumptions that once made wrong code check: each of the bad ones did *)
@@ -1733,7 +1733,7 @@ let () =
            [ call "mul" [ var "h"; call "div" [ var "n"; var "h" ] ] ]);
     ]
   in
-  let divides = Unknown [ call "divides" [ var "n"; var "h" ] ] in
+  let divides = Truth (call "divides" [ var "n"; var "h" ]) in
   ok "a test's calls run" [ n; h ] (arr [ Id "n" ]) (rounded divides);
   ok "so does the first operand of `or`" [ n; h ] (arr [ Id "n" ])
     (rounded (Or [ divides; le (var "n") (Lit 3) ]));

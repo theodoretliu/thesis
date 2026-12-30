@@ -3600,6 +3600,81 @@ class CallsThatFail(Checks):
         self.assertEqual(report(src.replace("7)", "8)")).errors, [])
 
 
+class Padding(Checks):
+    """A size that's padded to a multiple of an int, and branches that agree on one."""
+
+    def padded(self, pad: str, size: str = "((t+n-1)//n)*n", given: str = "n > 0") -> str:
+        return f"""
+            def f(x: Float[Tensor, "b t"], n: int) -> Float[Tensor, "b {size}"]:
+                t = x.size(1)
+                assert {given}
+                return F.pad(x, (0, {pad}))
+        """
+
+    def test_ways_to_write_it(self):
+        for pad in (
+            "(n - t % n) % n",
+            "-t % n",
+            "-(-t // n) * n - t",
+            "(t + n - 1) // n * n - t",
+            "((t - 1) // n + 1) * n - t",
+        ):
+            with self.subTest(pad):
+                self.accepts(self.padded(pad))
+
+    def test_what_is_not_it(self):
+        for pad in ("t % n", "n - t % n", "(t // n + 1) * n - t", "(-t // n) * n + t"):
+            with self.subTest(pad):
+                self.rejects(self.padded(pad), "in f")
+        self.accepts(self.padded("-t % n", given="n < 9"), {"f": ["n >= 1"]})
+
+    BRANCH = """
+        def f(x: Float[Tensor, "b t"], n: int) -> Float[Tensor, "b t+n"]:
+            assert GIVEN
+            if TEST:
+                x = F.pad(x, (0, n))
+            return x
+    """
+
+    def branch(self, test: str, given: str = "n >= 0") -> str:
+        return self.BRANCH.replace("TEST", test).replace("GIVEN", given)
+
+    def test_a_branch_that_need_not_run(self):
+        for test in ("n > 0", "n", "n != 0", "n >= 1", "not n == 0"):
+            with self.subTest(test):
+                self.accepts(self.branch(test))
+
+    def test_a_branch_that_must(self):
+        for test in ("n > 1", "n > 5", "not n", "x.sum() > 0"):
+            with self.subTest(test):
+                self.rejects(self.branch(test), "in f")
+        self.rejects(self.branch("n > 0", "n >= -1"), "in f")
+        # it always runs, if n is even
+        self.accepts(self.branch("n % 2 == 0"), {"f": ["n % 2 == 0"]})
+
+    def test_an_int_is_true_unless_it_is_0(self):
+        src = """
+            def f(n: int) -> Float[Tensor, "m"]:
+                assert n >= 0
+                if TEST:
+                    return torch.zeros(n - 1)
+                return torch.zeros(1)
+        """
+        self.accepts(src.replace("TEST", "n"))
+        self.rejects(src.replace("TEST", "not n"), "in f", "n - 1")
+
+    def test_two_slices_in_a_statement(self):
+        src = """
+            def f(
+                x: Float[Tensor, "h w d"], rows: Float[Tensor, "side d"], cols: Float[Tensor, "side d"]
+            ) -> Float[Tensor, "h w d"]:
+                h, w, d = x.shape
+                return x + rows[:h, None] + cols[None, :w]
+        """
+        self.accepts(src, {"f": ["h <= side", "w <= side"]})
+        self.rejects(src.replace("cols[None, :w]", "cols[None, :h]"), "in f")
+
+
 class Windows(Checks):
     """What Swin Transformer needs: sizes as (height, width), and what depends on them."""
 

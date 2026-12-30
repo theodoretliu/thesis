@@ -36,7 +36,7 @@
         "ensures": [] },
       "body": [
         ["Let", "x", ["Call", "pad", [["Var", "x"]]]],
-        ["For", "i", ["Lit", 0], ["Var", "k"], [["x", "x"]], [["Cond", ["Unknown", []], [["Break", ["x"]]], [], ["x"]], ["Let", "x", ["Call", "grow", [["Var", "x"]]]]]],
+        ["For", "i", ["Lit", 0], ["Var", "k"], [["x", "x"]], [["Cond", ["Truth", ["Scalar"]], [["Break", ["x"]]], [], ["x"]], ["Let", "x", ["Call", "grow", [["Var", "x"]]]]]],
         ["Return", ["Var", "x"]]] }
   ]
 }

@@ -199,7 +199,7 @@ def MaskItem(m: Json) -> Json:
 
 def If(cond: Json, a: Json, b: Json) -> Json:
     """a if cond else b, where cond is only known at run time: a Compare, or
-    Not, And, Or or Unknown of conditions."""
+    Not, And or Or of conditions, or a Truth."""
     return ["If", cond, a, b]
 
 
@@ -220,9 +220,10 @@ def Or(cs: list[Json]) -> Json:
     return ["Or", cs]
 
 
-def Unknown(terms: list[Json]) -> Json:
-    """A test of these values that says nothing about shapes."""
-    return ["Unknown", terms]
+def Truth(t: Json) -> Json:
+    """Whether a value is true: an int is unless it's 0, and nothing is known of any
+    other."""
+    return ["Truth", t]
 
 
 def NewAxis() -> Json:

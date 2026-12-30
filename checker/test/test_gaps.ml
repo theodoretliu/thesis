@@ -790,3 +790,101 @@ let () =
       rejects matmul [ u; Dimensions (dims 2) ]);
   expect "any + other any is rejected" (fun () ->
       rejects badd [ u; unknown_shape () ])
+
+(* quotients by a dim that isn't known are rewritten (see floor_div), which has to
+   be right for every number: random arithmetic on a, b, n and m, evaluated *)
+let () =
+  (* the solver can give up quickly: what it doesn't know isn't rewritten *)
+  let limit ms =
+    let p = Z3.Params.mk_params ctx in
+    Z3.Params.add_int p (Z3.Symbol.mk_string ctx "timeout") ms;
+    Z3.Solver.set_parameters solver p
+  in
+  let names = [ "a"; "b"; "n"; "m" ] in
+  let vars = List.map (fun x -> (x, mk_string ())) names in
+  List.iter
+    (fun (x, v) ->
+      if x = "n" || x = "m" then
+        add [ Z3.Arithmetic.mk_ge ctx (mk_int v) (mk_int_numeral 1) ])
+    vars;
+  let mapping =
+    ( Numpy_checking.Typing.StringMap.of_seq
+        (List.to_seq (List.map (fun (x, v) -> (x, mk_int v)) vars)),
+      Numpy_checking.Typing.StringMap.empty,
+      Numpy_checking.Typing.StringMap.empty )
+  in
+  let state = Random.State.make [| 7 |] in
+  let pick l = List.nth l (Random.State.int state (List.length l)) in
+  let rec entry depth : entry =
+    if depth = 0 then
+      pick [ Id "a"; Id "b"; Id "n"; Id "m"; Int 0; Int 1; Int 2; Int (-1) ]
+    else
+      let e () = entry (depth - 1) in
+      match Random.State.int state 7 with
+      | 0 | 1 -> Add (e (), e ())
+      | 2 | 3 -> Sub (e (), e ())
+      | 4 -> Mul (e (), pick [ Id "n"; Id "m"; Int 2; Int (-1) ])
+      | _ -> Div (e (), pick [ Id "n"; Id "m"; Mul (Id "n", Id "m") ])
+  in
+  let floor a b = if a >= 0 then a / b else -((-a + b - 1) / b) in
+  let rec value env : entry -> int = function
+    | Id x -> List.assoc x env
+    | Int k -> k
+    | Add (a, b) -> value env a + value env b
+    | Sub (a, b) -> value env a - value env b
+    | Mul (a, b) -> value env a * value env b
+    | Div (a, b) -> floor (value env a) (value env b)
+    | _ -> assert false
+  in
+  let agrees e =
+    match expr_of_dim e mapping with
+    | Error _ -> true
+    | Ok z ->
+        List.for_all
+          (fun _ ->
+            let size () = 1 + Random.State.int state 6 in
+            let any () = Random.State.int state 25 - 8 in
+            let env =
+              [ ("a", any ()); ("b", any ()); ("n", size ()); ("m", size ()) ]
+            in
+            let z =
+              Z3.Expr.substitute z
+                (List.map (fun (_, v) -> mk_int v) vars)
+                (List.map (fun (x, _) -> n (List.assoc x env)) vars)
+            in
+            let z = Z3.Expr.simplify z None in
+            Z3.Expr.equal z (n (value env e))
+            ||
+            (Printf.printf "%s = %d, not %s\n" (string_of_entry e) (value env e)
+               (Z3.Expr.to_string z);
+             false))
+          (List.init 8 Fun.id)
+  in
+  let rounds =
+    match Sys.getenv_opt "QUOTIENTS" with
+    | Some k -> int_of_string k
+    | None -> 400
+  in
+  limit 10;
+  expect "rewritten quotients have the same values" (fun () ->
+      List.for_all agrees (List.init rounds (fun i -> entry (1 + (i mod 4)))));
+  limit timeout_ms;
+  (* and padding to a multiple is one *)
+  let e x = Result.get_ok (expr_of_dim x mapping) in
+  let modulo a b = Sub (a, Mul (b, Div (a, b))) in
+  let ceil = Div (Sub (Add (Id "a", Id "n"), Int 1), Id "n") in
+  List.iter
+    (fun (name, pad) ->
+      let padded = e (Div (Add (Id "a", pad), Id "n")) in
+      expect ("a // n, for a padded by " ^ name) (fun () ->
+          prove_int_eq padded (e ceil));
+      expect ("a multiple, for a padded by " ^ name) (fun () ->
+          prove_int_eq
+            (Z3.Arithmetic.mk_mul ctx [ padded; e (Id "n") ])
+            (e (Add (Id "a", pad)))))
+    [
+      ("-a % n", modulo (Sub (Int 0, Id "a")) (Id "n"));
+      ( "(n - a % n) % n",
+        modulo (Sub (Id "n", modulo (Id "a") (Id "n"))) (Id "n") );
+      ("a rounded up less a", Sub (Mul (ceil, Id "n"), Id "a"));
+    ]
