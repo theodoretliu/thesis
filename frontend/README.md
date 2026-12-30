@@ -215,6 +215,8 @@ In a file without jaxtyping, what isn't supported is a note and not an error (`p
 [docs/70-followed-networks.md](../docs/70-followed-networks.md).
 `hints.py` infers the type hints of constructors, and `vision.py` knows torchvision's datasets: see
 [docs/71-known-inputs.md](../docs/71-known-inputs.md).
+`nested.py` and `typenames.py` write out nested unpacking and named types: see
+[docs/72-recurrent-layers.md](../docs/72-recurrent-layers.md).
 
 ## Optional parameters
 

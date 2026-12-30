@@ -87,15 +87,17 @@ class Param:
     # stubs: a parameter that takes a tuple or list of this many arrays, like
     # cat's, passed as that many arguments
     items: int | None = None
+    fixed: bool = False  # every overload takes that many, so a tuple that's named will do
     # an Optional[int] or Optional[float] of __init__: a setting. It's always
     # passed, and this is what None is passed as (see Translator.setting)
     witness: Json | None = None
     # stubs: an int, or a tuple of two, like a size: passed as two ints, named
     # by pair_names
     pair: bool = False
-    # Tuple[int, int] in a user's function: passed as this many ints, named by
-    # item_names
+    # Tuple[int, int] in a user's function, or a tuple of arrays: passed as this many
+    # ints or arrays, named by item_names
     size: int | None = None
+    arrays: bool = False  # whether that's what they are
     same_as: str | None = None  # stubs: the parameter whose value is the default
     strings: list[str] | None = None  # stubs: it takes one of these, and isn't passed
     whole: bool = False  # stubs: int | float, for a number that has to be whole here
@@ -137,6 +139,20 @@ def ints_in(ann: ast.expr | None) -> int | None:
             return None
     elts = tuple_elements(ann)
     return len(elts) if elts and all(last_name(x) == "int" for x in elts) else None
+
+
+def arrays_in(ann: ast.expr | None) -> list[ast.expr] | None:
+    """The annotations in a tuple[Float[Tensor, "n"], ...] of arrays, if it's one."""
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        try:
+            ann = ast.parse(ann.value, mode="eval").body
+        except SyntaxError:
+            return None
+    elts = tuple_elements(ann)
+    arrays = elts and all(
+        isinstance(x, ast.Subscript) and last_name(x.value) in DTYPES for x in elts
+    )
+    return elts if arrays else None
 
 
 def last_name(node: ast.expr) -> str | None:
@@ -604,13 +620,29 @@ def build_signature(
             ir_params += [[n, ir.IntType()] for n in names]
             int_params.update(names)
             continue
+        elts = None if stub else arrays_in(ann)
+        if elts is not None:
+            if default is not None and default_value is not NONE:
+                raise FrontendError(
+                    f"{what} is a tuple of arrays; its default can only be None", arg
+                )
+            name = ir_name(arg.arg, ir.TupleType([]))
+            size = len(elts)
+            params.append(
+                Param(arg.arg, name, kind, default_value, False, optional, size=size, arrays=True)
+            )
+            for n, elt in zip(item_names(arg.arg, size), elts):
+                ir_params.append([n, typ_of(elt, scope, True, what)[0]])
+            continue
         whole = stub and ann is not None and ast.unparse(ann) == "int | float"
         if whole:
             ann = ann.left
         elts = tuple_elements(ann) if stub else None
         if elts is not None:
             # tensors: tuple[T, U] is an array parameter for each
-            params.append(Param(arg.arg, arg.arg, kind, default_value, False, items=len(elts)))
+            params.append(
+                Param(arg.arg, arg.arg, kind, default_value, False, optional, items=len(elts))
+            )
             for i, elt in enumerate(elts):
                 typ, _ = typ_of(elt, scope, True, what)
                 ir_params.append([f"{arg.arg}[{i}]", typ])

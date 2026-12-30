@@ -1327,7 +1327,7 @@ class BranchAttributes(unittest.TestCase):
             for t in iterate(slow)
             if isinstance(t, list) and t[:2] == ["Call", "torch.nn.functional.dropout"]
         )
-        self.assertEqual(dropout[2][1:], [["Scalar"], ["Lit", 1]])
+        self.assertEqual(dropout[2][1:], [["Scalar"], ["Lit", 1], ["Lit", 0]])
         fast = stmts(fs["Attn.forward[self.fast=True,self.training=False]"])
         sdpa = next(
             t

@@ -171,11 +171,19 @@ class LogSigmoid(Module):
 
 class Dropout1d(Module):
     def __init__(self, p: float = 0.5, inplace: bool = False) -> None: ...
+    @overload
     def forward(self, input: Shaped[Tensor, "b c l"]) -> Shaped[Tensor, "b c l"]: ...
+    @overload
+    def forward(self, input: Shaped[Tensor, "c l"]) -> Shaped[Tensor, "c l"]: ...
 
+# torch warns about any but 3 or 4 dims, and takes them
 class Dropout2d(Module):
     def __init__(self, p: float = 0.5, inplace: bool = False) -> None: ...
-    def forward(self, input: Shaped[Tensor, "b c h w"]) -> Shaped[Tensor, "b c h w"]: ...
+    def forward(self, input: Shaped[Tensor, "b c *A"]) -> Shaped[Tensor, "b c *A"]: ...
+
+class Dropout3d(Module):
+    def __init__(self, p: float = 0.5, inplace: bool = False) -> None: ...
+    def forward(self, input: Shaped[Tensor, "*A"]) -> Shaped[Tensor, "*A"]: ...
 
 class Softmax(Module):
     def __init__(self, dim: int) -> None: ...
@@ -210,6 +218,82 @@ class BatchNorm1d(Module):
     def forward(self, input: Float[Tensor, "b num_features l"]) -> Float[Tensor, "b num_features l"]: ...
     @overload
     def forward(self, input: Float[Tensor, "b num_features"]) -> Float[Tensor, "b num_features"]: ...
+
+# batch_first and bidirectional are bools, declared ints so that they're instance
+# dims, 0 or 1. the output has the input's first two dims in either order, and only
+# where the batch is among them depends on batch_first
+class RNN(Module):
+    input_size: int
+    hidden_size: int
+    num_layers: int
+    def __init__(self, input_size: int, hidden_size: int, num_layers: int = 1, nonlinearity: Literal["tanh", "relu"] = "tanh", bias: bool = True, batch_first: int = 0, dropout: float = 0.0, bidirectional: int = 0, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
+        assert input_size >= 1 and hidden_size >= 1 and num_layers >= 1
+    @overload
+    def forward(self, input: Float[Tensor, "n m input_size"], hx: Optional[Float[Tensor, "(1+bidirectional)*num_layers batch_first*n+(1-batch_first)*m hidden_size"]] = None) -> tuple[Float[Tensor, "n m (1+bidirectional)*hidden_size"], Float[Tensor, "(1+bidirectional)*num_layers batch_first*n+(1-batch_first)*m hidden_size"]]:
+        assert batch_first * m + (1 - batch_first) * n >= 1
+    @overload
+    def forward(self, input: Float[Tensor, "n input_size"], hx: Optional[Float[Tensor, "(1+bidirectional)*num_layers hidden_size"]] = None) -> tuple[Float[Tensor, "n (1+bidirectional)*hidden_size"], Float[Tensor, "(1+bidirectional)*num_layers hidden_size"]]:
+        assert n >= 1
+    def flatten_parameters(self) -> None: ...
+
+class GRU(Module):
+    input_size: int
+    hidden_size: int
+    num_layers: int
+    def __init__(self, input_size: int, hidden_size: int, num_layers: int = 1, bias: bool = True, batch_first: int = 0, dropout: float = 0.0, bidirectional: int = 0, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
+        assert input_size >= 1 and hidden_size >= 1 and num_layers >= 1
+    @overload
+    def forward(self, input: Float[Tensor, "n m input_size"], hx: Optional[Float[Tensor, "(1+bidirectional)*num_layers batch_first*n+(1-batch_first)*m hidden_size"]] = None) -> tuple[Float[Tensor, "n m (1+bidirectional)*hidden_size"], Float[Tensor, "(1+bidirectional)*num_layers batch_first*n+(1-batch_first)*m hidden_size"]]:
+        assert batch_first * m + (1 - batch_first) * n >= 1
+    @overload
+    def forward(self, input: Float[Tensor, "n input_size"], hx: Optional[Float[Tensor, "(1+bidirectional)*num_layers hidden_size"]] = None) -> tuple[Float[Tensor, "n (1+bidirectional)*hidden_size"], Float[Tensor, "(1+bidirectional)*num_layers hidden_size"]]:
+        assert n >= 1
+    def flatten_parameters(self) -> None: ...
+
+class LSTM(Module):
+    input_size: int
+    hidden_size: int
+    num_layers: int
+    def __init__(self, input_size: int, hidden_size: int, num_layers: int = 1, bias: bool = True, batch_first: int = 0, dropout: float = 0.0, bidirectional: int = 0, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
+        assert input_size >= 1 and hidden_size >= 1 and num_layers >= 1
+    @overload
+    def forward(self, input: Float[Tensor, "n m input_size"], hx: Optional[tuple[Float[Tensor, "(1+bidirectional)*num_layers batch_first*n+(1-batch_first)*m hidden_size"], Float[Tensor, "(1+bidirectional)*num_layers batch_first*n+(1-batch_first)*m hidden_size"]]] = None) -> tuple[Float[Tensor, "n m (1+bidirectional)*hidden_size"], tuple[Float[Tensor, "(1+bidirectional)*num_layers batch_first*n+(1-batch_first)*m hidden_size"], Float[Tensor, "(1+bidirectional)*num_layers batch_first*n+(1-batch_first)*m hidden_size"]]]:
+        assert batch_first * m + (1 - batch_first) * n >= 1
+    @overload
+    def forward(self, input: Float[Tensor, "n input_size"], hx: Optional[tuple[Float[Tensor, "(1+bidirectional)*num_layers hidden_size"], Float[Tensor, "(1+bidirectional)*num_layers hidden_size"]]] = None) -> tuple[Float[Tensor, "n (1+bidirectional)*hidden_size"], tuple[Float[Tensor, "(1+bidirectional)*num_layers hidden_size"], Float[Tensor, "(1+bidirectional)*num_layers hidden_size"]]]:
+        assert n >= 1
+    def flatten_parameters(self) -> None: ...
+
+# one step of them
+class RNNCell(Module):
+    input_size: int
+    hidden_size: int
+    def __init__(self, input_size: int, hidden_size: int, bias: bool = True, nonlinearity: Literal["tanh", "relu"] = "tanh", *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
+        assert input_size >= 0 and hidden_size >= 0
+    @overload
+    def forward(self, input: Float[Tensor, "b input_size"], hx: Optional[Float[Tensor, "b hidden_size"]] = None) -> Float[Tensor, "b hidden_size"]: ...
+    @overload
+    def forward(self, input: Float[Tensor, "input_size"], hx: Optional[Float[Tensor, "hidden_size"]] = None) -> Float[Tensor, "hidden_size"]: ...
+
+class GRUCell(Module):
+    input_size: int
+    hidden_size: int
+    def __init__(self, input_size: int, hidden_size: int, bias: bool = True, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
+        assert input_size >= 0 and hidden_size >= 0
+    @overload
+    def forward(self, input: Float[Tensor, "b input_size"], hx: Optional[Float[Tensor, "b hidden_size"]] = None) -> Float[Tensor, "b hidden_size"]: ...
+    @overload
+    def forward(self, input: Float[Tensor, "input_size"], hx: Optional[Float[Tensor, "hidden_size"]] = None) -> Float[Tensor, "hidden_size"]: ...
+
+class LSTMCell(Module):
+    input_size: int
+    hidden_size: int
+    def __init__(self, input_size: int, hidden_size: int, bias: bool = True, *, device: Optional[device] = None, dtype: Optional[dtype] = None) -> None:
+        assert input_size >= 0 and hidden_size >= 0
+    @overload
+    def forward(self, input: Float[Tensor, "b input_size"], hx: Optional[tuple[Float[Tensor, "b hidden_size"], Float[Tensor, "b hidden_size"]]] = None) -> tuple[Float[Tensor, "b hidden_size"], Float[Tensor, "b hidden_size"]]: ...
+    @overload
+    def forward(self, input: Float[Tensor, "input_size"], hx: Optional[tuple[Float[Tensor, "hidden_size"], Float[Tensor, "hidden_size"]]] = None) -> tuple[Float[Tensor, "hidden_size"], Float[Tensor, "hidden_size"]]: ...
 
 # with ceil_mode, a last window that starts in the image counts, though it ends
 # outside. (the min is the window count for either mode.) ceil_mode is a bool,

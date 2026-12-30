@@ -82,6 +82,7 @@ from .gather import Gathered
 from .ir import Json
 from .masks import Masks
 from .methods import Methods
+from .nested import without_nested
 from .shapes import Scope, ShapeError
 from .signatures import (
     NONE,
@@ -105,6 +106,7 @@ from .signatures import (
 )
 from .specialise import Generic, Raises, Specialiser
 from .tries import without_tries
+from .typenames import without_type_names
 from .values import Bounds, Values, by_name, finished, items_of
 
 # ---- stubs ----
@@ -378,6 +380,10 @@ def load_stubs(dirs: Sequence[Path]) -> Stubs:
                 load_stub_module(stubs, module, ast.parse(path.read_text(), str(path)))
             except FrontendError as e:
                 raise FrontendError(f"{path}:{e.line}: {e.message}") from None
+    for callee in stubs.functions.values():
+        takes = [p for ov in callee.overloads for p in ov.params if p.items is not None]
+        for p in takes:
+            p.fixed = {q.items for q in takes if q.name == p.name} == {p.items}
     return stubs
 
 
@@ -6196,7 +6202,7 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
         i, terms = bound[0]
         passed: list[Json] = []
         for p, t in zip(callee.overloads[i].params, terms):
-            if p.items is not None or p.pair:
+            if (p.items is not None or p.pair) and t is not NONE:
                 passed += t  # one argument for each array, or int
             elif t is not NONE and t is not OPAQUE:
                 passed.append(t)
@@ -6265,6 +6271,10 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
         if p.shape and isinstance(a, ast.Constant):
             raise BindError(f"`{p.name}` takes a tuple of ints")
         if p.items is not None:
+            if p.optional and self.none_value(a):
+                return lambda: NONE
+            if p.fixed and not isinstance(a, (ast.Tuple, ast.List)):
+                return lambda: self.sized(a, p, p.items)
             # overloads differ in how many arrays they take
             grid = self.grid(a)
             if grid is not None:
@@ -6291,23 +6301,26 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
         return lambda: self.arg_term(a, p)
 
     def sized(self, a: Arg, p: Param, n: int) -> list[Json]:
-        """The ints of an argument for a Tuple[int, int] parameter."""
+        """What's in an argument for a parameter that's a tuple, like Tuple[int, int]."""
+        what = f"a tuple of {n} {'arrays' if p.items is not None or p.arrays else 'ints'}"
         if isinstance(a, ast.Tuple) and not any(isinstance(x, ast.Starred) for x in a.elts):
             if len(a.elts) != n:
-                raise BindError(f"`{p.name}` takes a tuple of {n} ints, not of {len(a.elts)}")
+                raise BindError(f"`{p.name}` takes {what}, not of {len(a.elts)}")
             return [self.arg_term(x, None) for x in a.elts]
         if isinstance(a, (ast.Constant, ast.List)):
-            raise BindError(f"`{p.name}` takes a tuple of {n} ints")
+            raise BindError(f"`{p.name}` takes {what}")
         if self.before is None:
             raise FrontendError(
-                f"`{p.name}` takes a tuple of {n} ints: write it out, or name it before this",
+                f"`{p.name}` takes {what}: write it out, or name it before this",
                 None if isinstance(a, tuple) else a,
             )
         # unpacking it checks that there are n. no local can have these names
         text = a[0] if isinstance(a, tuple) else self.text(a)
         names = [f"({text})[{i}]" for i in range(n)]
         line = 0 if isinstance(a, tuple) else a.lineno
-        self.before.append(ir.At(line, text, ir.Unpack(names, self.arg_term(a, None))))
+        unpack = ir.At(line, text, ir.Unpack(names, self.arg_term(a, None)))
+        if unpack not in self.before[-1:]:  # each overload asks
+            self.before.append(unpack)
         return [ir.Var(x) for x in names]
 
     def none_value(self, a: Arg) -> bool:
@@ -7074,12 +7087,14 @@ def translate(
     except SyntaxError as e:
         t.errors.append(Error(e.lineno or 1, None, f"syntax error: {e.msg}"))
         return {"env": [], "functions": []}, t
+    without_type_names(tree)
     t.shapeless = plain.is_shapeless(tree)
     for e, wrong in vision.with_datasets(tree):
         t.errors.append(Error(e.lineno, toplevel.NAME, wrong))
     misuses, t.probabilities = kinds.find(tree, stubs)  # translating changes the tree
     t.misuses = {m.line: m for m in misuses}
     without_aliases(tree)
+    without_nested(tree)
     without_tries(tree)
     if t.shapeless:
         plain.without_hints(tree)

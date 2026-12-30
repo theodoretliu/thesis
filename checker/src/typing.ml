@@ -2415,6 +2415,14 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
         let inferable = function
           | Le (Int (0 | 1), (Id _ | Index _)) | Lt (Int 0, (Id _ | Index _)) ->
               true
+          | Le (Int (0 | 1), e) | Lt (Int 0, e) -> (
+              (* or of arithmetic that's one name at this call, like
+                 first * n + (1 - first) * m where first is 1 *)
+              match expr_of_dim ~positive:Z3utils.prove e mapping with
+              | Ok e ->
+                  let e = Z3.Expr.simplify e None in
+                  Z3.Expr.is_const e && not (Z3.Expr.is_numeral e)
+              | Error _ -> false)
           | _ -> false
         in
         let divides = function
