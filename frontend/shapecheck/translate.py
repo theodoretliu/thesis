@@ -73,6 +73,7 @@ from . import (
     plain,
     toplevel,
     training,
+    unrun,
     vision,
 )
 from .aliases import without_aliases
@@ -979,6 +980,8 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
         # or its specialisations (see specialise.py)
         self.origins: dict[str, list[str]] = {}
         self.specialised: dict[str, str] = {}  # a specialisation's class
+        self.tries: unrun.Tries | None = None  # if this is for networks that nothing runs
+        self.ran: set[str] = set()  # the networks whose forward is followed
         self.unused: set[str] = set()  # specialisations that no call here makes
         self.given: dict[str, dict[str, bool]] = {}  # the conditions it was chosen for
         self.functions_of: dict[str, dict[str, ast.expr]] = {}
@@ -1133,7 +1136,12 @@ class Translator(Dtypes, Batches, Values, Masks, Methods):
 
     def built_networks(self, tree: ast.Module) -> ast.Module:
         """The program with each network that it makes as a class of its own (see build.py)."""
+        if self.tries is not None:
+            tree = copy.copy(tree)
+            tree.body = [*tree.body, *unrun.made_by_default(tree)]
         tree, builder = build.networks(tree, self.qualname, self.stubs)
+        if self.tries is not None:
+            tree = unrun.program(tree, builder, self.qualname, self.tries)
         for label, wrong in builder.mistakes.values():
             self.errors.append(Error(wrong.node.lineno, f"{label}.__init__", wrong.why))
         self.specialised.update(builder.origin)
@@ -7100,11 +7108,14 @@ def translate(
     stubs: Stubs,
     filename: str = "<string>",
     without: dict[int, str | None] | None = None,
+    tries: unrun.Tries | None = None,
 ) -> tuple[Json, Translator]:
     """The program for a module, and the translator with its errors. without has
     the lines of the top level's statements to skip, with why, or None for those
-    with an error that's reported."""
+    with an error that's reported. If there are tries, it's the program for those
+    (see unrun.py)."""
     t = Translator(stubs, source)
+    t.tries = tries
     t.without = without or {}
     try:
         tree = ast.parse(source, filename)

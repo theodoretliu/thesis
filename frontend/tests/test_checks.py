@@ -5170,7 +5170,7 @@ class Training(Checks):
             with self.subTest(optimizer):
                 self.rejects(self.step(optimizer=optimizer), message)
         for line, message in [
-            ("net(x).backward()", "Precondition not provable: prod(A) = n * 1 = 1"),
+            ("net(x).backward()", "Precondition not provable: prod(A) = n = 1"),
             ("net(x).item()", "Precondition not provable"),
             ("opt.zero_grads()", "`opt` is a `SGD`, which has no `zero_grads`"),
             ("s = torch.optim.lr_scheduler.StepLR(net, 30)", "takes an optimizer"),

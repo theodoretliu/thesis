@@ -14,9 +14,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import calls, gather, ir, toplevel, values, vision
+from . import calls, gather, ir, toplevel, unrun, values, vision
 from .signatures import FrontendError
-from .translate import Stubs, load_stubs, translate
+from .translate import Stubs, Translator, load_stubs, translate
 
 FRONTEND = Path(__file__).resolve().parent.parent
 DEFAULT_STUBS = FRONTEND / "stubs"
@@ -32,6 +32,7 @@ class Report:
     inferred: dict[str, list[str]]  # preconditions the checker added, e.g. n >= 0
     top_level: bool  # whether any code at the top level of the file was checked
     followed: list[str]  # functions that were checked where the top level calls them
+    tried: list[str]  # networks that nothing here runs, and that work on some input
 
 
 def checker_path(explicit: str | None = None) -> Path:
@@ -137,6 +138,10 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
         t.errors = t2.errors
         rerun = [r for r in run_checker(again, checker) if r["name"] == toplevel.NAME]
         top.update(rerun[0] if rerun else {"error": None, "fails": None})
+    tried: list[str] = []
+    if t.shapeless and not t.errors:
+        wrong_networks, tried = unrun_networks(source, stubs, path, checker, t)
+        errors += wrong_networks
     # an assert that can't hold in one case is what rules the case out. it's an error
     # if there's one in all of them
     bodies = {f["name"] for f in program["functions"] if f["body"] is not None}
@@ -269,9 +274,47 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
         checked=checked,
         top_level=t.top_level,
         followed=sorted(t.followed.functions),
+        tried=tried,
         passed=passed,
         inferred=inferred,
     )
+
+
+def unrun_networks(
+    source: str, stubs: Stubs, path: Path, checker: Path, t: Translator
+) -> tuple[list[tuple[int, str]], list[str]]:
+    """The errors of networks that the file never runs, and those that work on some
+    input (see unrun.py)."""
+    tries = unrun.Tries(set(t.ran))
+    errors, tried = [], []
+    for _ in range(2):
+        program, t2 = translate(source, stubs, str(path), None, tries)
+        names = {x.name() for x in tries.tries}
+        for f in program["functions"]:
+            if f["name"] not in names and not f["name"].endswith(".__init__"):
+                f["body"] = None
+        if not names.intersection(f["name"] for f in program["functions"]):
+            break
+        # the usual sizes first: the others are only needed if a network fails on those
+        usual = {x.name() for x in tries.tries if x.usual}
+        functions = program["functions"]
+        for chosen in dict.fromkeys((frozenset(usual), frozenset(names))):
+            some = [{**f, "body": None} if f["name"] in names - chosen else f for f in functions]
+            results = run_checker({**program, "functions": some}, checker)
+            now = [x for x in tries.tries if x.name() in chosen]
+            more, wrong, fine = unrun.outcome(functions, results, now)
+            if len(set(fine)) == len({x.network for x in tries.tries}):
+                break
+        tried += [t2.specialised.get(x, x) for x in fine]
+        for network, error in wrong.items():
+            m = re.match(r"in .*?, line (\d+), (.*)", error, re.S)
+            if m:
+                name = f"{t2.specialised.get(network, network)}.forward"
+                errors.append((int(m.group(1)), f"in {name}, for any input, {m.group(2)}"))
+        tries.tries = more
+        if not more:
+            break
+    return errors, sorted(set(tried))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -308,6 +351,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 n = report.checked
                 top = " and the top level" if report.top_level else ""
                 calls = f", and calls to {', '.join(report.followed)}" if report.followed else ""
+                if report.tried:
+                    calls += f", and there are inputs for {', '.join(report.tried)}"
                 print(f"{path}: ok ({n} function{'' if n == 1 else 's'}{top} checked{calls})")
         return 1 if failed else 0
     except FrontendError as e:

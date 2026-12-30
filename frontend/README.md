@@ -219,6 +219,8 @@ In a file without jaxtyping, what isn't supported is a note and not an error (`p
 [docs/72-recurrent-layers.md](../docs/72-recurrent-layers.md).
 `build.py` runs the constructors of networks without annotations on what the script gives them: see
 [docs/73-built-networks.md](../docs/73-built-networks.md).
+`unrun.py` tries the networks that nothing runs on some inputs: see
+[docs/74-unrun-networks.md](../docs/74-unrun-networks.md).
 
 ## Optional parameters
 

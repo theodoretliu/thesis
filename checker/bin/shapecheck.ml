@@ -2,10 +2,13 @@
    print one result per function as JSON:
      {"results": [{"name": "f", "error": null | "message",
                    "inferred": ["n >= 0", ...], "assumed": [...],
-                   "fails": null | "message"}, ...]}
+                   "fails": null | "message",
+                   "steps": n, "always": bool}, ...]}
    inferred lists the preconditions the checker added to f's signature, and
    assumed what it assumed of ints whose values it doesn't model. fails says
-   which assert always stops the function, which isn't an error by itself. the
+   which assert always stops the function, which isn't an error by itself. steps
+   and always are only there with an error: how many statements were reached, and whether
+   it's there whatever the function's arguments are, if it gets there. the
    exit code is 0 when everything checks, 1 when something doesn't, and 2 when
    the input isn't valid IR.
    with --derivation, the output also has the choices made in checking each
@@ -451,20 +454,35 @@ let () =
                              (fun c -> `String (string_of_inferred c))
                              cs)
                       in
+                      let steps, always =
+                        Option.value ~default:(0, None)
+                          (Hashtbl.find_opt stopped name)
+                      in
+                      let reached =
+                        match error with
+                        | None -> []
+                        | Some e ->
+                            let ends m = String.ends_with ~suffix:m e in
+                            [
+                              ("steps", `Int steps);
+                              ( "always",
+                                `Bool
+                                  (Option.fold ~none:false ~some:ends always) );
+                            ]
+                      in
+                      let message = function
+                        | Some m -> `String m
+                        | None -> `Null
+                      in
                       `Assoc
-                        [
-                          ("name", `String name);
-                          ( "error",
-                            match error with
-                            | Some m -> `String m
-                            | None -> `Null );
-                          ("inferred", facts inferred);
-                          ("assumed", facts assumed);
-                          ( "fails",
-                            match Hashtbl.find_opt failing name with
-                            | Some m -> `String m
-                            | None -> `Null );
-                        ])
+                        ([
+                           ("name", `String name);
+                           ("error", message error);
+                           ("inferred", facts inferred);
+                           ("assumed", facts assumed);
+                           ("fails", message (Hashtbl.find_opt failing name));
+                         ]
+                        @ reached))
                     results) );
            ]
           @ derivation)

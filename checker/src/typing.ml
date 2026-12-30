@@ -160,7 +160,12 @@ let rec string_of_expr (e : Z3.Expr.expr) : string =
           | None -> Z3.Expr.to_string e)
       | Z3enums.OP_ADD -> infix "+"
       | Z3enums.OP_SUB -> infix "-"
-      | Z3enums.OP_MUL -> infix "*"
+      | Z3enums.OP_MUL -> (
+          let one a = Z3utils.determined_int a = Some 1 in
+          match List.filter (fun a -> not (one a)) args with
+          | [] -> "1"
+          | [ a ] -> string_of_expr a
+          | args -> String.concat " * " (List.map operand args))
       | Z3enums.OP_IDIV -> infix "//"
       | Z3enums.OP_UMINUS -> "-" ^ operand (List.hd args)
       | Z3enums.OP_LE -> infix "<="
@@ -657,6 +662,8 @@ let learn (fact : Z3.Expr.expr) : unit =
   Z3utils.add [ fact ];
   Option.iter (fun r -> divides_seen := r :: !divides_seen) (divides_args fact)
 
+let is_number (e : Z3.Expr.expr) : bool = Z3utils.determined_int e <> None
+
 (* the factors left of total and of rest once each factor of rest that
    provably equals one of total's cancels it. one that's known to divide one of
    total's leaves the quotient: h * w // n is h // n * w, if h % n == 0 *)
@@ -689,7 +696,10 @@ let cancel_factors (total : Z3.Expr.expr) (rest : Z3.Expr.expr) :
     | None -> (ts, f :: unmatched)
   in
   let ts, unmatched = List.fold_left divided (ts, []) unmatched in
-  cancel Z3utils.prove_int_eq ts [] unmatched
+  let left, unmatched = cancel Z3utils.prove_int_eq ts [] unmatched in
+  (* one that's only the same number as another because of what's assumed *)
+  let gone = List.filter (fun t -> not (List.memq t left)) ts in
+  (Z3utils.times_number 1 ~numbers:(List.filter is_number gone) left, unmatched)
 
 (* total // rest, for a positive rest, where rest's factors are some of
    total's: (d * h) // h = d, which the solver can't always find. a number
@@ -704,8 +714,9 @@ let cancelled (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
     let times = List.fold_left (fun a t -> a * Option.get (value t)) 1 in
     let n = times numbers and k = times unmatched in
     if k = 0 || n mod k <> 0 then None
-    else if n = k then Some (product others)
-    else Some (product (mk_int_numeral (n / k) :: others))
+    else
+      let numbers = numbers @ unmatched in
+      Some (product (Z3utils.times_number (n / k) ~numbers others))
 
 (* whether a sum is written with a minus first, like 1 - t. which of its terms is
    first doesn't matter, as long as it's the same one for t - 1 *)
@@ -867,6 +878,61 @@ let length_expr (l : string list) : Z3.Expr.expr =
   Z3.Arithmetic.mk_add Z3utils.ctx
     (mk_int_numeral (List.length dims) :: List.map Z3utils.rank_of_list lists)
 
+(* why an argument doesn't match. Fixed: two sizes differ, and neither depends on
+   any size that isn't known, like a layer's 64 given another layer's 32. so
+   whatever a function is given, a call that gets there fails. (what a stub
+   asserts may be more than PyTorch needs, so that's never Fixed.) Rank: there are
+   too many or too few dims, or it's an int and not an array. Unsure: anything else. *)
+type reason = Fixed | Rank | Unsure
+
+(* those of the call being matched, one for each way that was tried *)
+let reasons : reason list ref = ref []
+
+(* what's known of the error messages of this statement *)
+let judged : (string, reason) Hashtbl.t = Hashtbl.create 16
+
+let judge (message : string) : unit =
+  Hashtbl.replace judged message
+    (if !reasons = [] || List.mem Unsure !reasons then Unsure
+     else if List.mem Fixed !reasons then Fixed
+     else Rank)
+
+(* the number that a size is by definition, not by what's assumed of others *)
+let fixed_size (e : Z3.Expr.expr) : string option =
+  let e = Z3utils.written_out e in
+  if Z3.Arithmetic.is_int_numeral e then
+    Some (Z3.Arithmetic.Integer.numeral_to_string e)
+  else None
+
+let sizes_clash (a : Z3.Expr.expr) (b : Z3.Expr.expr) : bool =
+  match (fixed_size a, fixed_size b) with
+  | Some a, Some b -> a <> b
+  | _ -> false
+
+let dims_clash (a : string list) (b : string list) : bool =
+  let single = List.for_all (fun d -> not (Z3utils.is_list_var d)) in
+  List.compare_lengths a b = 0
+  && single a && single b
+  && List.exists2
+       (fun x y -> sizes_clash (Z3utils.mk_int x) (Z3utils.mk_int y))
+       a b
+
+(* the message in m, which may start with where it's from, of a Fixed error *)
+let fixed_in (m : string) : string option =
+  Hashtbl.fold
+    (fun message why found ->
+      if why = Fixed && String.ends_with ~suffix:message m then Some message
+      else found)
+    judged None
+
+let raise_judged (why : reason) (message : string) : 'a =
+  reasons := [ why ];
+  judge message;
+  raise (TypeError message)
+
+(* whether the last dims that didn't broadcast were two such sizes *)
+let broadcast_clash = ref false
+
 (* right-aligned numpy broadcasting of two dimension lists. each aligned pair
    must provably be equal or have a 1; the result is ite(x = 1, y, x) *)
 let broadcast_pair (a : string list) (b : string list) : string list option =
@@ -896,7 +962,12 @@ let broadcast_pair (a : string list) (b : string list) : string list option =
           not
             (Z3utils.prove
                (Z3.Boolean.mk_or Z3utils.ctx [ eq ex ey; eq ex one; eq ey one ]))
-        then None
+        then (
+          broadcast_clash :=
+            sizes_clash ex ey
+            && fixed_size ex <> Some "1"
+            && fixed_size ey <> Some "1";
+          None)
         else
           let r =
             if Z3utils.prove_int_eq ex ey || Z3utils.prove_int_eq ey one then x
@@ -1035,8 +1106,9 @@ let best_failure : failure option ref = ref None
 (* what is being matched, e.g. "parameter X", with its type and argument *)
 let current_params : (string * typ * arg) array ref = ref [||]
 
-let fail (restfunargstyps : (string * typ) list) (message : unit -> string) :
-    'a option =
+let fail ?(why = Unsure) (restfunargstyps : (string * typ) list)
+    (message : unit -> string) : 'a option =
+  reasons := why :: !reasons;
   let index = Array.length !current_params - List.length restfunargstyps - 1 in
   (match !best_failure with
   | Some best when best.param_index >= index -> ()
@@ -1106,7 +1178,7 @@ and check_and_update_mapping (curr_typ : typ) (l2 : arg)
     (mapping : mapping_type) (restfunargstyps : (string * typ) list)
     (restargtyps : arg list) : mapping_type option =
   let mismatch () =
-    fail restfunargstyps (fun () ->
+    fail ~why:Rank restfunargstyps (fun () ->
         match curr_typ with
         | Nparray _ -> "expected an array"
         | TypeShape _ -> "expected a shape"
@@ -1154,7 +1226,10 @@ and check_and_update_mapping (curr_typ : typ) (l2 : arg)
         match (l1, l2) with
         | [], [] -> check_app' restfunargstyps restargtyps mapping
         | [], extra ->
-            fail restfunargstyps (fun () ->
+            let why =
+              if List.exists Z3utils.is_list_var extra then Unsure else Rank
+            in
+            fail ~why restfunargstyps (fun () ->
                 Printf.sprintf
                   "%d more dimension(s) than the signature allows: %s"
                   (List.length extra) (string_of_dims extra))
@@ -1175,7 +1250,20 @@ and check_and_update_mapping (curr_typ : typ) (l2 : arg)
                 with_unfolding ~right:true x (fun () -> with_unfoldings l2))
               (List.filter Z3utils.can_unfold l2)
       in
-      with_unfoldings l2
+      let one_dim = function
+        | Spread _ | Broadcast _ | Broadcasted _ | Drop _ | Keep _ | Permute _
+        | Swap _ | SetAt _ | InsertAt _ ->
+            false
+        | _ -> true
+      in
+      let earlier = !reasons in
+      let found = with_unfoldings l2 in
+      if
+        found = None && List.for_all one_dim l1
+        && (not (List.exists Z3utils.is_list_var l2))
+        && List.compare_lengths l1 l2 <> 0
+      then reasons := Rank :: earlier;
+      found
   (* no other pairing is well-typed *)
   | _, _ -> mismatch ()
 
@@ -1184,12 +1272,18 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
     ((var_mapping, spread_mapping, param_mapping) as mapping : mapping_type)
     (* the mappings thus far *) (restfunargstyps : (string * typ) list)
     (restargtyps : arg list) (restentries : entry list) : mapping_type option =
-  let fail_here message = fail restfunargstyps message in
+  let fail_here ?why message = fail ?why restfunargstyps message in
   let too_few () =
-    fail_here (fun () -> "ran out of dimensions matching " ^ string_of_entry s1)
+    fail_here ~why:Rank (fun () ->
+        "ran out of dimensions matching " ^ string_of_entry s1)
   in
-  let expected_got (expected : unit -> string) (got : string) =
-    fail_here (fun () ->
+  let expected_got ?value (expected : unit -> string) (got : string) =
+    let why =
+      match value with
+      | Some e when sizes_clash e (Z3utils.mk_int got) -> Fixed
+      | _ -> Unsure
+    in
+    fail_here ~why (fun () ->
         "expected " ^ expected () ^ ", got " ^ string_of_dim got)
   in
   let continue_with t mapping =
@@ -1247,7 +1341,7 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
       | [], _ -> too_few ()
       | h :: t, Some v when Z3utils.prove_int_eq v (Z3utils.mk_int h) ->
           continue_with t mapping
-      | h :: _, Some v -> expected_got (fun () -> with_value x v) h
+      | h :: _, Some v -> expected_got ~value:v (fun () -> with_value x v) h
       | h :: _, None ->
           expected_got (fun () -> x ^ " (an int of unknown value)") h
       end
@@ -1297,7 +1391,7 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
               (* if we mapped variable already, then try to prove it's equal to what's already stored *)
               if Z3utils.prove_int_eq exp (Z3utils.mk_int h) then
                 continue_with t mapping
-              else expected_got (fun () -> with_value x exp) h
+              else expected_got ~value:exp (fun () -> with_value x exp) h
           end
       end
   | Add _ | Sub _ | Mul _ | Div _ | Min _ | Max _ | Prod _ | Rank _ | Index _ ->
@@ -1309,7 +1403,9 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
           | Ok expr_e when Z3utils.prove_int_eq expr_e (Z3utils.mk_int h) ->
               continue_with t mapping
           | Ok expr_e ->
-              expected_got (fun () -> with_value (string_of_entry s1) expr_e) h
+              expected_got ~value:expr_e
+                (fun () -> with_value (string_of_entry s1) expr_e)
+                h
           | Error err -> fail_here (fun () -> show_dim_error err))
       end
   | Spread v ->
@@ -1347,7 +1443,8 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
           begin match strip_equal_prefix l s2 with
           | Some back -> continue_with back mapping
           | None ->
-              fail_here (fun () ->
+              let why = if dims_clash l s2 then Fixed else Unsure in
+              fail_here ~why (fun () ->
                   "expected *" ^ v ^ " = " ^ string_of_dims l ^ " next, got "
                   ^ string_of_dims s2)
           end
@@ -1385,7 +1482,8 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
           match strip_equal_prefix l s2 with
           | Some back -> continue_with back mapping
           | None ->
-              fail_here (fun () ->
+              let why = if dims_clash l s2 then Fixed else Unsure in
+              fail_here ~why (fun () ->
                   "expected " ^ string_of_entry s1 ^ " = " ^ string_of_dims l
                   ^ " next, got " ^ string_of_dims s2))
       end
@@ -1400,7 +1498,8 @@ and check_and_update_individual_mapping (s1 : entry) (* the signature's type *)
           if prove_int_eq (mk_int_numeral i) (mk_int h) then
             continue_with t mapping
           (* we can't prove it, fail *)
-            else expected_got (fun () -> string_of_int i) h
+            else
+            expected_got ~value:(mk_int_numeral i) (fun () -> string_of_int i) h
       end
   | Broadcast s ->
       (* as in jaxtyping, the dims must broadcast to *s: fewer dims are fine,
@@ -1806,8 +1905,8 @@ let quotient (total : Z3.Expr.expr) (rest : Z3.Expr.expr) : Z3.Expr.expr option
           List.fold_left (fun a v -> a * Option.get v) 1 (values numbers)
         in
         if divisor <> 0 && n mod divisor = 0 then
-          let k = n / divisor in
-          Some (product (if k = 1 then others else mk_int_numeral k :: others))
+          let numbers = numbers @ unmatched in
+          Some (product (Z3utils.times_number (n / divisor) ~numbers others))
         else None
     | _ -> None
   in
@@ -1881,7 +1980,12 @@ let infer_size (x : string) (total : Z3.Expr.expr) (product : Z3.Expr.expr) :
     let q = quotient total rest in
     let () =
       match q with
-      | Some q -> Z3utils.define_dim x q
+      | Some q ->
+          let of_ e = List.map Z3.Expr.to_string (Z3utils.unknowns e) in
+          let known = of_ rest @ of_ q in
+          if List.exists (fun x -> not (List.mem x known)) (of_ total) then
+            Hashtbl.replace Z3utils.relative x ();
+          Z3utils.define_dim x q
       | None ->
           if
             not
@@ -1972,12 +2076,15 @@ let rec check_ret_type_with_mapping (rettyp : typ)
                 args @ check_ret_type_with_mapping' t
             | Drop _ | Keep _ | Broadcasted _ | Permute _ | Swap _ | SetAt _
             | InsertAt _ ->
-                begin match derived_dims h mapping with
+                begin match
+                  broadcast_clash := false;
+                  derived_dims h mapping
+                with
                 | None ->
-                    raise
-                      (TypeError
-                         ("Cannot compute " ^ string_of_entry h ^ " for "
-                        ^ explain_spreads h mapping))
+                    raise_judged
+                      (if !broadcast_clash then Fixed else Unsure)
+                      ("Cannot compute " ^ string_of_entry h ^ " for "
+                     ^ explain_spreads h mapping)
                 | Some res -> res @ check_ret_type_with_mapping' t
                 end
             | Int i ->
@@ -2328,6 +2435,7 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
        about them alone, so the shapes being matched may rely on it *)
     assume_invariant sg (StringMap.empty, StringMap.empty, param_mapping);
     best_failure := None;
+    reasons := [];
     current_params :=
       Array.of_list
         (List.map2
@@ -2341,11 +2449,13 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
     | None ->
         sig_progress :=
           Option.fold ~none:0 ~some:(fun f -> f.param_index) !best_failure;
-        raise
-          (TypeError
-             (match !best_failure with
-             | Some f -> "Could not type check: " ^ f.message ()
-             | None -> "Could not type check"))
+        let message =
+          match !best_failure with
+          | Some f -> "Could not type check: " ^ f.message ()
+          | None -> "Could not type check"
+        in
+        judge message;
+        raise (TypeError message)
     | Some mapping ->
         sig_progress := List.length sg.params;
         (* a -1 in an argument's shape is determined by an equation the
@@ -2530,7 +2640,7 @@ let check_sig (sg : signature) (argtyps : arg list) : arg =
             | Ok e when lower_bound c && prove_or_infer e -> ()
             | Ok e when apart c e -> ()
             | Ok _ when (inferred || divides c || within c) && relates c -> ()
-            | Ok _ ->
+            | Ok e ->
                 raise
                   (TypeError
                      ("Precondition not provable: " ^ string_of_constr c mapping))
@@ -2640,22 +2750,29 @@ let check_overload_sigs (overloads : signature list) (argtyps : arg list) : arg
       in
       let best = List.fold_left (fun m (p, _) -> max m p) min_int errors in
       let hidden = List.length (List.filter (fun (p, _) -> p < best) errors) in
-      raise
-        (TypeError
-           ("No overload matches the arguments:"
-           ^ String.concat ""
-               (List.mapi
-                  (fun i (p, msg) ->
-                    if p = best then
-                      Printf.sprintf "\n  overload %d: %s" (i + 1) msg
-                    else "")
-                  errors)
-           ^
-           if hidden = 0 then ""
-           else
-             Printf.sprintf
-               "\n  (%d other overload%s failed at an earlier parameter)" hidden
-               (if hidden = 1 then "" else "s")))
+      let message =
+        "No overload matches the arguments:"
+        ^ String.concat ""
+            (List.mapi
+               (fun i (p, msg) ->
+                 if p = best then
+                   Printf.sprintf "\n  overload %d: %s" (i + 1) msg
+                 else "")
+               errors)
+        ^
+        if hidden = 0 then ""
+        else
+          Printf.sprintf
+            "\n  (%d other overload%s failed at an earlier parameter)" hidden
+            (if hidden = 1 then "" else "s")
+      in
+      reasons :=
+        List.map
+          (fun (_, m) ->
+            Option.value ~default:Unsure (Hashtbl.find_opt judged m))
+          errors;
+      judge message;
+      raise (TypeError message)
 
 let check_overloads (overloads : funtyp list) (argtyps : arg list) : arg =
   check_overload_sigs (List.map sig_of_funtyp overloads) argtyps
@@ -4088,12 +4205,23 @@ let look_up (env : (string * callee) list) (f : string) : callee option =
    never gets a shape wrong. it may be a case that a caller can't choose *)
 let failing : (string, string) Hashtbl.t = Hashtbl.create 16
 
+(* for each function checked last that has an error: how many statements were
+   checked before it, and the message if the error is there whatever the function is
+   given, if it gets that far (see Fixed) *)
+let stopped : (string, int * string option) Hashtbl.t = Hashtbl.create 16
+let passed_statements = ref 0
+
 let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
     constr list * constr list * entry option list =
   Hashtbl.remove failing fd.name;
+  Hashtbl.remove stopped fd.name;
+  passed_statements := 0;
   let in_fn what f =
     try f () with
-    | TypeError m -> raise (TypeError ("in " ^ fd.name ^ what ^ ": " ^ m))
+    | TypeError m ->
+        if not (Hashtbl.mem stopped fd.name) then
+          Hashtbl.replace stopped fd.name (!passed_statements, fixed_in m);
+        raise (TypeError ("in " ^ fd.name ^ what ^ ": " ^ m))
     | KindError m -> raise (KindError ("in " ^ fd.name ^ what ^ ": " ^ m))
   in
   in_fn "" (fun () -> check_signature fd.sg);
@@ -4490,6 +4618,9 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
   and steps ?at ~loop locals kinds mapping = function
     | [] -> Some locals
     | At (line, text, stmt) :: rest ->
+        incr passed_statements;
+        Hashtbl.reset judged;
+        Hashtbl.remove stopped fd.name;
         walk ~at:(line, text) ~loop locals kinds mapping (stmt :: rest)
     | stmt :: rest -> (
         let label =

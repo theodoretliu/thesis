@@ -113,6 +113,11 @@ let model : unit -> Z3.Model.model option =
    never reused, so a definition holds wherever its name is in scope *)
 let definitions : (string, Z3.Expr.expr) Hashtbl.t = Hashtbl.create 16
 
+(* the dims whose definitions were found with what's assumed of others, like the
+   -1 in x.view(b, -1) where x is [b, 8, h, w] and h and w are 32 here. it isn't
+   8 * 32 * 32 by definition, so written_out leaves them as they are *)
+let relative : (string, unit) Hashtbl.t = Hashtbl.create 16
+
 (* e over dims and ints that weren't computed from others, in Z3's normal form:
    what's computed the same way from the same dims is written the same way *)
 let full_definitions : (string, Z3.Expr.expr) Hashtbl.t = Hashtbl.create 64
@@ -123,6 +128,7 @@ let written_out (e : Z3.Expr.expr) : Z3.Expr.expr =
       let name = Z3.Expr.to_string e in
       match Hashtbl.find_opt full_definitions name with
       | Some e' -> e'
+      | None when Hashtbl.mem relative name -> e
       | None -> (
           match Hashtbl.find_opt definitions name with
           | None -> e
@@ -156,9 +162,10 @@ let unknowns (e : Z3.Expr.expr) : Z3.Expr.expr list =
       else if Z3.Arithmetic.is_int_numeral e || not (Z3.Arithmetic.is_int e)
       then acc
       else
-        match Hashtbl.find_opt definitions (Z3.Expr.to_string e) with
-        | Some e' -> go acc e'
-        | None -> e :: acc)
+        let name = Z3.Expr.to_string e in
+        match Hashtbl.find_opt definitions name with
+        | Some e' when not (Hashtbl.mem relative name) -> go acc e'
+        | _ -> e :: acc)
   in
   List.rev (go [] e)
 
@@ -270,6 +277,19 @@ let add_to_solver (e : Z3.Expr.expr) =
   Option.iter (label_dim new_var_name) label;
   define new_var_name e;
   new_var_name
+
+(* k times others. k was computed from the values of numbers, which may be what's
+   assumed here of sizes that aren't known: then it's relative (see above) *)
+let times_number (k : int) ~(numbers : Z3.Expr.expr list)
+    (others : Z3.Expr.expr list) : Z3.Expr.expr list =
+  let known e = Z3.Arithmetic.is_int_numeral (written_out e) in
+  if List.for_all known numbers then
+    if k = 1 then others else mk_int_numeral k :: others
+  else
+    let name = mk_string () in
+    Hashtbl.replace relative name ();
+    define name (mk_int_numeral k);
+    mk_int name :: others
 
 (* a name for what may turn out to be a dim, e.g. a loop's guess at one.
    nothing has that size yet, so it isn't known to be natural *)

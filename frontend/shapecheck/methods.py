@@ -62,6 +62,8 @@ class Methods:
             raise FrontendError(message, e)
         if inst is not None and f"{inst.cls.name}.__init__" in self.broken:
             raise FrontendError(f"what `{inst.cls.name}.__init__` makes isn't known", e)
+        if inst is not None:
+            self.ran.add(inst.cls.name)
         call = (id(e), key, repr([a if isinstance(a, tuple) else id(a) for a in args]))
         for before, same, result in self.gave:
             if before is self.before and same == call:
