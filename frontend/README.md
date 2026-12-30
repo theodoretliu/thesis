@@ -479,6 +479,8 @@ same syntax as user code, plus what library signatures need and jaxtyping can't 
 - Asserts in the body are preconditions (`assert prod(A) == prod(B)`, or `assert broadcasts(A, B)` for
   `expand`), or postconditions if they mention
   an existential (`assert m <= n` for `unique`).
+- `assert input.max() < n` says how large the ints in an array may be, for the calls where that's known
+  (see [docs/60-values.md](../docs/60-values.md)).
 - `Optional[T]` parameters, as in user code: `layer_norm`'s `weight` and `bias`. A call with `None` goes to
   the stub's case without it, e.g. `torch.nn.functional.layer_norm[bias=None]`.
 - A class with nothing in it, like `class device: ...`, is a kind of value that isn't a shape. A parameter

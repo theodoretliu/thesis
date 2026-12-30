@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import calls, ir, toplevel
+from . import calls, ir, toplevel, values
 from .signatures import FrontendError
 from .translate import Stubs, load_stubs, translate
 
@@ -120,9 +120,6 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
         if not limit:
             errors.append((line, f"in {m.group(1)}, {m.group(3)}"))
         again, t2 = translate(source, stubs, str(path), found)
-        for f in again["functions"]:
-            if f["name"] != toplevel.NAME:
-                f["body"] = None
         t.notes = [n for n in t2.notes]
         t.top_level = t2.top_level
         errors += [
@@ -230,7 +227,7 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
         for fn in followed:
             if fn.lineno <= line <= (fn.end_lineno or fn.lineno):
                 message = message.replace(f"in {toplevel.NAME}", f"in {fn.name}", 1)
-        return line, calls.unmarked(message)
+        return line, values.said(calls.unmarked(message))
 
     errors, notes = [place(*e) for e in errors], [place(*n) for n in notes]
     errors.sort(key=lambda e: e[0])

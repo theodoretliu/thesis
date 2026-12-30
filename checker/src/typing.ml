@@ -5246,9 +5246,13 @@ let check_body ~(infer : bool) (env : (string * callee) list) (fd : fundef) :
       let facts k named =
         List.map (fun (x, e) -> (at_least k e, Le (Int k, Id x))) named
       in
+      (* the largest value in an array, x.max(), is no size: it's -1 if the
+         caller doesn't know it, which mustn't be an error *)
+      let sizes =
+        List.filter (fun (x, _) -> not (String.contains x '(')) int_params
+      in
       let candidates =
-        facts 1 (StringMap.bindings var_mapping)
-        @ facts 1 int_params @ facts 0 int_params
+        facts 1 (StringMap.bindings var_mapping) @ facts 1 sizes @ facts 0 sizes
       in
       let names =
         List.map

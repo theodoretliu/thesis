@@ -24,6 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CHECKER = ROOT / "checker/_build/default/bin/shapecheck.exe"
 
+TIMEOUTS = (10_000, 60_000)  # milliseconds for a step
+UNPROVED = "a step isn't proved"
+
 RUN = "its signature has a run of dims that broadcasts, in a parameter"
 OVER = "a comprehension over a shape"
 BLOCK = "norm_layer=nn.LayerNorm,act_layer=nn.GELU"
@@ -125,15 +128,21 @@ def confirm(o, path, forge=None):
         derivation = pathlib.Path(tmp, "derivation.json")
         program.write_text(p.stdout)
         derivation.write_text(json.dumps(answers))
-        q = subprocess.run(
-            [o.confirm, program, derivation, "--json", "--z3", o.z3],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-    if q.returncode not in (0, 1):
-        sys.exit(f"{path}: {q.stderr}")
-    said = {v["name"]: v for v in map(json.loads, q.stdout.splitlines())}
+        # Z3's time limit is by the clock, so on a busy machine it may give up on a
+        # step that it can prove. more time can't make it prove a wrong one
+        for ms in TIMEOUTS:
+            q = subprocess.run(
+                [o.confirm, program, derivation, "--json", "--z3", o.z3]
+                + ["--timeout", str(ms)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if q.returncode not in (0, 1):
+                sys.exit(f"{path}: {q.stderr}")
+            said = {v["name"]: v for v in map(json.loads, q.stdout.splitlines())}
+            if forge or not any(UNPROVED in (v["why"] or "") for v in said.values()):
+                break
     if forge == "conditions":
         said = {f: v for f, v in said.items() if f in forged}
     return {r["name"]: r for r in answers["results"]}, said

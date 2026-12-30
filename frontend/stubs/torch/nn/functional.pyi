@@ -71,12 +71,27 @@ def conv2d(
 @overload
 def cross_entropy(input: Shaped[Tensor, "c"], target: Shaped[Tensor, ""], weight: Optional[Shaped[Tensor, "c"]] = None, *, ignore_index: int = -100, reduction: Literal["mean", "sum", "none"] = "mean", label_smoothing: float = 0.0) -> Shaped[Tensor, ""]:
     assert c >= 1
+    assert target.max() < c
 @overload
 def cross_entropy(input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor, "n *D"], weight: Optional[Shaped[Tensor, "c"]] = None, *, ignore_index: int = -100, reduction: Literal["mean", "sum"] = "mean", label_smoothing: float = 0.0) -> Shaped[Tensor, ""]:
     assert c >= 1
+    assert target.max() < c
 @overload
 def cross_entropy(input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor, "n *D"], weight: Optional[Shaped[Tensor, "c"]] = None, *, ignore_index: int = -100, reduction: Literal["none"], label_smoothing: float = 0.0) -> Shaped[Tensor, "n *D"]:
     assert c >= 1
+    assert target.max() < c
+@overload
+def nll_loss(input: Shaped[Tensor, "c"], target: Shaped[Tensor, ""], weight: Optional[Shaped[Tensor, "c"]] = None, *, ignore_index: int = -100, reduction: Literal["mean", "sum", "none"] = "mean") -> Shaped[Tensor, ""]:
+    assert c >= 1
+    assert target.max() < c
+@overload
+def nll_loss(input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor, "n *D"], weight: Optional[Shaped[Tensor, "c"]] = None, *, ignore_index: int = -100, reduction: Literal["mean", "sum"] = "mean") -> Shaped[Tensor, ""]:
+    assert c >= 1
+    assert target.max() < c
+@overload
+def nll_loss(input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor, "n *D"], weight: Optional[Shaped[Tensor, "c"]] = None, *, ignore_index: int = -100, reduction: Literal["none"]) -> Shaped[Tensor, "n *D"]:
+    assert c >= 1
+    assert target.max() < c
 
 # stride defaults to the kernel size. a batch may be empty, but nothing else
 @overload
@@ -118,7 +133,9 @@ def glu(input: Shaped[Tensor, "*A"], dim: int = -1) -> Shaped[Tensor, "*setat(A,
     assert rank(A) >= 1 and 2 * (A[dim] // 2) == A[dim]
 def one_hot(tensor: Shaped[Tensor, "*A"], num_classes: int) -> Shaped[Tensor, "*A num_classes"]:
     assert num_classes >= 1
-def embedding(input: Shaped[Tensor, "*A"], weight: Shaped[Tensor, "n d"]) -> Shaped[Tensor, "*A d"]: ...
+    assert tensor.max() < num_classes
+def embedding(input: Shaped[Tensor, "*A"], weight: Shaped[Tensor, "n d"]) -> Shaped[Tensor, "*A d"]:
+    assert input.max() < n
 
 # the last dims first: left and right, then top and bottom. torch crops for a
 # negative one, which isn't stubbed. the modes that copy entries need enough

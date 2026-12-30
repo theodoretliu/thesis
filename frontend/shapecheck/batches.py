@@ -23,6 +23,7 @@ from . import datasets, ir, training
 from .dtypes import INTS, NUMBER, of_annotation
 from .ir import Json
 from .signatures import FrontendError, Mistake
+from .values import some_of
 
 DATA = "torch.utils.data."
 LOADER = (
@@ -252,7 +253,9 @@ class Batches:
             return None
         if self.list_local(e) is not None:
             return None
-        return Data((self.named("the data", self.term(e), e, self.dtype(e)),), alone=True)
+        name = self.named("the data", self.term(e), e, self.dtype(e))
+        self.note_values(name, self.largest(e), e)
+        return Data((name,), alone=True)
 
     def tensor_dataset(self, e: ast.Call) -> Data:
         if e.keywords or not e.args or any(isinstance(a, ast.Starred) for a in e.args):
@@ -263,6 +266,7 @@ class Batches:
             if names:
                 t = self.helper("data_with", f"{DATA}TensorDataset", [ir.Var(names[0]), t], e)
             names.append(self.named(f"array {i} of the data", t, e, self.dtype(a)))
+            self.note_values(names[-1], self.largest(a), e)
         return Data(tuple(names))
 
     def loader(self, data: Data, given: dict[str, ast.expr], e: ast.Call) -> Data:
@@ -290,6 +294,8 @@ class Batches:
             else:
                 t = self.helper("data_like", ast.unparse(e.func), [ir.Var(first), ir.Var(a)], e)
             names.append(self.named(f"array {i} of the data", t, e, self.dtypes.get(a)))
+            some = self.largest_of.get(a)
+            self.note_values(names[-1], some and some_of(some), e)
             first = first or names[0]
         return Data(tuple(names), alone=data.alone)
 
@@ -364,6 +370,7 @@ class Batches:
                 value = self.helper("data_like", "the DataLoader", [ir.Var(first), ir.Var(a)], e)
             out.append(ir.At(e.lineno, self.text(e), ir.Let(self.assign(t.id), value)))
             self.dtypes[t.id] = self.dtypes.get(a)
+            self.note_values(t.id, self.largest_of.get(a), e)
         return out
 
     def next_batch(self, e: ast.expr) -> Data | None:

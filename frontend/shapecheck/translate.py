@@ -95,6 +95,7 @@ from .signatures import (
     typ_of,
 )
 from .specialise import Generic, Raises, Specialiser
+from .values import Bounds, Values, by_name, finished, items_of
 
 # ---- stubs ----
 
@@ -259,6 +260,7 @@ class State:
     permuted: dict[str, Permuted]
     drawn: dict[str, tuple[str, str]]
     data: dict[str, Data]
+    largest_of: dict[str, Bounds]
 
 
 # where a statement starts: its index, how much IR comes before it, and the state
@@ -829,7 +831,7 @@ class NeedFlag(Exception):
 Arg = Union[ast.expr, tuple[str, Json]]
 
 
-class Translator(Dtypes, Batches):
+class Translator(Dtypes, Batches, Values):
     def __init__(self, stubs: Stubs, source: str):
         self.stubs = stubs
         self.source = source
@@ -866,6 +868,12 @@ class Translator(Dtypes, Batches):
         self.growing: set[str] = set()  # the names that the body appends to
         # locals from torch.randint, with the names of its low and high
         self.drawn: dict[str, tuple[str, str]] = {}
+        # the largest value in locals that are arrays of ints (see values.py), and the
+        # names of arrays that something writes into
+        self.largest_of: dict[str, Bounds] = {}
+        self.written: set[str] = set()
+        self.in_lists: dict[str, Bounds] = {}  # and the largest in the arrays of lists
+        self.filled_once: set[str] = set()
         # the locals that are datasets and loaders (see batches.py)
         self.data: dict[str, Data] = {}
         # at the top level of a file: the statements that were skipped, by line, with
@@ -1063,6 +1071,7 @@ class Translator(Dtypes, Batches):
         for name, f in self.functions.items():
             if name not in self.broken:
                 functions += self.networks(name, f)
+        finished(functions)
         return {
             "env": [{"name": k, "overloads": v} for k, v in self.env.items()],
             "functions": functions,
@@ -2799,7 +2808,8 @@ class Translator(Dtypes, Batches):
             raise FrontendError(
                 f"`{name}` is None here, and `{key}` always raises then (on line {line})", e
             )
-        return ir.Call(variant.name, list(prefix) + self.flatten(params, terms, e))
+        marks = self.marks(params, by_name(params, args, keywords))
+        return ir.Call(variant.name, [*prefix, *self.flatten(params, terms, e), *marks])
 
     # ---- statements ----
 
@@ -2832,6 +2842,7 @@ class Translator(Dtypes, Batches):
         self.drawn = {}
         self.data = {}
         self.gone_over = training.only_gone_over(f.node)
+        self.parameter_values(f.node, all_args(f.node))
         self.growing = appended_names(f.node.body)
         self.own_names = {x for s in f.node.body for x in toplevel.stored(s)}
         self.after_loop, self.not_none = set(), set()
@@ -3258,6 +3269,7 @@ class Translator(Dtypes, Batches):
             dict(self.permuted),
             dict(self.drawn),
             dict(self.data),
+            dict(self.largest_of),
         )
 
     def restore(self, s: State) -> None:
@@ -3266,6 +3278,7 @@ class Translator(Dtypes, Batches):
         self.value_locals, self.dtypes = dict(s.value_locals), dict(s.dtypes)
         self.lists, self.permuted = set(s.lists), dict(s.permuted)
         self.drawn, self.data = dict(s.drawn), dict(s.data)
+        self.largest_of = dict(s.largest_of)
         self.after_loop, self.one_branch = set(s.after_loop), set(s.one_branch)
         # a term may depend on what was known, e.g. on whether a local is None
         self.terms = {}
@@ -3306,6 +3319,7 @@ class Translator(Dtypes, Batches):
         self.permuted.update((n, p) for n, p in b.permuted.items() if n in self.locals)
         self.drawn = {n: d for n, d in a.drawn.items() if b.drawn.get(n) == d}
         self.data = {n: d for n, d in a.data.items() if b.data.get(n) == d}
+        self.largest_of = {n: t for n, t in a.largest_of.items() if b.largest_of.get(n) == t}
         self.one_branch |= b.one_branch
         self.after_loop |= b.after_loop
         return names
@@ -3321,6 +3335,7 @@ class Translator(Dtypes, Batches):
         self.permuted.pop(name, None)
         self.drawn.pop(name, None)
         self.data.pop(name, None)
+        self.largest_of.pop(name, None)
 
     def is_context(self, item: ast.withitem) -> bool:
         """torch.no_grad() and the like, which don't affect shapes."""
@@ -3453,6 +3468,8 @@ class Translator(Dtypes, Batches):
         drawn_before = dict(self.drawn)
         self.data = {n: d for n, d in self.data.items() if n not in assigned}
         data_before = dict(self.data)
+        self.largest_of = {n: t for n, t in self.largest_of.items() if n not in assigned}
+        largest_before = dict(self.largest_of)
         # and an array may be as the last assignment to it in the body leaves it
         permuted_before = dict(self.permuted)
         last_values = {
@@ -3564,6 +3581,7 @@ class Translator(Dtypes, Batches):
             n: p for n, p in {**permuted_before, **self.permuted}.items() if n in self.locals
         }
         self.lists, self.drawn, self.data = lists_before, drawn_before, data_before
+        self.largest_of = largest_before
         for name in (assigned | bound) - set(carried):
             self.locals.pop(name, None)
             self.module_locals.pop(name, None)
@@ -4386,7 +4404,10 @@ class Translator(Dtypes, Batches):
                 t = self.term(s.value)
                 p = self.permutation(s.value)
                 k = self.dtype(s.value)
+                largest = [self.largest(x) for x in items_of(s.value, len(target.elts))]
                 names = [self.assign(x.id) for x in target.elts]
+                for x, b in zip(target.elts, largest):
+                    self.note_values(x.id, b, s)
                 if self.gives_optional(t):
                     self.optional_locals |= set(names)
                 if isinstance(k, Every):
@@ -4447,7 +4468,9 @@ class Translator(Dtypes, Batches):
             k = self.dtype(s.value)
             p = self.permutation(s.value)
             drawn = self.draws(target.id, s.value)
+            largest = self.largest(s.value)
             name = self.assign(target.id)
+            self.note_values(target.id, largest, s)
             if self.may_be_none(t):
                 self.optional_locals.add(name)
             if p is not None:
@@ -4481,7 +4504,9 @@ class Translator(Dtypes, Batches):
                     f"`{s.target.id}` may be None here, which can't be annotated: `{self.text(s)}`",
                     s,
                 )
+            largest = self.largest(s.value)
             name = self.assign(s.target.id)
+            self.note_values(s.target.id, largest, s)
             self.dtypes[s.target.id] = declared or k
             if p is not None:
                 self.permuted[s.target.id] = p
@@ -4511,6 +4536,7 @@ class Translator(Dtypes, Batches):
             t = ir.Var(self.locals[xs.id])
             for x in items:
                 t = ir.Append(t, self.term(x))
+            self.appended(xs, items)
             return ir.Let(self.locals[xs.id], t)
         if isinstance(s, ast.AugAssign):
             return self.augmented(s)
@@ -4676,6 +4702,7 @@ class Translator(Dtypes, Batches):
         self.permuted.pop(name, None)
         self.drawn.pop(name, None)
         self.data.pop(name, None)
+        self.largest_of.pop(name, None)
         self.value_locals.pop(name, None)
         self.after_loop.discard(name)
         self.one_branch.discard(name)
@@ -5879,6 +5906,10 @@ class Translator(Dtypes, Batches):
                 passed += t  # one argument for each array, or int
             elif t is not NONE and t is not OPAQUE:
                 passed.append(t)
+        used = [(callee.overloads[i], sig) for (i, _), sig in zip(bound, sigs)]
+        if any(ov.values for ov, _ in used):
+            given = by_name(used[0][0].params, args, keywords)
+            self.check_values(callee.name, used, list(prefix) + passed, given, e)
         return ir.Call(key, list(prefix) + passed)
 
     def bind(

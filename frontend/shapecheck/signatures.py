@@ -109,6 +109,8 @@ class Overload:
     # stubs: the signature for each choice of which Optional parameters are
     # None, other than none of them
     variants: dict[frozenset[str], Json] = field(default_factory=dict)
+    # stubs: what's said of the values in a parameter, input.max() < n (see values.py)
+    values: list[tuple[str, Json]] = field(default_factory=list)
 
 
 def is_pair(ann: ast.expr | None) -> bool:
@@ -351,6 +353,29 @@ def constraints(test: ast.expr, scope: Scope) -> list[Json]:
             raise FrontendError(f"unsupported comparison in `{ast.unparse(test)}`", test)
         left = right
     return out
+
+
+def ghost(name: str, part: bool = False) -> str:
+    """The parameter with the largest value in the parameter name, or in parts of it
+    (see values.py)."""
+    return f"{name}[...].max()" if part else f"{name}.max()"
+
+
+def value_constraint(test: ast.expr) -> tuple[str, ast.expr] | None:
+    """The parameter that a stub's `assert x.max() < n` is about, and the test with the
+    name of the largest value in it."""
+    left = test.left if isinstance(test, ast.Compare) else None
+    if (
+        isinstance(left, ast.Call)
+        and isinstance(left.func, ast.Attribute)
+        and left.func.attr == "max"
+        and isinstance(left.func.value, ast.Name)
+        and not left.args
+    ):
+        name = left.func.value.id
+        named = ast.copy_location(ast.Name(ghost(name), ast.Load()), left)
+        return name, ast.copy_location(ast.Compare(named, test.ops, test.comparators), test)
+    return None
 
 
 def instance_ints(init: ast.FunctionDef | None) -> list[str]:
@@ -637,6 +662,7 @@ def build_signature(
 
     requires: list[Json] = []
     ensures: list[Json] = []
+    values: list[tuple[str, Json]] = []
     if stub:
         for s in fn.body:
             if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant):
@@ -645,6 +671,16 @@ def build_signature(
                 continue
             if not isinstance(s, ast.Assert):
                 raise FrontendError("a stub's body may only contain asserts", s)
+            about = value_constraint(s.test)
+            if about is not None:
+                scope.int_params = int_params | {ghost(about[0])}
+                for c in constraints(about[1], scope):
+                    if "ignore_index" in int_params:
+                        # one that's a class may be the label that's too large
+                        c = ["When", ["Lt", ir.Id("ignore_index"), ["Int", 0]], c]
+                    values.append((about[0], c))
+                scope.int_params = int_params
+                continue
             try:
                 cs = constraints(s.test, scope)
             except ShapeError as e:
@@ -656,7 +692,7 @@ def build_signature(
     sig = ir.signature(ir_params, ret, requires, exists, ensures)
     if instances:
         sig["instances"] = instances
-    return Overload(sig=sig, params=params), scope
+    return Overload(sig=sig, params=params, values=values), scope
 
 
 def attribute_signatures(ints: list[str], typ: Json) -> tuple[Json, Json]:

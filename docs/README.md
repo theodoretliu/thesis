@@ -91,6 +91,7 @@ methods check.
 | scripts | Functions without annotations, checked where the top level calls them | done | [57-followed-calls.md](57-followed-calls.md) |
 | scripts | Names that are read after the loop that assigns them | done | [58-after-loops.md](58-after-loops.md) |
 | scripts | Functions without annotations that return early | done | [59-early-returns.md](59-early-returns.md) |
+| scripts | Token ids, positions and labels that are too large | done | [60-values.md](60-values.md) |
 
 ## Scorecard after steps 0–9
 

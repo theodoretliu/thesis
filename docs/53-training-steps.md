@@ -42,7 +42,7 @@ Lean now confirms lists of slices too. `lists.windows` was on the list of unconf
 
 ## Limitations
 
-- Values aren't tracked, so a token that's outside the vocabulary, or an array of indices that's out of range, isn't found.
+- Values aren't tracked, so a token that's outside the vocabulary, or an array of indices that's out of range, isn't found (some are since [docs/60](60-values.md)).
 - A parameter that's in two groups of an optimizer isn't found.
 - `randint(n - 3, ...)` needs `assert n > 3`. Only a bound between two variables is inferred.
 - If the use after a loop is itself in an `if`, the loop must run all the same.

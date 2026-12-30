@@ -1877,6 +1877,8 @@ class ModuleDicts(unittest.TestCase):
     def test_entries_are_modules(self):
         fs, _ = functions(LM)
         stmts = [s[3] for s in fs["LM.forward"]["body"] if s[0] == "At"]
+        values = stmts.pop(0)  # what the embedding needs of the ids
+        self.assertEqual(values[2][2][-1], ["Var", "idx.max()"])
         embed = [
             "Call",
             "torch.nn.Embedding.forward",

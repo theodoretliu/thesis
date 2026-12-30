@@ -5803,6 +5803,89 @@ class TopLevel(Checks):
         self.runs(code.format("y.view(3)"))
         self.fails(code.format("(y + torch.ones(3)).view(3)"), "different shapes")
 
+    def test_values(self):
+        """The largest value in an array of ints, where it's an index or a label."""
+        code = """
+            from torch.utils.data import DataLoader, TensorDataset
+
+            emb = nn.Embedding(50, 3)
+            x = torch.randint(0, 60, (4, 6))
+            fits = torch.randint(0, 50, (4, 6))
+            data = torch.randint(60, (100,))
+            {}
+        """
+        for line in [
+            "emb(fits)", "emb(x % 50)", "emb(x.clamp(max=49))", "emb(x[x < 50])", "emb(x - 10)",
+            "emb(torch.arange(100)[:50])", "emb(torch.arange(50))", "x[x > 49] = 0; emb(x)",
+            "y = x.view(-1); y.clamp_(max=49); emb(x)", "x -= 10; emb(x)", "x = fits; emb(x)",
+            "assert x.max() < 50; emb(x)", "F.one_hot(x, 60)",
+            "F.cross_entropy(torch.randn(100, 60), data)",
+            "F.cross_entropy(torch.randn(100, 50), data, ignore_index=59)",
+        ]:  # fmt: skip
+            with self.subTest(line):
+                self.runs(code.format("\n            ".join(line.split("; "))))
+        for line in [
+            "emb(x)", "emb(x.view(-1))", "emb(x[0])", "emb(x[:, :2].T.cpu())", "emb(fits + 1)",
+            "emb(torch.arange(51))", "y = x.to('cpu').long(); emb(y)", "emb(torch.randperm(51))",
+            "emb(torch.stack([x[0], x[1]]))", "emb(x[torch.randperm(4)])",
+            "emb(torch.stack([data[i : i + 5] for i in range(3)]))",
+            "a, b = x.cpu(), x.cpu(); emb(b)", "F.embedding(x, torch.randn(50, 3))",
+            "F.one_hot(x, 59)", "F.cross_entropy(torch.randn(100, 59), data)",
+            "nn.CrossEntropyLoss()(torch.randn(100, 59), data)",
+            "F.nll_loss(torch.randn(100, 59), data)",
+        ]:  # fmt: skip
+            with self.subTest(line):
+                self.fails(
+                    code.format("\n            ".join(line.split("; "))), "this call can fail"
+                )
+        loader = "for (b,) in DataLoader(TensorDataset({}), batch_size=10): emb(b)"
+        self.runs(code.format(loader.format("fits")))
+        self.fails(code.format(loader.format("data")), "input.max() = 59 < num_embeddings = 50")
+
+    def test_values_in_functions(self):
+        """What a function needs of the values it's given, its callers check."""
+        code = """
+            class LM(nn.Module):
+                def __init__(self, vocab: int, block: int):
+                    super().__init__()
+                    self.tok = nn.Embedding(vocab, 8)
+                    self.pos = nn.Embedding(block, 8)
+
+                def forward(self, idx: Int[Tensor, "b t"]) -> Float[Tensor, "b t 8"]:
+                    return self.tok(idx) + self.pos(torch.arange(idx.size(1)))
+
+            class Outer(nn.Module):
+                def __init__(self, n: int):
+                    super().__init__()
+                    self.lm = LM(2 * n, 16)
+
+                def forward(self, idx: Int[Tensor, "b t"]) -> Float[Tensor, "t 8"]:
+                    return self.lm(idx[:1])[0]
+
+            lm = LM(50, 16)
+            outer = Outer(25)
+            {}
+        """
+        for line in [
+            "lm(torch.randint(0, 50, (4, 16)))", "outer(torch.randint(0, 50, (4, 16)))",
+            # not known, so nothing's said
+            "lm(torch.randint(0, 99, (4, 16)) // 2)", "outer(torch.arange(100).view(10, 10))",
+        ]:  # fmt: skip
+            with self.subTest(line):
+                self.runs(code.format(line))
+        for line, why in [
+            ("lm(torch.randint(0, 51, (4, 16)))", "needs idx.max() = 50 < vocab = 50"),
+            ("outer(torch.randint(0, 51, (4, 16)))", "needs idx[...].max() = 50 < 2 * n = 50"),
+            ("lm(torch.randint(0, 50, (4, 17)))", "asserts t - 1 = 16 < block = 16"),
+            ("lm(torch.arange(60).view(10, 6))", "needs idx.max() = 59 < vocab = 50"),
+        ]:
+            with self.subTest(line):
+                self.fails(code.format(line), why)
+        # each of several mistakes is found, though a call that fails is left out
+        wrong = ["lm(torch.ones(3))", "outer(torch.randint(51, (4, 9)))"]
+        r = self.report(code.format("\n            ".join(wrong)))
+        self.assertEqual(len(r.errors), 2, r.errors)
+
     def test_followed_calls(self):
         """Functions without annotations are checked where they're called."""
         f = """

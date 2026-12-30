@@ -34,7 +34,8 @@ class Embedding(Module):
     weight: Float[Tensor, "num_embeddings embedding_dim"]
     def __init__(self, num_embeddings: int, embedding_dim: int) -> None:
         assert num_embeddings >= 0 and embedding_dim >= 0
-    def forward(self, input: Int[Tensor, "*A"]) -> Float[Tensor, "*A embedding_dim"]: ...
+    def forward(self, input: Int[Tensor, "*A"]) -> Float[Tensor, "*A embedding_dim"]:
+        assert input.max() < num_embeddings
 
 # normalized_shape as an int: the last dim
 class LayerNorm(Module):
@@ -270,9 +271,22 @@ class CrossEntropyLoss(Module):
     @overload
     def forward(self, input: Shaped[Tensor, "c"], target: Shaped[Tensor, ""]) -> Shaped[Tensor, ""]:
         assert c >= 1
+        assert target.max() < c
     @overload
     def forward(self, input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor, "n *D"]) -> Shaped[Tensor, ""]:
         assert c >= 1
+        assert target.max() < c
+
+class NLLLoss(Module):
+    def __init__(self, ignore_index: int = -100, reduction: Literal["mean", "sum"] = "mean") -> None: ...
+    @overload
+    def forward(self, input: Shaped[Tensor, "c"], target: Shaped[Tensor, ""]) -> Shaped[Tensor, ""]:
+        assert c >= 1
+        assert target.max() < c
+    @overload
+    def forward(self, input: Shaped[Tensor, "n c *D"], target: Shaped[Tensor, "n *D"]) -> Shaped[Tensor, ""]:
+        assert c >= 1
+        assert target.max() < c
 
 class MSELoss(Module):
     def __init__(self, *, reduction: Literal["mean", "sum"] = "mean") -> None: ...
