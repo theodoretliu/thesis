@@ -101,6 +101,7 @@ methods check.
 | scripts | The dtype of a converted network, and mistakes in a `try` | done | [67-converted-networks.md](67-converted-networks.md) |
 | scripts | Shapes in a `try` | done | [68-tries.md](68-tries.md) |
 | scripts | PyTorch's own example scripts aren't rejected | done | [69-plain-scripts.md](69-plain-scripts.md) |
+| scripts | Networks whose methods say no shapes are followed | done | [70-followed-networks.md](70-followed-networks.md) |
 
 ## Scorecard after steps 0–9
 

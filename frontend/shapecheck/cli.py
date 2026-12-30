@@ -233,13 +233,13 @@ def check_file(path: Path, stubs: Stubs, checker: Path) -> Report:
     wrong = {m.function for m in misuses}
     passed = [n for n in passed if n not in wrong]
     errors, notes = alike(errors, t.specialised), alike(notes, t.specialised)
-    followed = t.followed.functions.values()
+    followed = t.followed.functions.items()
 
     def place(line: int, message: str) -> tuple[int, str]:
         """What a function that's followed is called, and its names."""
-        for fn in followed:
+        for name, fn in followed:
             if fn.lineno <= line <= (fn.end_lineno or fn.lineno):
-                message = message.replace(f"in {toplevel.NAME}", f"in {fn.name}", 1)
+                message = message.replace(f"in {toplevel.NAME}", f"in {name}", 1)
         if line in t.gathered_lines:
             message = gather.said(message)
         return line, values.said(calls.unmarked(message))

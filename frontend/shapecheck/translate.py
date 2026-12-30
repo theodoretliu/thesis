@@ -79,6 +79,7 @@ from .dtypes import BOOLS, INTS, NUMBER, Dtypes, Every, Kind, clash, of_annotati
 from .gather import Gathered
 from .ir import Json
 from .masks import Masks
+from .methods import Methods
 from .shapes import Scope, ShapeError
 from .signatures import (
     NONE,
@@ -861,13 +862,14 @@ class NeedFlag(Exception):
 Arg = Union[ast.expr, tuple[str, Json]]
 
 
-class Translator(Dtypes, Batches, Values, Masks):
+class Translator(Dtypes, Batches, Values, Masks, Methods):
     def __init__(self, stubs: Stubs, source: str):
         self.stubs = stubs
         self.source = source
         self.aliases: dict[str, str] = {}  # local name -> qualified name
         self.functions: dict[str, Function] = {}
         self.unannotated: set[str] = set()
+        self.start_methods()
         self.env: dict[str, list[Json]] = {}  # the stub callees used
         self.errors: list[Error] = []
         self.shapeless = False  # whether the file says no shapes: see plain.py
@@ -2032,6 +2034,7 @@ class Translator(Dtypes, Batches, Values, Masks):
             else:
                 self.functions.pop(key, None)
                 self.unannotated.add(key)
+                self.open_methods[key] = m
                 self.unchecked_writes(m, cls, key)
 
     def unchecked_writes(self, m: ast.FunctionDef, cls: ModuleClass, key: str) -> None:
@@ -2568,7 +2571,11 @@ class Translator(Dtypes, Batches, Values, Masks):
             # statement gives the same value
             name = self.text(e)
             index = f"{name} (index)"
-            step = self.method_call(p.inst, "forward", [("x", ir.Var(name))], {}, e)
+            outer, self.before = self.before, None  # what's in the loop can't go before it
+            try:
+                step = self.method_call(p.inst, "forward", [("x", ir.Var(name))], {}, e)
+            finally:
+                self.before = outer
             loop = ir.For(index, *p.bounds, [[name, name]], [ir.Let(name, step)])
             self.before += [
                 ir.At(e.lineno, name, ir.Let(name, t)),
@@ -2784,9 +2791,7 @@ class Translator(Dtypes, Batches, Values, Masks):
                 raise FrontendError(f"`self.{name}` isn't a module, so it can't be called", e)
             if f is None:
                 if key in self.unannotated:
-                    raise FrontendError(
-                        f"`{key}` has no annotations, so calls to it can't be checked", e
-                    )
+                    return self.follow_method(key, inst, args, keywords, e)
                 raise FrontendError(f"`{inst.cls.name}` has no method `{name}`", e)
             return self.user_call(key, f, inst.ints, args, keywords, e)
         callee = self.stubs.functions.get(key)
@@ -3128,7 +3133,8 @@ class Translator(Dtypes, Batches, Values, Masks):
                 out.append(ir.At(s.lineno, self.text(s), jump(names)))
                 return True
             if isinstance(s, ast.Pass) or (
-                isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
+                isinstance(s, ast.Expr)
+                and (isinstance(s.value, ast.Constant) or hasattr(s, "result"))
             ):
                 continue
             if isinstance(s, ast.Assert):

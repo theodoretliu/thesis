@@ -211,6 +211,8 @@ through attributes, datasets and calls: see [docs/66-followed-dtypes.md](../docs
 `tries.py` rewrites each `try` into an `if`, or into its statements: see [docs/68-tries.md](../docs/68-tries.md).
 In a file without jaxtyping, what isn't supported is a note and not an error (`plain.py`): see
 [docs/69-plain-scripts.md](../docs/69-plain-scripts.md).
+`methods.py` follows a call to a method without annotations, such as a network's `forward`: see
+[docs/70-followed-networks.md](../docs/70-followed-networks.md).
 
 ## Optional parameters
 
